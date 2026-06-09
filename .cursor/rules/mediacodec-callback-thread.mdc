@@ -1,0 +1,49 @@
+---
+description: MediaCodec async-callback (ALooper) thread discipline
+globs: **/platforms/android/**
+alwaysApply: false
+---
+
+# MediaCodec Callback 线程纪律
+
+**MediaCodec 的异步回调(ALooper)线程只负责"事件通知",不负责资源释放、渲染、业务逻辑。**
+
+The `AMediaCodec_setAsyncNotifyCallback` callbacks (`onInputAvailable`,
+`onOutputAvailable`, `onFormatChanged`, `onError`) run on MediaCodec's internal
+ALooper. They MUST stay short and non-blocking: only record the event (buffer
+index / pts / flags) and signal a worker. NEVER do these on the callback thread:
+
+- ❌ `AMediaCodec_releaseOutputBuffer()` / `...AtTime()` — contends with
+  `AMediaCodec_flush()` on MediaCodec's internal lock (flush parks waiting for
+  the looper to drain; the looper is parked inside the release) → hard deadlock.
+- ❌ rendering / GL work / `glFinish` / SurfaceTexture latch.
+- ❌ business logic that can block: pushing through pads, waiting on a full
+  queue, taking locks held across other blocking calls.
+
+## Pattern
+
+```cpp
+// ✅ Callback = pure notification
+void on_output_available(int32_t idx, int64_t pts, uint32_t flags, int32_t sz) {
+    output_q_.push({idx, pts, flags, sz});   // record
+    output_cv_.notify_one();                 // signal
+}
+// A dedicated (non-ALooper) thread drains output_q_ and does the real work:
+// build Buffer, push downstream, and release the codec slot.
+```
+
+```cpp
+// ❌ NEVER on the callback thread
+void on_output_available(...) {
+    AMediaCodec_releaseOutputBuffer(codec_, idx, render);  // deadlocks vs flush
+}
+```
+
+## Why
+
+`AMediaCodec_flush()` (and `stop`/`release`) blocks until the ALooper drains.
+Any release/blocking work issued *from* the ALooper can therefore deadlock the
+flush. Keep all codec-slot releases and downstream processing on a separate
+thread (e.g. a dedicated release thread or the consumer worker) so the looper is
+always free to drain. This was the root cause of the editor seek hang
+(`CollectorSink` release thread, `gen`-based release invalidation).

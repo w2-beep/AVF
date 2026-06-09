@@ -1,0 +1,120 @@
+// TrackSource — a single clip's random-access video provider.
+//
+// Given a source-time, it yields the decoded frame presented at that time.
+// This is the leaf of the editing render core's by-time pull tree: the
+// Compositor (and, for a single track, the scrub path directly) calls
+// get_frame_at(T) and gets one frame back synchronously. See
+//   docs/adr/0002-tracksource-random-access.md
+//   docs/adr/0003-editing-core-pull-tree.md
+//
+// It is NOT a pipeline Element and has no pads on the editing-core side; it is
+// pulled by direct method call. Internally it owns a small demux -> decoder
+// graph and a GL texture cache.
+//
+// Decode/cache model (ADR-0002):
+//   - Surface-mode MediaCodec decodes into an internal SurfaceTexture.
+//   - Each decoded frame is blitted into a TrackSource-owned GL 2D texture and
+//     the codec output slot is released immediately (so the ~8-slot pool is
+//     never starved).
+//   - The cache is a GOP-aligned window keyed by PTS: a miss seeks to the
+//     keyframe and decodes the whole GOP into the pool, evicting the previous.
+//
+// Threading (ADR-0002): get_frame_at BLOCKS (it drives the codec Looper and
+// waits). Call it on a timeline worker thread, never the UI thread. Interactive
+// scrub coalesces caller-side, single-flight.
+#pragma once
+
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "avf/core/clock_time.h"
+#include "avf/core/result.h"
+
+namespace avf {
+namespace android {
+
+// 缓存帧
+struct CachedFrame {
+    uint32_t  texture = 0;   // GL 2D 纹理名称（0 == 无效）
+    int32_t   width   = 0;   // 宽度
+    int32_t   height  = 0;   // 高度
+    ClockTime pts{kClockTimeNone};   // 时间戳
+};
+
+class TrackSource {
+public:
+    explicit TrackSource(std::string name);
+    ~TrackSource();
+
+    TrackSource(const TrackSource&)            = delete;
+    TrackSource& operator=(const TrackSource&) = delete;
+
+    // --- configuration (call before open()) -------------------------------
+    // Mutually exclusive, last one wins (mirrors FfmpegDemux).
+    void set_source_url(std::string url);
+    void set_source_fd(int fd);
+
+    // The TrackSource caches into GL 2D textures in a context that SHARES with
+    // the display sink's EGL context, so cached textures can be drawn by the
+    // sink without a copy. Pass the sink's display/context/config (opaque EGL
+    // handles as void*). Must be set before open().
+    void set_shared_egl_context(void* display, void* share_context,
+                                void* config) noexcept;
+
+    // --- lifecycle ---------------------------------------------------------
+    // Opens the source, finds the video stream, creates the decoder and the
+    // headless GL context. Idempotent failure-safe: on error, leaves the
+    // TrackSource closed.
+    Result<void> open();
+    void         close();
+
+    // --- core primitive (ADR-0002/0003) ------------------------------------
+    // Synchronous, blocking. Returns the frame whose presentation interval
+    // covers source_time (i.e. the last frame with pts <= source_time). On a
+    // cache hit it returns immediately; on a miss it seeks + decodes the GOP.
+    Result<void> get_frame_at(ClockTime source_time, CachedFrame& out);
+
+    // --- streaming forward playback (ADR-0004) -----------------------------
+    // Return the NEXT frame in presentation order, decoding continuously
+    // WITHOUT a per-GOP seek. Call repeatedly (e.g. paced to a clock) to play
+    // forward: the internal demux free-runs, bounded by back-pressure (the
+    // codec is throttled by the consuming cadence, not flushed). On the first
+    // call after open() or after a get_frame_at() jump it resumes decoding from
+    // the current position — no seek. At end of stream it sets reached_eos=true
+    // and leaves `out` empty (texture==0). Same single-flight / worker-thread
+    // contract as get_frame_at.
+    Result<void> advance_next(CachedFrame& out, bool& reached_eos);
+
+    // --- exact neighbor frame stepping (ADR-0004, issue 0002) --------------
+    // Adjacent-frame access relative to the LAST returned frame, by PTS order
+    // (frame-rate independent — correct on variable-frame-rate content, since
+    // neighbors are real decoded frames, not a fixed time offset).
+    //
+    // step_forward: the next frame in presentation order. Identical to
+    // advance_next (decodes one more frame, or serves read-ahead from cache);
+    // sets reached_eos at end of stream.
+    //
+    // step_backward: the frame immediately PRECEDING the last returned one. A
+    // cache hit (no decode, no seek) while that frame is still in the cached
+    // GOP window; otherwise it seeks the prior GOP keyframe and decodes forward
+    // to it. Stepping back at the start clamps to the first frame. After
+    // step_forward then step_backward the cursor returns to the exact same PTS
+    // (reversible). Same single-flight / worker-thread contract as get_frame_at.
+    Result<void> step_forward(CachedFrame& out, bool& reached_eos);
+    Result<void> step_backward(CachedFrame& out);
+
+    [[nodiscard]] ClockTime duration() const noexcept;
+    [[nodiscard]] const std::string& name() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace android
+}  // namespace avf
+
+#endif  // __ANDROID__

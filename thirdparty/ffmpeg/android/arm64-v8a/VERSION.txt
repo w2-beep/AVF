@@ -1,0 +1,6 @@
+FFmpeg 8.0
+NDK    27.1.12297006
+API    28
+ABI    arm64-v8a
+Built  2026-05-30T06:53:33Z
+Host   Darwin 22.6.0 arm64

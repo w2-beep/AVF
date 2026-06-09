@@ -1,0 +1,20 @@
+build/
+build-*/
+out/
+Testing/
+.cache/
+.vscode/
+.idea/
+.DS_Store
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+.cursor/plans/
+
+# Keep prebuilt third-party binaries that ship with the repo.
+!thirdparty/**/*.a
+!thirdparty/**/*.so

@@ -1,0 +1,1055 @@
+#include "avf/platforms/android/track_source.h"
+
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <android/surface_texture.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "avf/platforms/android/android_video_frame_meta.h"
+
+#include "avf/core/caps.h"
+#include "avf/core/element.h"
+#include "avf/core/event.h"
+#include "avf/core/logger.h"
+#include "avf/core/pad.h"
+#include "avf/core/pipeline.h"
+#include "avf/core/structure.h"
+#include "avf/platforms/android/android_jvm.h"
+#include "avf/platforms/android/android_video_decoder.h"
+#include "avf/platforms/android/gl_surface_texture.h"
+#include "avf/platforms/ffmpeg/ffmpeg_demux.h"
+
+namespace avf {
+namespace android {
+
+namespace {
+const char* const TAG = "avf::TrackSource";
+
+// Default decoded-frame cache budget (textures). One GOP-aligned window's
+// worth; eviction policy refined in Step 4. 1080p RGBA ~8MB each.
+constexpr size_t kDefaultCacheBudget = 32;
+
+// --- blit shaders (OES external -> 2D, mirrors the GL sink's pass 0) -------
+constexpr const char* kVertexShader = R"(#version 300 es
+in vec2 a_pos;
+in vec2 a_uv;
+out vec2 v_uv;
+uniform mat4 u_xform;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    vec4 t = u_xform * vec4(a_uv, 0.0, 1.0);
+    v_uv = t.xy;
+}
+)";
+
+constexpr const char* kFragOES = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in  vec2 v_uv;
+out vec4 frag;
+uniform samplerExternalOES u_tex;
+void main() { frag = texture(u_tex, v_uv); }
+)";
+
+const float kQuadVertices[] = {
+    -1.0f, -1.0f, 0.0f, 0.0f,
+     1.0f, -1.0f, 1.0f, 0.0f,
+    -1.0f,  1.0f, 0.0f, 1.0f,
+     1.0f,  1.0f, 1.0f, 1.0f,
+};
+
+GLuint ts_compile_shader(GLenum type, const char* src) noexcept {
+    GLuint sh = glCreateShader(type);
+    if (!sh) return 0;
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint status = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &status);
+    if (!status) {
+        char log[512] = {0};
+        glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+        AVF_ERROR(TAG, "shader compile failed: %s", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+GLuint ts_link_program(GLuint vs, GLuint fs) noexcept {
+    GLuint prog = glCreateProgram();
+    if (!prog) return 0;
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    GLint status = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &status);
+    if (!status) {
+        char log[512] = {0};
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        AVF_ERROR(TAG, "program link failed: %s", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+class GlFrameCache {
+public:
+    ~GlFrameCache() { teardown(); }
+
+    bool init(void* share_display, void* share_context, void* /*share_config*/,
+              int32_t width, int32_t height, size_t budget) {
+        width_  = width;
+        height_ = height;
+        budget_ = budget ? budget : kDefaultCacheBudget;
+
+        display_ = share_display ? static_cast<EGLDisplay>(share_display)
+                                 : eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (display_ == EGL_NO_DISPLAY) {
+            AVF_ERROR(TAG, "GlFrameCache: no EGL display");
+            return false;
+        }
+        EGLint maj = 0, min = 0;
+        eglInitialize(display_, &maj, &min);
+
+        const EGLint cfg_attrs[] = {
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE,    EGL_PBUFFER_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0,
+            EGL_NONE,
+        };
+        EGLint num = 0;
+        if (!eglChooseConfig(display_, cfg_attrs, &config_, 1, &num) || num < 1) {
+            AVF_ERROR(TAG, "GlFrameCache: eglChooseConfig failed: 0x%x", eglGetError());
+            return false;
+        }
+
+        const EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+        context_ = eglCreateContext(display_, config_,
+                                    static_cast<EGLContext>(share_context),
+                                    ctx_attrs);
+        if (context_ == EGL_NO_CONTEXT) {
+            AVF_ERROR(TAG, "GlFrameCache: eglCreateContext (shared) failed: 0x%x",
+                      eglGetError());
+            return false;
+        }
+
+        const EGLint pb_attrs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        pbuffer_ = eglCreatePbufferSurface(display_, config_, pb_attrs);
+        if (pbuffer_ == EGL_NO_SURFACE) {
+            AVF_ERROR(TAG, "GlFrameCache: eglCreatePbufferSurface failed: 0x%x",
+                      eglGetError());
+            return false;
+        }
+        if (!eglMakeCurrent(display_, pbuffer_, pbuffer_, context_)) {
+            AVF_ERROR(TAG, "GlFrameCache: eglMakeCurrent failed: 0x%x", eglGetError());
+            return false;
+        }
+
+        // OES texture (SurfaceTexture destination).
+        glGenTextures(1, &oes_texture_);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, oes_texture_);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+
+        // SurfaceTexture bundle (shared helper) -> decoder window + native handle.
+        {
+            EnvAttacher att;
+            if (!att.ok()) {
+                AVF_ERROR(TAG, "GlFrameCache: no JavaVM (call avf::android::set_jvm)");
+                return false;
+            }
+            if (!create_decoder_surface_texture(att.env(), oes_texture_,
+                                                width_, height_, st_)) {
+                release_decoder_surface_texture(att.env(), st_);
+                return false;
+            }
+        }
+
+        // Blit program (OES -> 2D), quad VBO, FBO for render-to-texture.
+        GLuint vs = ts_compile_shader(GL_VERTEX_SHADER, kVertexShader);
+        GLuint fs = ts_compile_shader(GL_FRAGMENT_SHADER, kFragOES);
+        if (!vs || !fs) return false;
+        program_ = ts_link_program(vs, fs);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        if (!program_) return false;
+        u_tex_   = glGetUniformLocation(program_, "u_tex");
+        u_xform_ = glGetUniformLocation(program_, "u_xform");
+        a_pos_   = glGetAttribLocation(program_, "a_pos");
+        a_uv_    = glGetAttribLocation(program_, "a_uv");
+
+        glGenBuffers(1, &quad_vbo_);
+        glBindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuadVertices), kQuadVertices,
+                     GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+        glGenFramebuffers(1, &fbo_);
+
+        AVF_INFO(TAG, "GlFrameCache init ok: %dx%d budget=%zu decoder_win=%p",
+                 width_, height_, budget_, (void*)st_.decoder_window);
+        return true;
+    }
+
+    [[nodiscard]] NativeWindowHandle decoder_window() const noexcept {
+        return st_.decoder_window;
+    }
+
+    // 捕获当前帧，并将其渲染到SurfaceTexture中
+    uint32_t capture_current(int64_t& out_pts_ns) {
+        int64_t ts = INT64_MIN;
+        bool    got = false;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(50);
+
+        constexpr auto kPollSlice = std::chrono::microseconds(500);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ASurfaceTexture_updateTexImage(st_.surface_texture) != 0) {
+                std::this_thread::sleep_for(kPollSlice);
+                continue;
+            }
+            ts = ASurfaceTexture_getTimestamp(st_.surface_texture);
+            if (ts > last_latched_ts_) { got = true; break; }
+            std::this_thread::sleep_for(kPollSlice);
+        }
+        if (!got) {
+            AVF_WARN(TAG, "GlFrameCache: no new frame within budget");
+            return 0;
+        }
+        last_latched_ts_ = ts;
+        out_pts_ns       = ts;
+
+        float xform[16];
+        ASurfaceTexture_getTransformMatrix(st_.surface_texture, xform);
+
+        const uint32_t tex = acquire_slot_(ts);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, tex, 0);
+        glViewport(0, 0, width_, height_);
+        glUseProgram(program_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, oes_texture_);
+        glUniform1i(u_tex_, 0);
+        if (u_xform_ >= 0) glUniformMatrix4fv(u_xform_, 1, GL_FALSE, xform);
+
+        glBindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
+        glEnableVertexAttribArray(a_pos_);
+        glVertexAttribPointer(a_pos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                              (void*)0);
+        glEnableVertexAttribArray(a_uv_);
+        glVertexAttribPointer(a_uv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                              (void*)(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        // 刷新缓冲区
+        glFlush();
+        return tex;
+    }
+
+    // 查找小于等于 target_ns 的最后一帧
+    uint32_t lookup(int64_t target_ns, int64_t& out_pts_ns) const {
+        uint32_t best = 0;
+        int64_t  best_pts = INT64_MIN;
+        for (const auto& e : pool_) {
+            if (e.pts_ns <= target_ns && e.pts_ns > best_pts) {
+                best_pts = e.pts_ns;
+                best     = e.tex;
+            }
+        }
+        if (best) out_pts_ns = best_pts;
+        return best;
+    }
+
+    // Cached texture with exactly this pts (0 if absent). Used to skip
+    // re-decoding a frame already in the pool.
+    uint32_t lookup_exact(int64_t pts_ns) const {
+        for (const auto& e : pool_) {
+            if (e.pts_ns == pts_ns) return e.tex;
+        }
+        return 0;
+    }
+
+    // 查找下一个 PTS 大于 pts_ns 的帧
+    uint32_t lookup_after(int64_t pts_ns, int64_t& out_pts_ns) const {
+        uint32_t best = 0;
+        int64_t  best_pts = INT64_MAX;
+        for (const auto& e : pool_) {
+            if (e.pts_ns > pts_ns && e.pts_ns < best_pts) {
+                best_pts = e.pts_ns;
+                best     = e.tex;
+            }
+        }
+        if (best) out_pts_ns = best_pts;
+        return best;
+    }
+
+    // 查找是否有大于 target_ns 的帧
+    [[nodiscard]] bool has_after(int64_t target_ns) const {
+        for (const auto& e : pool_) {
+            if (e.pts_ns > target_ns) return true;
+        }
+        return false;
+    }
+
+    // Reset the new-frame watermark. Call after a seek: the next GOP's keyframe
+    // PTS may be smaller than the last latched timestamp.
+    void reset_latch() noexcept { last_latched_ts_ = INT64_MIN; }
+
+    [[nodiscard]] size_t cache_size()   const noexcept { return pool_.size(); }
+    [[nodiscard]] size_t cache_budget() const noexcept { return budget_; }
+
+    void finish() { glFinish(); }
+
+    void clear() {
+        pool_.clear();
+        last_latched_ts_ = INT64_MIN;
+    }
+
+    void discard_all_frames() {
+        for (auto& e : pool_) {
+            if (e.tex) glDeleteTextures(1, &e.tex);
+        }
+        pool_.clear();
+        last_latched_ts_ = INT64_MIN;
+    }
+
+    void teardown() {
+        if (display_ == EGL_NO_DISPLAY) return;
+        eglMakeCurrent(display_, pbuffer_, pbuffer_, context_);
+        for (auto& e : pool_) {
+            if (e.tex) glDeleteTextures(1, &e.tex);
+        }
+        pool_.clear();
+        if (fbo_)       glDeleteFramebuffers(1, &fbo_);
+        if (quad_vbo_)  glDeleteBuffers(1, &quad_vbo_);
+        if (program_)   glDeleteProgram(program_);
+        if (oes_texture_) glDeleteTextures(1, &oes_texture_);
+        fbo_ = quad_vbo_ = program_ = oes_texture_ = 0;
+
+        {
+            EnvAttacher att;
+            release_decoder_surface_texture(att.ok() ? att.env() : nullptr, st_);
+        }
+
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (pbuffer_ != EGL_NO_SURFACE) eglDestroySurface(display_, pbuffer_);
+        if (context_ != EGL_NO_CONTEXT) eglDestroyContext(display_, context_);
+        pbuffer_ = EGL_NO_SURFACE;
+        context_ = EGL_NO_CONTEXT;
+        display_ = EGL_NO_DISPLAY;
+    }
+
+private:
+    struct Entry {
+        uint32_t tex    = 0;
+        int64_t  pts_ns = INT64_MIN;
+    };
+
+    // Returns a 2D texture to render this frame into: reuse the evicted slot's
+    // texture when the pool is full (FIFO for now; Step 4 makes this GOP-aware).
+    uint32_t acquire_slot_(int64_t pts_ns) {
+        uint32_t tex = 0;
+        if (pool_.size() >= budget_) {
+            tex = pool_.front().tex;   // reuse oldest texture object
+            pool_.pop_front();
+        } else {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        pool_.push_back(Entry{tex, pts_ns});
+        return tex;
+    }
+
+    EGLDisplay display_ = EGL_NO_DISPLAY;
+    EGLContext context_ = EGL_NO_CONTEXT;
+    EGLSurface pbuffer_ = EGL_NO_SURFACE;
+    EGLConfig  config_  = nullptr;
+
+    DecoderSurfaceTexture st_;
+    uint32_t oes_texture_ = 0;
+    uint32_t program_     = 0;
+    int32_t  u_tex_   = -1;
+    int32_t  u_xform_ = -1;
+    int32_t  a_pos_   = -1;
+    int32_t  a_uv_    = -1;
+    uint32_t quad_vbo_ = 0;
+    uint32_t fbo_      = 0;
+
+    int32_t width_  = 0;
+    int32_t height_ = 0;
+    size_t  budget_ = kDefaultCacheBudget;
+    std::deque<Entry> pool_;
+    int64_t last_latched_ts_ = INT64_MIN;
+};
+
+// Return a decoded frame's MediaCodec output slot. render=true presents it into
+// the SurfaceTexture (so it can be latched); render=false just frees the slot.
+// A no-op for non-Surface buffers (e.g. the EOS sentinel).
+void release_slot(const BufferPtr& buf, bool render) {
+    if (!buf) return;
+    if (auto* m = find_meta<AndroidVideoFrameMeta>(buf.get())) m->release_now(render);
+}
+
+// 收集器，将解码后的帧收集起来，并将其放入到SurfaceTexture中，等待被渲染
+class CollectorSink final : public Element {
+public:
+    struct Item {
+        BufferPtr buffer;          // carries AndroidVideoFrameMeta (codec slot)
+        int64_t   pts_ns = 0;
+        bool      eos    = false;
+    };
+
+    explicit CollectorSink(std::string name, size_t capacity = 12)
+        : Element(std::move(name)), cap_(capacity ? capacity : 1) {
+        sink_pad_ = add_pad("sink", PadDirection::Sink);
+        sink_pad_->set_chain_fn([](Pad* p, BufferPtr buf) -> FlowReturn {
+            return static_cast<CollectorSink*>(p->owner())->chain(std::move(buf));
+        });
+        sink_pad_->set_event_fn([](Pad* p, EventPtr ev) -> bool {
+            return static_cast<CollectorSink*>(p->owner())->event(std::move(ev));
+        });
+
+        // 专门用于释放解码器的输出槽的线程，解码器的输出槽被释放后，会被返回到这里
+        release_thread_ = std::thread([this] { release_loop_(); });
+    }
+
+    ~CollectorSink() override {
+        {
+            std::lock_guard<std::mutex> lk(release_mu_);
+            release_stop_ = true;
+        }
+        release_cv_.notify_all();
+        if (release_thread_.joinable()) release_thread_.join();
+    }
+
+    [[nodiscard]] Pad* sink_pad() const noexcept { return sink_pad_; }
+
+    // 进入 flushing 状态，并丢弃所有队列中的帧，以便后续的帧被清晰地分隔开来
+    void begin_flush() {
+        std::deque<Item> drained;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            flushing_ = true;
+            drained.swap(q_);
+            not_empty_cv_.notify_all();
+        }
+        enqueue_release_batch_(drained);
+    }
+
+    void end_flush() {
+        std::lock_guard<std::mutex> lk(mu_);
+        flushing_ = false;
+    }
+
+    bool wait_flushed(uint32_t seqnum) {
+        std::unique_lock<std::mutex> lk(mu_);
+        flush_cv_.wait(lk, [&] { return stop_ || flushed_seqnum_ == seqnum; });
+        return !stop_;
+    }
+
+    // 阻塞式 pop 带有超时。返回 false 如果超时或停止了。
+    bool pop(Item& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!not_empty_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                    [&] { return stop_ || !q_.empty(); })) {
+            return false;
+        }
+        if (stop_ || q_.empty()) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+
+    void stop() {
+        std::deque<Item> drained;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            drained.swap(q_);
+            not_empty_cv_.notify_all();
+            flush_cv_.notify_all();
+        }
+        enqueue_release_batch_(drained);
+    }
+
+private:
+    // 将解码后的帧收集起来，并将其放入到SurfaceTexture中，等待被渲染
+    FlowReturn chain(BufferPtr buf) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (stop_ || flushing_) {
+            const bool stopping = stop_;
+            lk.unlock();
+            // 丢弃预FlushStop / 关闭帧，但返回其解码器的输出槽到释放线程 —
+            // 绝不能在这里在ALooper上释放解码器的输出槽，否则会死锁
+            enqueue_release_(std::move(buf));
+            return stopping ? FlowReturn::Flushing : FlowReturn::Ok;
+        }
+        const int64_t pts = (buf && buf->pts.is_valid()) ? buf->pts.nanoseconds() : 0;
+        q_.push_back(Item{std::move(buf), pts, false});
+        not_empty_cv_.notify_one();
+        return FlowReturn::Ok;
+    }
+
+    bool event(EventPtr ev) {
+        if (!ev) return true;
+        switch (ev->type()) {
+            case EventType::FlushStart: {
+                std::deque<Item> drained;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    flushing_ = true;
+                    drained.swap(q_);
+                    not_empty_cv_.notify_all();
+                }
+                enqueue_release_batch_(drained);   // off the ALooper
+                break;
+            }
+            case EventType::FlushStop: {
+                std::lock_guard<std::mutex> lk(mu_);
+                flushing_       = false;
+                flushed_seqnum_ = ev->seqnum();
+                flush_cv_.notify_all();
+                break;
+            }
+            case EventType::Eos: {
+                std::lock_guard<std::mutex> lk(mu_);
+                q_.push_back(Item{nullptr, 0, true});
+                not_empty_cv_.notify_one();
+                break;
+            }
+            default:
+                break;   // caps / segment: accepted; pts is read off buffers.
+        }
+        return true;
+    }
+
+    void enqueue_release_(BufferPtr buf) {
+        if (!buf) return;
+        {
+            std::lock_guard<std::mutex> lk(release_mu_);
+            release_q_.push_back(Item{std::move(buf), 0, false});
+        }
+        release_cv_.notify_one();
+    }
+
+    // Hand a drained batch of codec slots to the release thread.
+    void enqueue_release_batch_(std::deque<Item>& items) {
+        {
+            std::lock_guard<std::mutex> lk(release_mu_);
+            for (auto& it : items) {
+                if (it.buffer) release_q_.push_back(std::move(it));
+            }
+        }
+        items.clear();
+        release_cv_.notify_one();
+    }
+
+    // 专门用于释放解码器的输出槽的线程，绝不能在解码器的ALooper上释放解码器的输出槽，否则会死锁
+    void release_loop_() {
+        for (;;) {
+            std::deque<Item> batch;
+            {
+                std::unique_lock<std::mutex> lk(release_mu_);
+                release_cv_.wait(lk, [&] {
+                    return release_stop_ || !release_q_.empty();
+                });
+                if (release_stop_ && release_q_.empty()) return;
+                batch.swap(release_q_);
+            }
+            for (auto& it : batch) release_slot(it.buffer, false);
+        }
+    }
+
+    Pad*                    sink_pad_ = nullptr;
+    [[maybe_unused]] const size_t cap_;   // soft hint for a future input-side high-watermark
+    std::mutex              mu_;
+    std::condition_variable not_empty_cv_;
+    std::condition_variable flush_cv_;
+    std::deque<Item>        q_;
+    bool                    flushing_      = false;
+    bool                    stop_          = false;
+    uint32_t                flushed_seqnum_ = 0;
+
+    // --- off-looper codec-slot release ---
+    std::thread             release_thread_;
+    std::mutex              release_mu_;
+    std::condition_variable release_cv_;
+    std::deque<Item>        release_q_;
+    bool                    release_stop_  = false;
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Impl
+// ---------------------------------------------------------------------------
+struct TrackSource::Impl {
+    std::string name;
+
+    // Source — mutually exclusive (mirrors FfmpegDemux).
+    std::string source_url;
+    int         source_fd = -1;
+
+    // Shared EGL handles from the display sink (opaque). Step 3 uses these to
+    // create a sharing context for the headless decode/blit path.
+    void* egl_display = nullptr;
+    void* egl_share   = nullptr;
+    void* egl_config  = nullptr;
+
+    // Internal decode graph: demux -> vdec -> collector, owned by a Pipeline.
+    std::unique_ptr<Pipeline>             pipeline;
+    std::shared_ptr<ffmpeg::FfmpegDemux>  demux;
+    std::shared_ptr<AndroidVideoDecoder>  vdec;
+    std::shared_ptr<CollectorSink>        collector;
+
+    // Headless GL: decode SurfaceTexture + OES->2D blit + GOP texture pool.
+    // Created in open() only when shared EGL handles were provided.
+    std::unique_ptr<GlFrameCache> gl;
+
+    bool      opened = false;
+    ClockTime duration{kClockTimeNone};
+
+    // Video stream description (from the demux's video pad caps).
+    int32_t width  = 0;
+    int32_t height = 0;
+
+    // Monotonic seek seqnum (>=1; 0 is reserved for the demux's internal seek).
+    uint32_t seek_seqnum = 0;
+    // Serializes get_frame_at / advance_next (single-flight is the caller's
+    // contract; this is a cheap belt-and-suspenders guard).
+    std::mutex get_mu;
+
+    // --- streaming forward state (ADR-0004) --------------------------------
+    // True while the demux is free-running for continuous forward decode
+    // (advance_next). A get_frame_at jump pauses the demux and clears this, so
+    // the next advance_next resumes streaming from the new position.
+    bool     streaming         = false;
+    // PTS of the last frame handed out (by get_frame_at or advance_next). The
+    // streaming cursor: advance_next returns the next frame strictly after it.
+    int64_t  last_returned_pts = INT64_MIN;
+    // Diagnostics for the risk-gate self-test.
+    uint64_t frames_streamed   = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Ctor / dtor
+// ---------------------------------------------------------------------------
+TrackSource::TrackSource(std::string name) : impl_(std::make_unique<Impl>()) {
+    impl_->name = std::move(name);
+}
+
+TrackSource::~TrackSource() {
+    if (impl_) close();
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+void TrackSource::set_source_url(std::string url) {
+    impl_->source_url = std::move(url);
+    impl_->source_fd  = -1;
+}
+
+void TrackSource::set_source_fd(int fd) {
+    impl_->source_fd = fd;
+    impl_->source_url.clear();
+}
+
+void TrackSource::set_shared_egl_context(void* display, void* share_context,
+                                         void* config) noexcept {
+    impl_->egl_display = display;
+    impl_->egl_share   = share_context;
+    impl_->egl_config  = config;
+}
+
+Result<void> TrackSource::open() {
+    if (impl_->opened) return ok();
+
+    if (impl_->source_url.empty() && impl_->source_fd < 0) {
+        return fail(ErrorCode::InvalidState,
+                    "TrackSource: no source set (call set_source_url/fd)");
+    }
+
+    impl_->pipeline = std::make_unique<Pipeline>(impl_->name + "-pipeline");
+
+    impl_->demux = std::make_shared<ffmpeg::FfmpegDemux>(impl_->name + "-demux");
+    if (impl_->source_fd >= 0) {
+        impl_->demux->set_source_fd(impl_->source_fd);
+    } else {
+        impl_->demux->set_source_url(impl_->source_url);
+    }
+    impl_->pipeline->add(impl_->demux);
+    if (impl_->demux->change_state(State::Paused) == StateChangeReturn::Failure) {
+        close();
+        return fail(ErrorCode::IoFailed, "TrackSource: demux failed to open source");
+    }
+
+    Pad* vp = impl_->demux->video_pad();
+    if (!vp) {
+        close();
+        return fail(ErrorCode::NotSupported, "TrackSource: source has no video stream");
+    }
+
+    CapsPtr vcaps = vp->current_caps();
+    if (vcaps && !vcaps->is_empty()) {
+        const auto& s = vcaps->structure_at(0);
+        if (const auto* w = s.find("width");  w && w->is<int64_t>()) {
+            impl_->width = static_cast<int32_t>(w->as<int64_t>());
+        }
+        if (const auto* h = s.find("height"); h && h->is<int64_t>()) {
+            impl_->height = static_cast<int32_t>(h->as<int64_t>());
+        }
+    }
+    impl_->duration = impl_->demux->duration();
+
+    if (!(impl_->egl_display && impl_->egl_share)) {
+        close();
+        return fail(ErrorCode::InvalidState,
+                    "TrackSource: no shared EGL context (call set_shared_egl_context)");
+    }
+    if (impl_->width <= 0 || impl_->height <= 0) {
+        close();
+        return fail(ErrorCode::NegotiationFailed, "TrackSource: unknown video size");
+    }
+
+    impl_->gl = std::make_unique<GlFrameCache>();
+    if (!impl_->gl->init(impl_->egl_display, impl_->egl_share, impl_->egl_config,
+                         impl_->width, impl_->height, kDefaultCacheBudget)) {
+        close();
+        return fail(ErrorCode::Internal, "TrackSource: GL cache init failed");
+    }
+
+    impl_->vdec = std::make_shared<AndroidVideoDecoder>(impl_->name + "-vdec");
+    impl_->vdec->set_output_mode(VideoDecoderOutputMode::Surface);
+    impl_->vdec->set_output_surface(impl_->gl->decoder_window());
+
+    impl_->collector = std::make_shared<CollectorSink>(impl_->name + "-collector");
+
+    impl_->pipeline->add(impl_->vdec);
+    impl_->pipeline->add(impl_->collector);
+
+    if (auto r = Pad::link(vp, impl_->vdec->sink_pad()); !r) {
+        close();
+        return fail(ErrorCode::Internal, "TrackSource: link demux->vdec failed");
+    }
+    if (auto r = Pad::link(impl_->vdec->src_pad(), impl_->collector->sink_pad()); !r) {
+        close();
+        return fail(ErrorCode::Internal, "TrackSource: link vdec->collector failed");
+    }
+
+    // 将解码器的输出caps传递给收集器
+    if (vcaps) {
+        if (auto efn = impl_->vdec->sink_pad()->event_fn()) {
+            efn(impl_->vdec->sink_pad(), Event::make_caps(vcaps));
+        }
+    }
+
+    // 将解码器和收集器的状态设置为暂停，以便解码器开始解码和收集器开始收集帧
+    if (impl_->pipeline->change_state(State::Paused) == StateChangeReturn::Failure) {
+        close();
+        return fail(ErrorCode::Internal, "TrackSource: graph failed to reach PAUSED");
+    }
+
+    impl_->opened = true;
+    AVF_INFO(TAG, "[%s] opened: %dx%d duration=%lldus source=%s",
+             impl_->name.c_str(), impl_->width, impl_->height,
+             (long long)impl_->duration.microseconds(),
+             impl_->source_fd >= 0 ? "fd" : impl_->source_url.c_str());
+    return ok();
+}
+
+void TrackSource::close() {
+    // Wake any worker blocked in collector->pop() before tearing down.
+    if (impl_->collector) impl_->collector->stop();
+
+    // Walk the whole graph to NULL first: this stops the demux read task and
+    // the codec (which is writing into our SurfaceTexture) before we destroy
+    // the GL cache that owns that SurfaceTexture.
+    if (impl_->pipeline) {
+        (void)impl_->pipeline->change_state(State::Null);
+    } else if (impl_->demux) {
+        (void)impl_->demux->change_state(State::Null);
+    }
+
+    // Drop elements (decoder before the GL cache it renders into), then GL.
+    impl_->collector.reset();
+    impl_->vdec.reset();
+    impl_->gl.reset();
+    impl_->demux.reset();
+    impl_->pipeline.reset();
+
+    impl_->opened            = false;
+    impl_->duration          = kClockTimeNone;
+    impl_->width             = 0;
+    impl_->height            = 0;
+    impl_->streaming         = false;
+    impl_->last_returned_pts = INT64_MIN;
+    impl_->frames_streamed   = 0;
+    AVF_INFO(TAG, "[%s] close", impl_->name.c_str());
+}
+
+Result<void> TrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) {
+    std::lock_guard<std::mutex> guard(impl_->get_mu);
+
+    if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
+        return fail(ErrorCode::InvalidState, "TrackSource: not open");
+    }
+
+    // Clamp the requested time into [0, duration).
+    int64_t target_ns = source_time.is_valid() ? source_time.nanoseconds() : 0;
+    if (target_ns < 0) target_ns = 0;
+    if (impl_->duration.is_valid() && impl_->duration.nanoseconds() > 0 &&
+        target_ns >= impl_->duration.nanoseconds()) {
+        target_ns = impl_->duration.nanoseconds() - 1;
+    }
+
+    // 快速路径：缓存命中，直接返回，无需解码。
+    {
+        int64_t hit_pts = 0;
+        if (uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
+            tex && impl_->gl->has_after(target_ns)) {
+            AVF_INFO(TAG, "get_frame_at %lldus: cache HIT tex=%u pts=%lldus",
+                     (long long)(target_ns / 1000), tex, (long long)(hit_pts / 1000));
+            out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(hit_pts)};
+            // Establish the streaming cursor at the jumped-to frame.
+            impl_->last_returned_pts = hit_pts;
+            impl_->streaming         = false;
+            return ok();
+        }
+    }
+    AVF_INFO(TAG, "get_frame_at %lldus: cache MISS -> seek+decode",
+             (long long)(target_ns / 1000));
+
+    impl_->gl->discard_all_frames();
+
+    // 未命中：seek 到 keyframe 并解码到 T。
+    if (impl_->pipeline->current_state() != State::Playing) {
+        if (impl_->pipeline->change_state(State::Playing) ==
+            StateChangeReturn::Failure) {
+            return fail(ErrorCode::Internal, "TrackSource: cannot start decode graph");
+        }
+    }
+
+    AVF_INFO(TAG, "get_frame_at: demux state before resume=%d",
+             static_cast<int>(impl_->demux->current_state()));
+    if (impl_->demux->current_state() != State::Playing) {
+        impl_->demux->change_state(State::Playing);
+    }
+    AVF_INFO(TAG, "get_frame_at: demux state after resume=%d",
+             static_cast<int>(impl_->demux->current_state()));
+
+    const uint32_t seqnum = ++impl_->seek_seqnum;
+    impl_->collector->begin_flush();   // 解除阻塞 chain + 丢弃 pre-seek 帧
+    impl_->gl->reset_latch();          // 下一个 keyframe PTS 可能小于最后一个 latch
+    AVF_INFO(TAG, "get_frame_at: begin_flush done, issuing seek seq=%u", seqnum);
+    // AVSEEK_FLAG_BACKWARD 跳转到 keyframe 在 target_ns 之下。
+    impl_->demux->seek(ClockTime(target_ns), seqnum);
+    AVF_INFO(TAG, "get_frame_at: seek issued seq=%u, waiting flushed", seqnum);
+    if (!impl_->collector->wait_flushed(seqnum)) {
+        return fail(ErrorCode::Cancelled, "TrackSource: flushed during seek");
+    }
+    AVF_INFO(TAG, "get_frame_at: wait_flushed returned seq=%u, draining", seqnum);
+
+    // 收集器，收集 post-seek 帧，并将其缓存（keyframe..T）。
+    // 停止一旦一个帧超过 T（前一个缓存的帧覆盖 T）或 at EOS。
+    // 每个 popped 缓存的 codec 槽被返回 exactly once。
+    uint32_t target_tex = 0, first_tex = 0;
+    int64_t  target_pts = INT64_MIN, first_pts = INT64_MIN;
+    int      budget = 1200;   // 防止无限循环
+    CollectorSink::Item item;
+
+    while (budget-- > 0) {
+        if (!impl_->collector->pop(item, /*timeout_ms=*/500)) break;  // stall/stop
+        if (item.eos) break;
+
+        const int64_t pts = item.pts_ns;
+        if (uint32_t cached = impl_->gl->lookup_exact(pts); cached) {
+            release_slot(item.buffer, false);            // already have it
+            if (!first_tex) { first_tex = cached; first_pts = pts; }
+            if (pts <= target_ns && pts > target_pts) { target_pts = pts; target_tex = cached; }
+            if (pts > target_ns) break;
+            continue;
+        }
+
+        release_slot(item.buffer, true);                // present into SurfaceTexture
+        int64_t latched = 0;
+        uint32_t tex = impl_->gl->capture_current(latched);
+        if (!tex) continue;                              // missed the latch; skip
+        if (!first_tex) { first_tex = tex; first_pts = latched; }
+        if (latched <= target_ns && latched > target_pts) { target_pts = latched; target_tex = tex; }
+        if (latched > target_ns) break;                  // overshot
+    }
+
+    // 停止读取，因为我们已经获取了帧。
+    impl_->demux->change_state(State::Paused);
+
+    {
+        constexpr int kLookaheadCap = 16;
+        CollectorSink::Item la;
+        for (int i = 0; i < kLookaheadCap &&
+                        impl_->gl->cache_size() + 1 < impl_->gl->cache_budget();
+             ++i) {
+            if (!impl_->collector->pop(la, /*timeout_ms=*/100)) break;  // drained
+            if (la.eos) { release_slot(la.buffer, false); break; }
+            if (impl_->gl->lookup_exact(la.pts_ns)) {
+                release_slot(la.buffer, false);   // already cached
+                continue;
+            }
+            release_slot(la.buffer, true);        // present into SurfaceTexture
+            int64_t latched = 0;
+            (void)impl_->gl->capture_current(latched);  // cache it; cursor unchanged
+        }
+    }
+
+    impl_->collector->begin_flush();
+
+    const uint32_t chosen     = target_tex ? target_tex : first_tex;
+    const int64_t  chosen_pts = target_tex ? target_pts : first_pts;
+    if (!chosen) {
+        AVF_WARN(TAG, "get_frame_at %lldus: no frame decoded (budget=%d)",
+                 (long long)(target_ns / 1000), budget);
+        return fail(ErrorCode::NotFound, "TrackSource: no frame decoded for time");
+    }
+    impl_->gl->finish();   // 在 sink 采样之前进行跨上下文同步
+    AVF_INFO(TAG, "get_frame_at %lldus: decoded chosen tex=%u pts=%lldus",
+             (long long)(target_ns / 1000), chosen, (long long)(chosen_pts / 1000));
+    out = CachedFrame{chosen, impl_->width, impl_->height, ClockTime(chosen_pts)};
+    // demux 被暂停在上面的；建立流式 cursor，以便一个 following
+    // advance_next() 从这里开始继续解码（无需重新 seek）。
+    impl_->last_returned_pts = chosen_pts;
+    impl_->streaming         = false;
+    AVF_INFO(TAG, "get_frame_at %lldus: returning ok (tex=%u)",
+             (long long)(target_ns / 1000), chosen);
+    return ok();
+}
+
+// 连续解码，获取下一帧，并将其渲染到SurfaceTexture中
+Result<void> TrackSource::advance_next(CachedFrame& out, bool& reached_eos) {
+    std::lock_guard<std::mutex> guard(impl_->get_mu);
+    reached_eos = false;
+
+    if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
+        return fail(ErrorCode::InvalidState, "TrackSource: not open");
+    }
+
+    // 快速路径：下一帧已经缓存，直接返回。
+    {
+        int64_t nxt_pts = 0;
+        if (uint32_t tex = impl_->gl->lookup_after(impl_->last_returned_pts, nxt_pts)) {
+            impl_->last_returned_pts = nxt_pts;
+            out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(nxt_pts)};
+            return ok();
+        }
+    }
+
+    if (!impl_->streaming) {
+        if (impl_->pipeline->current_state() != State::Playing &&
+            impl_->pipeline->change_state(State::Playing) ==
+                StateChangeReturn::Failure) {
+            return fail(ErrorCode::Internal, "TrackSource: cannot start decode graph");
+        }
+        impl_->collector->end_flush();
+        if (impl_->demux->current_state() != State::Playing) {
+            impl_->demux->change_state(State::Playing);
+        }
+        impl_->streaming = true;
+        AVF_INFO(TAG, "[%s] streaming forward: started at pts=%lldus",
+                 impl_->name.c_str(),
+                 impl_->last_returned_pts == INT64_MIN
+                     ? -1
+                     : (long long)(impl_->last_returned_pts / 1000));
+    }
+
+    // 收集器，获取下一帧，并将其渲染到SurfaceTexture中
+    CollectorSink::Item item;
+    int budget = 240;   // 防止无限循环
+    while (budget-- > 0) {
+        if (!impl_->collector->pop(item, /*timeout_ms=*/200)) {
+            return fail(ErrorCode::Timeout, "TrackSource: forward stream stalled");
+        }
+        if (item.eos) {
+            reached_eos = true;
+            out = CachedFrame{};   // empty: no frame at EOS
+            AVF_INFO(TAG, "[%s] streaming forward: EOS after %llu frames",
+                     impl_->name.c_str(),
+                     (unsigned long long)impl_->frames_streamed);
+            return ok();
+        }
+        const int64_t pts = item.pts_ns;
+        // Drop anything we've already handed out (defensive: a duplicate from a
+        // prior cache serve, or a frame <= the cursor after a resume).
+        if (pts <= impl_->last_returned_pts) {
+            release_slot(item.buffer, false);
+            continue;
+        }
+        release_slot(item.buffer, true);              // present into SurfaceTexture
+        int64_t latched = 0;
+        uint32_t tex = impl_->gl->capture_current(latched);
+        if (!tex) continue;                           // missed the latch; try next
+        impl_->gl->finish();                          // cross-context safe
+        impl_->last_returned_pts = latched;
+        ++impl_->frames_streamed;
+        out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(latched)};
+        return ok();
+    }
+    return fail(ErrorCode::Timeout, "TrackSource: forward stream budget exhausted");
+}
+
+// 获取下一帧
+Result<void> TrackSource::step_forward(CachedFrame& out, bool& reached_eos) {
+    return advance_next(out, reached_eos);
+}
+
+// 获取前一帧
+Result<void> TrackSource::step_backward(CachedFrame& out) {
+    if (!impl_->opened || !impl_->gl) {
+        return fail(ErrorCode::InvalidState, "TrackSource: not open");
+    }
+    const int64_t cursor = impl_->last_returned_pts;
+    if (cursor == INT64_MIN || cursor <= 0) {
+        // 没有帧返回，或已经到达开始：限制到第一帧 — 没有东西在开始之前。
+        return get_frame_at(ClockTime(0), out);
+    }
+    auto rc = get_frame_at(ClockTime(cursor - 1), out);
+    if (rc && out.pts.is_valid() && out.pts.nanoseconds() >= cursor) {
+        AVF_WARN(TAG, "[%s] step_backward did not move back: cursor=%lldus got=%lldus",
+                 impl_->name.c_str(), (long long)(cursor / 1000),
+                 (long long)(out.pts.nanoseconds() / 1000));
+    }
+    return rc;
+}
+
+ClockTime TrackSource::duration() const noexcept { return impl_->duration; }
+
+const std::string& TrackSource::name() const noexcept { return impl_->name; }
+
+}  // namespace android
+}  // namespace avf
+
+#endif  // __ANDROID__
