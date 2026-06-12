@@ -1,14 +1,14 @@
-# Multi-clip on a single video track (Track + clip activation) + Clip data model
+# Multi-clip on a single video track (VideoTrack + clip activation) + Clip data model
 
 > Source: ADR-0008. First multi-clip slice.
 
 ## What to build
 
-A `Track` that sequences multiple non-overlapping clips on one video track and
-serves `Track.get_frame_at(timeline_T)` by selecting the active clip, mapping
-timeline→source time, and pulling that clip's `TrackSource`. Clip boundaries are
-crossed seamlessly by **prefetching the next clip's `TrackSource`** (prerolled to
-its `source_in`) before the boundary; at most ~2 `TrackSource`s are open per
+A `VideoTrack` that sequences multiple non-overlapping clips on one video track and
+serves `VideoTrack.get_frame_at(timeline_T)` by selecting the active clip, mapping
+timeline→source time, and pulling that clip's `VideoTrackSource`. Clip boundaries are
+crossed seamlessly by **prefetching the next clip's `VideoTrackSource`** (prerolled to
+its `source_in`) before the boundary; at most ~2 `VideoTrackSource`s are open per
 track. Gaps render as black.
 
 Also land the **Clip data model** change: `ClipDescriptor` gains `source_in`,

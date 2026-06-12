@@ -818,7 +818,7 @@ FlowReturn FfmpegDemux::forward_packet(AVPacket* pkt, int stream_index) {
     }
     if (!pad || !stream) return FlowReturn::NotLinked;
 
-    // Pad intentionally not consumed (e.g. TrackSource links only video, leaving
+    // Pad intentionally not consumed (e.g. VideoTrackSource links only video, leaving
     // the audio pad dangling): drop the packet WITHOUT building a buffer or
     // pushing. Otherwise every audio packet would round-trip to a peerless pad,
     // return NotLinked, and spam the log — pure wasted work during every seek.

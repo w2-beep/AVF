@@ -312,6 +312,15 @@ bool AndroidAudioSink::open_stream() {
     return true;
 }
 
+size_t AndroidAudioSink::write_external(const void* data, size_t bytes) noexcept {
+    if (!ring_ || !data || bytes == 0) return 0;
+    return ring_->write(static_cast<const uint8_t*>(data), bytes);
+}
+
+void AndroidAudioSink::flush_external() noexcept {
+    if (ring_) ring_->reset();
+}
+
 ClockTime AndroidAudioSink::current_position() const noexcept {
     std::lock_guard<std::mutex> lk(pos_mu_);
     if (!last_render_pts_.is_valid()) {

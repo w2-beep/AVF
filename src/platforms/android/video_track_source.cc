@@ -1,4 +1,4 @@
-#include "avf/platforms/android/track_source.h"
+#include "avf/platforms/android/video_track_source.h"
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
@@ -28,13 +28,14 @@
 #include "avf/platforms/android/android_jvm.h"
 #include "avf/platforms/android/android_video_decoder.h"
 #include "avf/platforms/android/gl_surface_texture.h"
+#include "avf/platforms/android/gl_util.h"  // shared GL primitives (issue 0023)
 #include "avf/platforms/ffmpeg/ffmpeg_demux.h"
 
 namespace avf {
 namespace android {
 
 namespace {
-const char* const TAG = "avf::TrackSource";
+const char* const TAG = "avf::VideoTrackSource";
 
 // Default decoded-frame cache budget (textures). One GOP-aligned window's
 // worth; eviction policy refined in Step 4. 1080p RGBA ~8MB each.
@@ -62,48 +63,6 @@ uniform samplerExternalOES u_tex;
 void main() { frag = texture(u_tex, v_uv); }
 )";
 
-const float kQuadVertices[] = {
-    -1.0f, -1.0f, 0.0f, 0.0f,
-     1.0f, -1.0f, 1.0f, 0.0f,
-    -1.0f,  1.0f, 0.0f, 1.0f,
-     1.0f,  1.0f, 1.0f, 1.0f,
-};
-
-GLuint ts_compile_shader(GLenum type, const char* src) noexcept {
-    GLuint sh = glCreateShader(type);
-    if (!sh) return 0;
-    glShaderSource(sh, 1, &src, nullptr);
-    glCompileShader(sh);
-    GLint status = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &status);
-    if (!status) {
-        char log[512] = {0};
-        glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
-        AVF_ERROR(TAG, "shader compile failed: %s", log);
-        glDeleteShader(sh);
-        return 0;
-    }
-    return sh;
-}
-
-GLuint ts_link_program(GLuint vs, GLuint fs) noexcept {
-    GLuint prog = glCreateProgram();
-    if (!prog) return 0;
-    glAttachShader(prog, vs);
-    glAttachShader(prog, fs);
-    glLinkProgram(prog);
-    GLint status = 0;
-    glGetProgramiv(prog, GL_LINK_STATUS, &status);
-    if (!status) {
-        char log[512] = {0};
-        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
-        AVF_ERROR(TAG, "program link failed: %s", log);
-        glDeleteProgram(prog);
-        return 0;
-    }
-    return prog;
-}
-
 class GlFrameCache {
 public:
     ~GlFrameCache() { teardown(); }
@@ -114,47 +73,10 @@ public:
         height_ = height;
         budget_ = budget ? budget : kDefaultCacheBudget;
 
-        display_ = share_display ? static_cast<EGLDisplay>(share_display)
-                                 : eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (display_ == EGL_NO_DISPLAY) {
-            AVF_ERROR(TAG, "GlFrameCache: no EGL display");
-            return false;
-        }
-        EGLint maj = 0, min = 0;
-        eglInitialize(display_, &maj, &min);
-
-        const EGLint cfg_attrs[] = {
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_SURFACE_TYPE,    EGL_PBUFFER_BIT,
-            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0,
-            EGL_NONE,
-        };
-        EGLint num = 0;
-        if (!eglChooseConfig(display_, cfg_attrs, &config_, 1, &num) || num < 1) {
-            AVF_ERROR(TAG, "GlFrameCache: eglChooseConfig failed: 0x%x", eglGetError());
-            return false;
-        }
-
-        const EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-        context_ = eglCreateContext(display_, config_,
-                                    static_cast<EGLContext>(share_context),
-                                    ctx_attrs);
-        if (context_ == EGL_NO_CONTEXT) {
-            AVF_ERROR(TAG, "GlFrameCache: eglCreateContext (shared) failed: 0x%x",
-                      eglGetError());
-            return false;
-        }
-
-        const EGLint pb_attrs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
-        pbuffer_ = eglCreatePbufferSurface(display_, config_, pb_attrs);
-        if (pbuffer_ == EGL_NO_SURFACE) {
-            AVF_ERROR(TAG, "GlFrameCache: eglCreatePbufferSurface failed: 0x%x",
-                      eglGetError());
-            return false;
-        }
-        if (!eglMakeCurrent(display_, pbuffer_, pbuffer_, context_)) {
-            AVF_ERROR(TAG, "GlFrameCache: eglMakeCurrent failed: 0x%x", eglGetError());
+        // Headless ES3 context sharing the display sink's context (issue 0023),
+        // so the 2D textures blitted here are visible to the sink/Compositor.
+        if (!ctx_.init(share_display, share_context)) {
+            AVF_ERROR(TAG, "GlFrameCache: headless context init failed");
             return false;
         }
 
@@ -182,25 +104,18 @@ public:
         }
 
         // Blit program (OES -> 2D), quad VBO, FBO for render-to-texture.
-        GLuint vs = ts_compile_shader(GL_VERTEX_SHADER, kVertexShader);
-        GLuint fs = ts_compile_shader(GL_FRAGMENT_SHADER, kFragOES);
-        if (!vs || !fs) return false;
-        program_ = ts_link_program(vs, fs);
-        glDeleteShader(vs);
-        glDeleteShader(fs);
+        program_ = gl_build_program(kVertexShader, kFragOES);
         if (!program_) return false;
         u_tex_   = glGetUniformLocation(program_, "u_tex");
         u_xform_ = glGetUniformLocation(program_, "u_xform");
         a_pos_   = glGetAttribLocation(program_, "a_pos");
         a_uv_    = glGetAttribLocation(program_, "a_uv");
 
-        glGenBuffers(1, &quad_vbo_);
-        glBindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuadVertices), kQuadVertices,
-                     GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        if (!quad_.init()) return false;
 
         glGenFramebuffers(1, &fbo_);
+
+        ctx_.release();
 
         AVF_INFO(TAG, "GlFrameCache init ok: %dx%d budget=%zu decoder_win=%p",
                  width_, height_, budget_, (void*)st_.decoder_window);
@@ -210,6 +125,8 @@ public:
     [[nodiscard]] NativeWindowHandle decoder_window() const noexcept {
         return st_.decoder_window;
     }
+
+    bool make_current() { return ctx_.make_current(); }
 
     // 捕获当前帧，并将其渲染到SurfaceTexture中
     uint32_t capture_current(int64_t& out_pts_ns) {
@@ -250,14 +167,7 @@ public:
         glUniform1i(u_tex_, 0);
         if (u_xform_ >= 0) glUniformMatrix4fv(u_xform_, 1, GL_FALSE, xform);
 
-        glBindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
-        glEnableVertexAttribArray(a_pos_);
-        glVertexAttribPointer(a_pos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                              (void*)0);
-        glEnableVertexAttribArray(a_uv_);
-        glVertexAttribPointer(a_uv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                              (void*)(2 * sizeof(float)));
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        quad_.draw(a_pos_, a_uv_);
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         // 刷新缓冲区
@@ -333,29 +243,24 @@ public:
     }
 
     void teardown() {
-        if (display_ == EGL_NO_DISPLAY) return;
-        eglMakeCurrent(display_, pbuffer_, pbuffer_, context_);
+        if (!ctx_.ready()) return;
+        ctx_.make_current();
         for (auto& e : pool_) {
             if (e.tex) glDeleteTextures(1, &e.tex);
         }
         pool_.clear();
         if (fbo_)       glDeleteFramebuffers(1, &fbo_);
-        if (quad_vbo_)  glDeleteBuffers(1, &quad_vbo_);
+        quad_.teardown();
         if (program_)   glDeleteProgram(program_);
         if (oes_texture_) glDeleteTextures(1, &oes_texture_);
-        fbo_ = quad_vbo_ = program_ = oes_texture_ = 0;
+        fbo_ = program_ = oes_texture_ = 0;
 
         {
             EnvAttacher att;
             release_decoder_surface_texture(att.ok() ? att.env() : nullptr, st_);
         }
 
-        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (pbuffer_ != EGL_NO_SURFACE) eglDestroySurface(display_, pbuffer_);
-        if (context_ != EGL_NO_CONTEXT) eglDestroyContext(display_, context_);
-        pbuffer_ = EGL_NO_SURFACE;
-        context_ = EGL_NO_CONTEXT;
-        display_ = EGL_NO_DISPLAY;
+        ctx_.teardown();
     }
 
 private:
@@ -386,10 +291,8 @@ private:
         return tex;
     }
 
-    EGLDisplay display_ = EGL_NO_DISPLAY;
-    EGLContext context_ = EGL_NO_CONTEXT;
-    EGLSurface pbuffer_ = EGL_NO_SURFACE;
-    EGLConfig  config_  = nullptr;
+    GlHeadlessContext ctx_;   // shared pbuffer ES3 context (issue 0023)
+    GlQuad            quad_;  // shared full-screen quad VBO (issue 0023)
 
     DecoderSurfaceTexture st_;
     uint32_t oes_texture_ = 0;
@@ -398,7 +301,6 @@ private:
     int32_t  u_xform_ = -1;
     int32_t  a_pos_   = -1;
     int32_t  a_uv_    = -1;
-    uint32_t quad_vbo_ = 0;
     uint32_t fbo_      = 0;
 
     int32_t width_  = 0;
@@ -609,7 +511,7 @@ private:
 // ---------------------------------------------------------------------------
 // Impl
 // ---------------------------------------------------------------------------
-struct TrackSource::Impl {
+struct VideoTrackSource::Impl {
     std::string name;
 
     // Source — mutually exclusive (mirrors FfmpegDemux).
@@ -660,40 +562,40 @@ struct TrackSource::Impl {
 // ---------------------------------------------------------------------------
 // Ctor / dtor
 // ---------------------------------------------------------------------------
-TrackSource::TrackSource(std::string name) : impl_(std::make_unique<Impl>()) {
+VideoTrackSource::VideoTrackSource(std::string name) : impl_(std::make_unique<Impl>()) {
     impl_->name = std::move(name);
 }
 
-TrackSource::~TrackSource() {
+VideoTrackSource::~VideoTrackSource() {
     if (impl_) close();
 }
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
-void TrackSource::set_source_url(std::string url) {
+void VideoTrackSource::set_source_url(std::string url) {
     impl_->source_url = std::move(url);
     impl_->source_fd  = -1;
 }
 
-void TrackSource::set_source_fd(int fd) {
+void VideoTrackSource::set_source_fd(int fd) {
     impl_->source_fd = fd;
     impl_->source_url.clear();
 }
 
-void TrackSource::set_shared_egl_context(void* display, void* share_context,
+void VideoTrackSource::set_shared_egl_context(void* display, void* share_context,
                                          void* config) noexcept {
     impl_->egl_display = display;
     impl_->egl_share   = share_context;
     impl_->egl_config  = config;
 }
 
-Result<void> TrackSource::open() {
+Result<void> VideoTrackSource::open() {
     if (impl_->opened) return ok();
 
     if (impl_->source_url.empty() && impl_->source_fd < 0) {
         return fail(ErrorCode::InvalidState,
-                    "TrackSource: no source set (call set_source_url/fd)");
+                    "VideoTrackSource: no source set (call set_source_url/fd)");
     }
 
     impl_->pipeline = std::make_unique<Pipeline>(impl_->name + "-pipeline");
@@ -707,13 +609,13 @@ Result<void> TrackSource::open() {
     impl_->pipeline->add(impl_->demux);
     if (impl_->demux->change_state(State::Paused) == StateChangeReturn::Failure) {
         close();
-        return fail(ErrorCode::IoFailed, "TrackSource: demux failed to open source");
+        return fail(ErrorCode::IoFailed, "VideoTrackSource: demux failed to open source");
     }
 
     Pad* vp = impl_->demux->video_pad();
     if (!vp) {
         close();
-        return fail(ErrorCode::NotSupported, "TrackSource: source has no video stream");
+        return fail(ErrorCode::NotSupported, "VideoTrackSource: source has no video stream");
     }
 
     CapsPtr vcaps = vp->current_caps();
@@ -731,18 +633,18 @@ Result<void> TrackSource::open() {
     if (!(impl_->egl_display && impl_->egl_share)) {
         close();
         return fail(ErrorCode::InvalidState,
-                    "TrackSource: no shared EGL context (call set_shared_egl_context)");
+                    "VideoTrackSource: no shared EGL context (call set_shared_egl_context)");
     }
     if (impl_->width <= 0 || impl_->height <= 0) {
         close();
-        return fail(ErrorCode::NegotiationFailed, "TrackSource: unknown video size");
+        return fail(ErrorCode::NegotiationFailed, "VideoTrackSource: unknown video size");
     }
 
     impl_->gl = std::make_unique<GlFrameCache>();
     if (!impl_->gl->init(impl_->egl_display, impl_->egl_share, impl_->egl_config,
                          impl_->width, impl_->height, kDefaultCacheBudget)) {
         close();
-        return fail(ErrorCode::Internal, "TrackSource: GL cache init failed");
+        return fail(ErrorCode::Internal, "VideoTrackSource: GL cache init failed");
     }
 
     impl_->vdec = std::make_shared<AndroidVideoDecoder>(impl_->name + "-vdec");
@@ -756,11 +658,11 @@ Result<void> TrackSource::open() {
 
     if (auto r = Pad::link(vp, impl_->vdec->sink_pad()); !r) {
         close();
-        return fail(ErrorCode::Internal, "TrackSource: link demux->vdec failed");
+        return fail(ErrorCode::Internal, "VideoTrackSource: link demux->vdec failed");
     }
     if (auto r = Pad::link(impl_->vdec->src_pad(), impl_->collector->sink_pad()); !r) {
         close();
-        return fail(ErrorCode::Internal, "TrackSource: link vdec->collector failed");
+        return fail(ErrorCode::Internal, "VideoTrackSource: link vdec->collector failed");
     }
 
     // 将解码器的输出caps传递给收集器
@@ -773,7 +675,7 @@ Result<void> TrackSource::open() {
     // 将解码器和收集器的状态设置为暂停，以便解码器开始解码和收集器开始收集帧
     if (impl_->pipeline->change_state(State::Paused) == StateChangeReturn::Failure) {
         close();
-        return fail(ErrorCode::Internal, "TrackSource: graph failed to reach PAUSED");
+        return fail(ErrorCode::Internal, "VideoTrackSource: graph failed to reach PAUSED");
     }
 
     impl_->opened = true;
@@ -784,7 +686,7 @@ Result<void> TrackSource::open() {
     return ok();
 }
 
-void TrackSource::close() {
+void VideoTrackSource::close() {
     // Wake any worker blocked in collector->pop() before tearing down.
     if (impl_->collector) impl_->collector->stop();
 
@@ -814,12 +716,13 @@ void TrackSource::close() {
     AVF_INFO(TAG, "[%s] close", impl_->name.c_str());
 }
 
-Result<void> TrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) {
+Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) {
     std::lock_guard<std::mutex> guard(impl_->get_mu);
 
     if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
-        return fail(ErrorCode::InvalidState, "TrackSource: not open");
+        return fail(ErrorCode::InvalidState, "VideoTrackSource: not open");
     }
+    impl_->gl->make_current();  // bind our context (may have been displaced)
 
     // Clamp the requested time into [0, duration).
     int64_t target_ns = source_time.is_valid() ? source_time.nanoseconds() : 0;
@@ -852,7 +755,7 @@ Result<void> TrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) 
     if (impl_->pipeline->current_state() != State::Playing) {
         if (impl_->pipeline->change_state(State::Playing) ==
             StateChangeReturn::Failure) {
-            return fail(ErrorCode::Internal, "TrackSource: cannot start decode graph");
+            return fail(ErrorCode::Internal, "VideoTrackSource: cannot start decode graph");
         }
     }
 
@@ -872,7 +775,7 @@ Result<void> TrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) 
     impl_->demux->seek(ClockTime(target_ns), seqnum);
     AVF_INFO(TAG, "get_frame_at: seek issued seq=%u, waiting flushed", seqnum);
     if (!impl_->collector->wait_flushed(seqnum)) {
-        return fail(ErrorCode::Cancelled, "TrackSource: flushed during seek");
+        return fail(ErrorCode::Cancelled, "VideoTrackSource: flushed during seek");
     }
     AVF_INFO(TAG, "get_frame_at: wait_flushed returned seq=%u, draining", seqnum);
 
@@ -934,7 +837,7 @@ Result<void> TrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) 
     if (!chosen) {
         AVF_WARN(TAG, "get_frame_at %lldus: no frame decoded (budget=%d)",
                  (long long)(target_ns / 1000), budget);
-        return fail(ErrorCode::NotFound, "TrackSource: no frame decoded for time");
+        return fail(ErrorCode::NotFound, "VideoTrackSource: no frame decoded for time");
     }
     impl_->gl->finish();   // 在 sink 采样之前进行跨上下文同步
     AVF_INFO(TAG, "get_frame_at %lldus: decoded chosen tex=%u pts=%lldus",
@@ -950,13 +853,14 @@ Result<void> TrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) 
 }
 
 // 连续解码，获取下一帧，并将其渲染到SurfaceTexture中
-Result<void> TrackSource::advance_next(CachedFrame& out, bool& reached_eos) {
+Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos) {
     std::lock_guard<std::mutex> guard(impl_->get_mu);
     reached_eos = false;
 
     if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
-        return fail(ErrorCode::InvalidState, "TrackSource: not open");
+        return fail(ErrorCode::InvalidState, "VideoTrackSource: not open");
     }
+    impl_->gl->make_current();  // bind our context (may have been displaced)
 
     // 快速路径：下一帧已经缓存，直接返回。
     {
@@ -972,7 +876,7 @@ Result<void> TrackSource::advance_next(CachedFrame& out, bool& reached_eos) {
         if (impl_->pipeline->current_state() != State::Playing &&
             impl_->pipeline->change_state(State::Playing) ==
                 StateChangeReturn::Failure) {
-            return fail(ErrorCode::Internal, "TrackSource: cannot start decode graph");
+            return fail(ErrorCode::Internal, "VideoTrackSource: cannot start decode graph");
         }
         impl_->collector->end_flush();
         if (impl_->demux->current_state() != State::Playing) {
@@ -991,7 +895,7 @@ Result<void> TrackSource::advance_next(CachedFrame& out, bool& reached_eos) {
     int budget = 240;   // 防止无限循环
     while (budget-- > 0) {
         if (!impl_->collector->pop(item, /*timeout_ms=*/200)) {
-            return fail(ErrorCode::Timeout, "TrackSource: forward stream stalled");
+            return fail(ErrorCode::Timeout, "VideoTrackSource: forward stream stalled");
         }
         if (item.eos) {
             reached_eos = true;
@@ -1018,18 +922,18 @@ Result<void> TrackSource::advance_next(CachedFrame& out, bool& reached_eos) {
         out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(latched)};
         return ok();
     }
-    return fail(ErrorCode::Timeout, "TrackSource: forward stream budget exhausted");
+    return fail(ErrorCode::Timeout, "VideoTrackSource: forward stream budget exhausted");
 }
 
 // 获取下一帧
-Result<void> TrackSource::step_forward(CachedFrame& out, bool& reached_eos) {
+Result<void> VideoTrackSource::step_forward(CachedFrame& out, bool& reached_eos) {
     return advance_next(out, reached_eos);
 }
 
 // 获取前一帧
-Result<void> TrackSource::step_backward(CachedFrame& out) {
+Result<void> VideoTrackSource::step_backward(CachedFrame& out) {
     if (!impl_->opened || !impl_->gl) {
-        return fail(ErrorCode::InvalidState, "TrackSource: not open");
+        return fail(ErrorCode::InvalidState, "VideoTrackSource: not open");
     }
     const int64_t cursor = impl_->last_returned_pts;
     if (cursor == INT64_MIN || cursor <= 0) {
@@ -1045,9 +949,9 @@ Result<void> TrackSource::step_backward(CachedFrame& out) {
     return rc;
 }
 
-ClockTime TrackSource::duration() const noexcept { return impl_->duration; }
+ClockTime VideoTrackSource::duration() const noexcept { return impl_->duration; }
 
-const std::string& TrackSource::name() const noexcept { return impl_->name; }
+const std::string& VideoTrackSource::name() const noexcept { return impl_->name; }
 
 }  // namespace android
 }  // namespace avf

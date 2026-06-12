@@ -6,13 +6,13 @@
 
 Let the Editor **prepare** a clip for random access without starting playback,
 and serve frame-accurate seeks while paused. Introduce a single
-**timeline-worker** that owns the TrackSource and the shared GL context, and
+**timeline-worker** that owns the VideoTrackSource and the shared GL context, and
 split `prepare()` out of `play` so that after import the user can seek to any
 time and see the exact frame (with effects) before ever pressing play.
 
 Restructure the preview graph so **audio is a standalone push branch** that
 provides the master clock, and video no longer flows through the push video
-branch (it comes from the TrackSource via the timeline worker). The legacy push
+branch (it comes from the VideoTrackSource via the timeline worker). The legacy push
 video path stays in place until 0008.
 
 ## Acceptance criteria

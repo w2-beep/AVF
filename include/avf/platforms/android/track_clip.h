@@ -1,0 +1,44 @@
+// Shared timeline clip description used by both video and audio track layers.
+#pragma once
+
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+
+#include <string>
+
+#include "avf/core/clock_time.h"
+
+namespace avf {
+namespace android {
+
+// One clip placed on the timeline. source_out == kClockTimeNone means "to the
+// end of the source"; it is only allowed when the (sole) track holds a single
+// clip (with multiple clips every clip needs an explicit source_out so timeline
+// extents - and therefore gaps - are known without opening every decoder).
+//
+// `track_id` groups clips into tracks for the Mixer / Compositor fan-out
+// (issue 0013 / 0014): clips with the same `track_id` belong to the same track
+// and must not overlap; clips on DIFFERENT tracks are allowed to overlap and are
+// summed (audio) / composited z-order (video). An empty `track_id` is treated as
+// the implicit "track-0" - single-track callers that don't care can leave it unset.
+//
+// `gain` is consulted by AudioTrack only; 1.0 = unity, 0.0 = mute. Mixer-level
+// summing is responsible for soft-limiting after gain is applied (ADR-0007).
+//
+// `opacity` is consulted by the video Compositor only; range [0.0, 1.0] clamped
+// on use, 1.0 = fully opaque, 0.0 = fully transparent. The Compositor composites
+// tracks bottom-up in track order ("over" blend) and weights each top-track
+// contribution by this clip's opacity (ADR-0008, issue 0013).
+struct TrackClip {
+    std::string track_id;
+    std::string source_uri;
+    ClockTime   source_in{0};
+    ClockTime   source_out{kClockTimeNone};
+    ClockTime   timeline_start{0};
+    float       gain    = 1.0f;
+    float       opacity = 1.0f;
+};
+
+}  // namespace android
+}  // namespace avf
+
+#endif  // __ANDROID__

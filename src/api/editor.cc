@@ -3,47 +3,71 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <ctime>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 
-#include "avf/core/element.h"
-#include "avf/core/event.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
 #include "avf/core/pipeline.h"
-#include "avf/elements/queue.h"
 #include "avf/system/bus.h"
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
-#include "avf/platforms/android/android_audio_decoder.h"
 #include "avf/platforms/android/android_audio_sink.h"
 #include "avf/platforms/android/android_gl_video_sink.h"
-#include "avf/platforms/android/android_video_decoder.h"
 #include "avf/platforms/android/compositor.h"
-#include "avf/platforms/android/track_source.h"
-#include "avf/platforms/ffmpeg/ffmpeg_demux.h"
+#include "avf/platforms/android/mixer.h"
 #endif
 
 namespace avf {
 
 namespace {
 const char* const TAG = "avf::Editor";
+// Defined further down (anon namespace); forward-declared so the timeline
+// worker can read the monotonic clock too.
+int64_t monotonic_now_ns();
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Impl
 // ---------------------------------------------------------------------------
 struct Editor::Impl {
-    // Timeline state.
-    std::vector<std::string>     tracks;
+    // Timeline state. `tracks` is the explicit track stack (issue 0016):
+    // declaration order is the z-order (bottom→top), kind selects the role.
+    // It is the source of truth for compositing order; clips reference a track
+    // by id (an undeclared id auto-appends a Video track on top at prepare()).
+    struct DeclaredTrack {
+        std::string id;
+        TrackKind   kind = TrackKind::Video;
+    };
+    std::vector<DeclaredTrack>   tracks;
     std::vector<ClipDescriptor>  clips;
+
+    // Effect Track spans (issue 0017). For this slice every span is `global`
+    // scope (re-process the whole composite). `track_id` records which effect
+    // track owns the span (vestigial for global scope, load-bearing once
+    // track:<id> scope lands in 0018).
+    struct EffectSpanDesc {
+        std::string track_id;
+        std::string effect;
+        ClockTime   start{0};
+        ClockTime   end{0};
+    };
+    std::vector<EffectSpanDesc>  effect_spans;
+
+    // Normalise a clip/track id: an empty id is the implicit "track-0" so
+    // single-track callers that never set track_id still get one stable track.
+    static std::string norm_track_id(const std::string& id) {
+        return id.empty() ? std::string("track-0") : id;
+    }
 
     // Preview state.
     void* preview_surface = nullptr;
@@ -56,9 +80,10 @@ struct Editor::Impl {
     std::unique_ptr<Pipeline> pipeline;
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
-    ffmpeg::FfmpegDemux*           demux  = nullptr;
+    // Audio is fed exclusively by the pull Mixer + audio_loop (ADR-0007 /
+    // issue 0014). No element here owns the audio decoder: the AudioTrackSource
+    // inside each clip's AudioTrack does. Only the sinks live on Editor::Impl.
     android::AndroidGLVideoSink*   vsink  = nullptr;
-    android::AndroidAudioDecoder*  adec   = nullptr;
     android::AndroidAudioSink*     asink  = nullptr;
 #endif
 
@@ -76,8 +101,25 @@ struct Editor::Impl {
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
     // Root of the by-time video pull tree (ADR-0003). Single-track pass-through
-    // over one TrackSource today (issue 0011); multi-clip / multi-track later.
+    // over one VideoTrackSource today (issue 0011); multi-clip / multi-track later.
     std::unique_ptr<android::Compositor> tl_comp;
+
+    // Root of the by-time AUDIO pull tree (ADR-0007), the audio mirror of
+    // tl_comp. Present only for the multi-clip slice (single-clip preview still
+    // uses the legacy push audio branch; ADR-0007's full retirement is 0014).
+    // A dedicated audio mix worker pulls it block-by-block, converts the
+    // canonical f32 mix to S16 and fills the asink ring (paced by ring free
+    // space); the Oboe callback stays drain-only as the master clock.
+    std::unique_ptr<android::Mixer>       tl_mixer;
+    std::thread                           audio_thread;
+    std::mutex                            audio_mu;
+    std::condition_variable               audio_cv;
+    bool                                  audio_stop    = false;
+    bool                                  audio_running = false;  // produce vs idle
+    bool                                  audio_dirty   = false;  // (re)seek pending
+    ClockTime                             audio_start{0};         // (re)start cursor
+    void                                  audio_loop();
+
     std::thread                           tl_thread;
     std::mutex                            tl_mu;
     std::condition_variable               tl_cv;
@@ -128,18 +170,18 @@ struct Editor::Impl {
     // far behind the audio master clock — the catch-up release valve.
     std::atomic<uint64_t>                 tl_frames_dropped{0};
 
-    // Build the lean preview graph: standalone audio master-clock branch + the
-    // GL sink brought to PAUSED for EGL/present only (no push video branch).
+    // Composition rate (project fps) as a frame duration in ns (ADR-0011). The
+    // timeline worker produces exactly one composite per tick at this spacing,
+    // sampling each track's decode-ahead pump by timeline-time. Default 30 fps.
+    std::atomic<int64_t>                  project_frame_dur_ns{33'333'333};
+
+    // Build the lean preview graph: GL sink brought to PAUSED for EGL/present
+    // only (no push video branch) + audio sink brought to PAUSED for the master
+    // clock (the asink ring is fed by the audio_loop pulling tl_mixer; ADR-0007
+    // / issue 0014). The legacy push audio branch (demux→adec→asink) is retired.
     Result<void> build_preview_graph(const ClipDescriptor& clip);
     void         timeline_loop();
     void         teardown_timeline();
-    // Present a single seeked frame (get_frame_at -> present). Returns the pts
-    // applied (or kClockTimeNone on failure). Runs on the timeline worker.
-    void         present_seek(ClockTime target);
-    // Present one exact neighbour frame (issue 0007): dir>0 step_forward,
-    // dir<0 step_backward. Updates tl_last_applied on success; forward-past-EOS
-    // holds the current frame (no present, no eos_cb). Runs on the worker.
-    void         present_step(int dir);
     // Current audio master playback position in source-ns, or -1 if the audio
     // device has not produced a timestamp anchor yet. Lock-free / any thread.
     int64_t      master_now_ns() const;
@@ -198,7 +240,7 @@ Editor::~Editor() {
     if (!impl_) return;
     AVF_INFO(TAG, "Editor destructor start");
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
-    // Tear down a prepared timeline (worker owns the TrackSource + references
+    // Tear down a prepared timeline (worker owns the VideoTrackSource + references
     // the sink; teardown_timeline joins the worker then drops the pipeline).
     if (impl_->prepared_tl || impl_->tl_active) impl_->teardown_timeline();
 #endif
@@ -219,22 +261,67 @@ Editor::~Editor() {
 // ---------------------------------------------------------------------------
 // Timeline state
 // ---------------------------------------------------------------------------
-Result<void> Editor::add_track(const std::string& id) {
-    impl_->tracks.push_back(id);
+Result<void> Editor::add_track(const std::string& id, TrackKind kind) {
+    const std::string nid = Impl::norm_track_id(id);
+    // Re-declaring an existing track is a no-op (keeps its z-position). The
+    // declaration order of FIRST appearance is the z-order (issue 0016).
+    for (const auto& t : impl_->tracks) {
+        if (t.id == nid) return ok();
+    }
+    impl_->tracks.push_back({nid, kind});
     return ok();
 }
 
 Result<void> Editor::remove_track(const std::string& id) {
+    const std::string nid = Impl::norm_track_id(id);
     for (auto it = impl_->tracks.begin(); it != impl_->tracks.end(); ++it) {
-        if (*it == id) { impl_->tracks.erase(it); return ok(); }
+        if (it->id == nid) { impl_->tracks.erase(it); return ok(); }
     }
     return fail(ErrorCode::NotFound, "track not found");
 }
 
 Result<void> Editor::add_clip(ClipDescriptor c) {
-    // P1: single-clip preview only. We accept the descriptor unconditionally
-    // (multiple may be added), but prepare() will use only the first.
+    // Clips accumulate on a single video track; prepare() sorts them by
+    // timeline_start, validates non-overlap, and builds the Track (issue 0012).
     impl_->clips.push_back(std::move(c));
+    return ok();
+}
+
+Result<void> Editor::add_effect_span(const std::string& effect_track_id,
+                                     const std::string& effect,
+                                     ClockTime start, ClockTime end) {
+    if (effect.empty()) {
+        return fail(ErrorCode::InvalidArgument, "effect name is empty");
+    }
+    if (!start.is_valid() || !end.is_valid() || !(start < end)) {
+        return fail(ErrorCode::InvalidArgument,
+                    "effect span requires a valid start < end range");
+    }
+    // Validate the effect against the built-in vocabulary when it is known
+    // (empty on non-Android host builds, where we can't validate — accept).
+    const auto names = available_effects();
+    if (!names.empty() &&
+        std::find(names.begin(), names.end(), effect) == names.end()) {
+        return fail(ErrorCode::InvalidArgument, "unknown effect: " + effect);
+    }
+
+    const std::string nid = Impl::norm_track_id(effect_track_id);
+    // The owning track must be an Effect track. Auto-declare it on top if it
+    // does not exist yet; reject a clash with an existing non-Effect track.
+    bool found = false;
+    for (const auto& t : impl_->tracks) {
+        if (t.id == nid) {
+            if (t.kind != TrackKind::Effect) {
+                return fail(ErrorCode::InvalidArgument,
+                            "track '" + nid + "' is not an Effect track");
+            }
+            found = true;
+            break;
+        }
+    }
+    if (!found) impl_->tracks.push_back({nid, TrackKind::Effect});
+
+    impl_->effect_spans.push_back({nid, effect, start, end});
     return ok();
 }
 
@@ -258,17 +345,6 @@ std::vector<std::string> Editor::available_effects() const {
 // ---------------------------------------------------------------------------
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
-namespace {
-void replay_caps_to_peer(Pad* upstream_src_pad, Pad* downstream_sink_pad) {
-    if (!upstream_src_pad || !downstream_sink_pad) return;
-    auto caps = upstream_src_pad->current_caps();
-    if (!caps) return;
-    auto event_fn = downstream_sink_pad->event_fn();
-    if (!event_fn) return;
-    event_fn(downstream_sink_pad, Event::make_caps(caps));
-}
-}  // namespace
-
 Result<void> Editor::set_preview_surface(void* native_surface) {
     if (impl_->prepared_tl) {
         return fail(ErrorCode::InvalidState,
@@ -279,71 +355,34 @@ Result<void> Editor::set_preview_surface(void* native_surface) {
     return ok();
 }
 
-// ---------------------------------------------------------------------------
-// Timeline preview (ADR-0004): lean graph + timeline worker
-// ---------------------------------------------------------------------------
+/**
+ * 构建时间线预览图。
+ * 视频sink（EGL + present only; pull tree feeds it）。
+ * 音频sink（pull-fed by audio_loop; master clock provider）。
+ */
 Result<void> Editor::Impl::build_preview_graph(const ClipDescriptor& clip) {
-    pipeline = std::make_unique<Pipeline>("editor-preview");
-
-    auto demux_ptr = std::make_shared<ffmpeg::FfmpegDemux>("demux");
-    demux_ptr->set_source_url(clip.source_uri);
-    demux = demux_ptr.get();
-    if (auto rc = pipeline->add(demux_ptr); !rc) return rc;
-    if (demux_ptr->change_state(State::Paused) == StateChangeReturn::Failure) {
-        return fail(ErrorCode::IoFailed, "demuxer failed to open " + clip.source_uri);
-    }
-    if (!demux_ptr->video_pad()) {
-        return fail(ErrorCode::NotSupported, "clip has no video stream");
-    }
     if (!preview_surface) {
         return fail(ErrorCode::InvalidArgument, "preview surface not set");
     }
 
-    // ---- Video sink (EGL + present only; no push video branch) ----
+    pipeline = std::make_unique<Pipeline>("editor-preview");
+
     auto vsink_ptr = std::make_shared<android::AndroidGLVideoSink>("vsink");
     vsink_ptr->set_display_surface(
         static_cast<android::NativeWindowHandle>(preview_surface));
     vsink_ptr->set_effects(clip.effects);
     vsink = vsink_ptr.get();
     if (auto rc = pipeline->add(vsink_ptr); !rc) return rc;
-    // Bring the sink to PAUSED so its render thread comes up and EGL is ready:
-    // the timeline worker shares that context, and the parked render thread
-    // services present_external_2d (its wait predicate includes scrub_pending_).
-    // Push mode (default) — pull mode would try to pull a non-existent upstream.
+
     if (vsink_ptr->change_state(State::Paused) == StateChangeReturn::Failure) {
         return fail(ErrorCode::StateChangeFailed, "vsink -> PAUSED");
     }
 
-    // ---- Audio branch (standalone push branch → master clock) ----
-    if (auto* ap = demux_ptr->audio_pad()) {
-        auto a_pre = std::make_shared<Queue>("q-a-pre");
-        a_pre->set_max_size_buffers(32);
-        a_pre->set_max_size_bytes(256u * 1024u);
-        a_pre->set_max_size_time(ClockTime::from_milliseconds(500));
+    auto asink_ptr = std::make_shared<android::AndroidAudioSink>("asink");
+    asink_ptr->set_format(android::kAudioRate, android::kAudioChannels);
+    asink = asink_ptr.get();
+    if (auto rc = pipeline->add(asink_ptr); !rc) return rc;
 
-        auto adec_ptr  = std::make_shared<android::AndroidAudioDecoder>("adec");
-        auto asink_ptr = std::make_shared<android::AndroidAudioSink>("asink");
-        adec  = adec_ptr.get();
-        asink = asink_ptr.get();
-
-        if (auto rc = pipeline->add(a_pre);     !rc) return rc;
-        if (auto rc = pipeline->add(adec_ptr);  !rc) return rc;
-        if (auto rc = pipeline->add(asink_ptr); !rc) return rc;
-
-        if (auto rc = Pad::link(ap, a_pre->sink_pad()); !rc) {
-            return fail(ErrorCode::LinkFailed, "demux:audio_0 -> q-a-pre:sink");
-        }
-        if (auto rc = Pad::link(a_pre->src_pad(), adec_ptr->sink_pad()); !rc) {
-            return fail(ErrorCode::LinkFailed, "q-a-pre:src -> adec:sink");
-        }
-        if (auto rc = Pad::link(adec_ptr->src_pad(), asink_ptr->sink_pad()); !rc) {
-            return fail(ErrorCode::LinkFailed, "adec:src -> asink:sink");
-        }
-        replay_caps_to_peer(ap, adec_ptr->sink_pad());
-    }
-
-    // Bring the audio branch up to PAUSED (vsink already PAUSED). Async PAUSED
-    // with no data is expected and fine — we only need the clock, not flow.
     if (pipeline->change_state(State::Paused) == StateChangeReturn::Failure) {
         return fail(ErrorCode::StateChangeFailed, "pipeline -> PAUSED");
     }
@@ -351,8 +390,7 @@ Result<void> Editor::Impl::build_preview_graph(const ClipDescriptor& clip) {
         pipeline->set_clock(asink->audio_clock());
     }
 
-    // Bus wiring: errors / EOS. The first-frame signal fires from the timeline
-    // worker (first successful present), not from a push preroll AsyncDone.
+    // 总线布线：错误/EOS。第一帧信号来自时间线工作线程（第一次成功呈现），而不是来自push预roll AsyncDone。
     pipeline->bus_object()->enable_watcher([this](MessagePtr msg) {
         if (!msg) return;
         switch (msg->type()) {
@@ -376,8 +414,7 @@ Result<void> Editor::Impl::build_preview_graph(const ClipDescriptor& clip) {
         }
     });
 
-    AVF_INFO(TAG, "build_preview_graph: lean graph at PAUSED (audio=%s)",
-             asink ? "yes" : "no");
+    AVF_INFO(TAG, "build_preview_graph: lean graph at PAUSED (vsink+asink)");
     return ok();
 }
 
@@ -397,16 +434,66 @@ void Editor::Impl::timeline_loop() {
         return;
     }
 
+    // 将打开的Tracks转换为每个track的解码提前泵。
+    // 从此以后，工作线程永远不会在这个线程上解码——它按固定合成率按timeline-time采样每个泵的ready-ring，并复合。
+    if (auto rc = tl_comp->start_pumps(); !rc) {
+        AVF_ERROR(TAG, "timeline: start_pumps failed: %s",
+                  rc.error().message().c_str());
+        tl_comp->close();
+        return;
+    }
+
+    // 呈现一个复合的CachedFrame（texture或黑色），精确地触发一次第一帧回调。
+    auto present_frame = [this](const android::CachedFrame& f) {
+        if (f.black && vsink) {
+            vsink->present_black();
+        } else if (f.texture && vsink) {
+            vsink->present_external_2d(f.texture, f.width, f.height);
+        } else {
+            return;
+        }
+        tl_last_applied = f.pts;
+        if (!tl_first_presented) {
+            tl_first_presented = true;
+            auto cb = first_frame_cb;
+            if (cb) post_to_notify([cb]() { cb(); });
+        }
+    };
+
+    // 按timeline-time t采样复合，并呈现它（一个单帧——泵已经重新定位并等待）。用于seek/step。
+    auto present_at = [&](ClockTime t) {
+        android::CachedFrame f;
+        bool all_eos = false;
+        if (auto rc = tl_comp->sample_composite(t, f, all_eos); !rc) {
+            AVF_WARN(TAG, "timeline: sample_composite failed: %s",
+                     rc.error().message().c_str());
+            return;
+        }
+        present_frame(f);
+    };
+
+    // 将timeline-time量化到绝对合成网格（k·frame_dur）
+    auto snap_grid = [this](int64_t ns) -> int64_t {
+        if (ns <= 0) return 0;
+        const int64_t d = project_frame_dur_ns.load(std::memory_order_relaxed);
+        return d > 0 ? (ns / d) * d : ns;
+    };
+
     /**
-     * 这个 for(;;) 是时间线工作线程的事件循环:在锁内睡着等"停止/跳转/播放"三类事件,
-     * 醒来后取状态快照立即解锁;停止就退出、有跳转就定格那一帧、
-     * 在播放就顺序取帧并用音频主时钟节拍同步呈现——
-     * 所有耗时操作都在锁外且可被随时打断,保证 UI 操作响应迅速、音视频同步、seek 与播放互不打架。
+     * 事件循环:等"停止/跳转/步进/播放"。跳转/步进重定位 pump 并定格一帧;
+     * 播放时按固定合成帧率(project fps)推进 tick,每个 tick 用音频主时钟节拍
+     * 等待,然后只读采样各 pump 的 ready-ring 合成呈现——本线程不解码。
      */
+    constexpr int64_t kMasterClockWarmupCapNs = 200'000'000LL;
+    int64_t gate_deadline_ns = -1;  // -1 = re-arm on next stall
+    int64_t tick_pts_ns      = -1;  // current composition tick (timeline ns)
+    bool    pumps_playing    = false;
+    int64_t dur_ns           = -1;  // timeline length (lazy)
+
     for (;;) {
         bool      do_seek = false;
         bool      playing = false;
-        int       step_dir = 0;   // -1 / 0 / +1 — consume one frame per loop
+        int       step_dir = 0;   // -1 / 0 / +1 — consume one step per loop
         ClockTime target;
         {
             std::unique_lock<std::mutex> lk(tl_mu);
@@ -418,9 +505,8 @@ void Editor::Impl::timeline_loop() {
                 target          = tl_target;   // 合并最新的目标时间
                 tl_has_target   = false;
                 do_seek         = true;
-                tl_step_pending = 0;           // Q3: 绝对 seek 作废排队的相对 step
+                tl_step_pending = 0;           // 绝对 seek 作废排队的相对 step
             } else if (tl_step_pending != 0) {
-                // Q2: 带符号累加器，一次消费一帧，前进/后退自然抵消。
                 step_dir         = (tl_step_pending > 0) ? +1 : -1;
                 tl_step_pending -= step_dir;
             } else {
@@ -428,149 +514,201 @@ void Editor::Impl::timeline_loop() {
             }
         }
 
+        const int64_t frame_dur_ns =
+            project_frame_dur_ns.load(std::memory_order_relaxed);
+
         if (do_seek) {
-            present_seek(target);
+            // 将目标时间量化到绝对合成网格。
+            const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
+            tl_comp->seek(ClockTime(g));
+            tl_comp->wait_pumps_ready(/*timeout_ms=*/300);
+            tick_pts_ns = g;
+            present_at(ClockTime(g));
             std::lock_guard<std::mutex> lk(tl_mu);
             pace_wall_base_ns = -1;
             pace_pts_base_ns  = -1;
+            gate_deadline_ns  = -1;  // a fresh seek re-arms the warmup hold
             continue;
         }
 
         if (step_dir != 0) {
-            present_step(step_dir);
+            // 按project-fps网格步进一个合成帧（所以一个步进移动到相邻的export帧，精确地；ADR-0011）。
+            const int64_t base = snap_grid((tick_pts_ns >= 0)
+                ? tick_pts_ns
+                : (tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0));
+            int64_t nt = base + step_dir * frame_dur_ns;
+            if (nt < 0) nt = 0;
+            tl_comp->seek(ClockTime(nt));
+            tl_comp->wait_pumps_ready(/*timeout_ms=*/300);
+            tick_pts_ns = nt;
+            present_at(ClockTime(nt));
             continue;
         }
 
-        if (!playing) continue;
+        if (!playing) {
+            if (pumps_playing) { tl_comp->pause(); pumps_playing = false; }
+            gate_deadline_ns = -1;
+            continue;
+        }
 
-        // 检查音频主时钟是否存在且是否已经准备好
+        if (!pumps_playing) {
+            tl_comp->play();
+            pumps_playing = true;
+            if (tick_pts_ns < 0) {
+                tick_pts_ns = snap_grid(
+                    tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0);
+            }
+        }
+
         const bool audio_master = (asink && asink->audio_clock());
         if (audio_master && master_now_ns() < 0) {
-            std::unique_lock<std::mutex> lk(tl_mu);
-            tl_cv.wait_for(lk, std::chrono::milliseconds(10), [this] {
-                return tl_stop || tl_has_target || !tl_playing;
-            });
-            continue;
+            const int64_t mono = monotonic_now_ns();
+            if (gate_deadline_ns < 0) gate_deadline_ns = mono + kMasterClockWarmupCapNs;
+            if (mono < gate_deadline_ns) {
+                std::unique_lock<std::mutex> lk(tl_mu);
+                tl_cv.wait_for(lk, std::chrono::milliseconds(10), [this] {
+                    return tl_stop || tl_has_target || !tl_playing;
+                });
+                continue;
+            }
+        } else {
+            gate_deadline_ns = -1;
         }
 
-        // 时钟paced 前进，获取下一帧，并将其渲染到SurfaceTexture中
+        // 推进一个合成帧。
+        tick_pts_ns += frame_dur_ns;
+        // 如果落后于主时钟，追赶：按'now'量化到合成网格，以便播放保持实时而不是爬过一个 backlog。
+        constexpr int64_t kLateDropThresholdNs = 300'000'000LL;  // 300ms
+        const int64_t now_ns = master_now_ns();
+        if (now_ns >= 0 && now_ns - tick_pts_ns > kLateDropThresholdNs) {
+            tick_pts_ns = (now_ns / frame_dur_ns) * frame_dur_ns;
+            tl_frames_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // 告诉泵我们在哪里（解码提前边界）并等待合成帧。
+        tl_comp->set_playhead(ClockTime(tick_pts_ns));
+        if (!pace_until(ClockTime(tick_pts_ns))) continue;
+
         android::CachedFrame f;
-        bool reached_eos = false;
-        auto rc = tl_comp->advance_next(f, reached_eos);
-        if (!rc) {
-            AVF_WARN(TAG, "timeline: advance_next failed: %s",
+        bool all_eos = false;
+        if (auto rc = tl_comp->sample_composite(ClockTime(tick_pts_ns), f, all_eos);
+            !rc) {
+            AVF_WARN(TAG, "timeline: sample_composite failed: %s",
                      rc.error().message().c_str());
             continue;
         }
-        if (reached_eos) {
+
+        if (dur_ns < 0) {
+            const ClockTime d = tl_comp->duration();
+            dur_ns = d.is_valid() ? d.nanoseconds() : 0;
+        }
+        if (all_eos && dur_ns > 0 && tick_pts_ns >= dur_ns) {
             AVF_INFO(TAG, "timeline: playback reached EOS");
+            tl_comp->pause();
+            pumps_playing = false;
             { std::lock_guard<std::mutex> lk(tl_mu); tl_playing = false; }
             auto cb = eos_cb;
             if (cb) post_to_notify([cb]() { cb(); });
             continue;
         }
 
-        // 等待帧的PTS，如果停止或中断，则返回false
-        if (!pace_until(f.pts)) continue;
-
-        // 如果帧的PTS落后于音频主时钟太远，则跳过呈现，并继续下一个帧
-        constexpr int64_t kLateDropThresholdNs = 300'000'000LL;  // 300ms
-        const int64_t now_ns  = master_now_ns();
-        const int64_t late_ns = (now_ns >= 0 && f.pts.is_valid())
-                                    ? now_ns - f.pts.nanoseconds()
-                                    : 0;
-        if (late_ns > kLateDropThresholdNs && tl_first_presented) {
-            tl_last_applied = f.pts;  // playhead still advances past the drop
-            const uint64_t d =
-                tl_frames_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (d == 1 || (d % 30) == 0) {
-                AVF_WARN(TAG,
-                         "timeline: dropped late frame pts=%lldms late=%lldms "
-                         "(total dropped=%llu)",
-                         (long long)(f.pts.nanoseconds() / 1'000'000),
-                         (long long)(late_ns / 1'000'000),
-                         (unsigned long long)d);
-            }
-            continue;
-        }
-
-        if (f.texture && vsink) {
-            vsink->present_external_2d(f.texture, f.width, f.height);
-            tl_last_applied = f.pts;
-            if (!tl_first_presented) {
-                tl_first_presented = true;
-                auto cb = first_frame_cb;
-                if (cb) post_to_notify([cb]() { cb(); });
-                AVF_INFO(TAG, "timeline: first frame presented");
-            }
-        }
+        present_frame(f);
     }
     tl_comp->close();
 }
 
-void Editor::Impl::present_seek(ClockTime target) {
-    AVF_INFO(TAG, "timeline worker: target=%lldms",
-             static_cast<long long>(target.nanoseconds() / 1'000'000));
-    android::CachedFrame f;
-    auto rc = tl_comp->get_frame_at(target, f);
-    if (!rc) {
-        AVF_WARN(TAG, "timeline: get_frame_at(%lld ns) failed: %s",
-                 static_cast<long long>(target.nanoseconds()),
-                 rc.error().message().c_str());
-        return;
-    }
-    if (f.texture && vsink) {
-        vsink->present_external_2d(f.texture, f.width, f.height);
-        tl_last_applied = f.pts;
-        if (!tl_first_presented) {
-            tl_first_presented = true;
-            auto cb = first_frame_cb;
-            if (cb) post_to_notify([cb]() { cb(); });
-            AVF_INFO(TAG, "timeline: first frame presented");
-        }
-    } else {
-        AVF_WARN(TAG, "timeline worker: no texture/vsink (tex=%u)", f.texture);
-    }
-}
+/**
+ * 音频混合工作线程。
+ * 拉取Mixer块，将规范的f32混合转换为设备S16，并填充asink环，按环空闲空间（背压）。
+ * 与视频时间线工作线程镜像，但由环而不是时钟驱动——因为音频是主时钟，必须领先于设备。
+ */
+void Editor::Impl::audio_loop() {
+    auto* mixer = tl_mixer.get();
+    auto* sink  = asink;
+    if (!mixer || !sink) return;
 
-void Editor::Impl::present_step(int dir) {
-    android::CachedFrame f;
-    if (dir > 0) {
-        bool reached_eos = false;
-        auto rc = tl_comp->step_forward(f, reached_eos);
-        if (!rc) {
-            AVF_WARN(TAG, "timeline: step_forward failed: %s",
-                     rc.error().message().c_str());
-            return;
-        }
-        // Q4: 顶到 EOS —— 静默保持当前帧，不 present、不更新游标、不触发 eos_cb。
-        if (reached_eos) {
-            AVF_INFO(TAG, "timeline: step_forward at EOS, holding last frame");
-            return;
-        }
-    } else {
-        // step_backward 在游标 <=0 时自动 clamp 到首帧（返回首帧纹理）。
-        auto rc = tl_comp->step_backward(f);
-        if (!rc) {
-            AVF_WARN(TAG, "timeline: step_backward failed: %s",
-                     rc.error().message().c_str());
-            return;
-        }
-    }
+    std::vector<int16_t> s16;
 
-    if (f.texture && vsink) {
-        vsink->present_external_2d(f.texture, f.width, f.height);
-        tl_last_applied = f.pts;
-        if (!tl_first_presented) {
-            tl_first_presented = true;
-            auto cb = first_frame_cb;
-            if (cb) post_to_notify([cb]() { cb(); });
+    // Convert one canonical block to S16 and write it to the ring, blocking on a
+    // full ring. Returns false if pause/seek/stop interrupted the write.
+    auto write_block = [&](android::AudioBlock& b) -> bool {
+        const int64_t frames = b.frames;
+        if (frames <= 0) return true;
+        s16.resize(static_cast<size_t>(frames) * android::kAudioChannels);
+        if (b.silent || b.samples.empty()) {
+            std::fill(s16.begin(), s16.end(), static_cast<int16_t>(0));
+        } else {
+            for (size_t i = 0; i < s16.size() && i < b.samples.size(); ++i) {
+                float v = std::max(-1.0f, std::min(1.0f, b.samples[i]));
+                s16[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
+            }
         }
-        AVF_INFO(TAG, "timeline: stepped %s -> pts=%lldms",
-                 dir > 0 ? "fwd" : "back",
-                 static_cast<long long>(f.pts.nanoseconds() / 1'000'000));
-    } else {
-        AVF_WARN(TAG, "timeline: step produced no texture (tex=%u)", f.texture);
+        const auto* p = reinterpret_cast<const uint8_t*>(s16.data());
+        size_t rem = s16.size() * sizeof(int16_t);
+        while (rem > 0) {
+            {
+                std::lock_guard<std::mutex> lk(audio_mu);
+                if (audio_stop || !audio_running || audio_dirty) return false;
+            }
+            const size_t n = sink->write_external(p, rem);
+            if (n == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            p += n;
+            rem -= n;
+        }
+        return true;
+    };
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(audio_mu);
+            audio_cv.wait(lk, [this] { return audio_stop || audio_running; });
+            if (audio_stop) return;
+        }
+
+        ClockTime start;
+        {
+            std::lock_guard<std::mutex> lk(audio_mu);
+            start       = audio_start;
+            audio_dirty = false;
+        }
+
+        // (Re)anchor the producer at `start`: flush stale audio, seek the Mixer.
+        sink->flush_external();
+        android::AudioBlock blk;
+        if (auto rc = mixer->get_block_at(start, blk); !rc) {
+            std::unique_lock<std::mutex> lk(audio_mu);
+            audio_cv.wait_for(lk, std::chrono::milliseconds(20), [this] {
+                return audio_stop || audio_dirty || !audio_running;
+            });
+            if (audio_stop) return;
+            continue;
+        }
+        if (!write_block(blk)) continue;
+
+        // Stream forward until paused / sought / stopped / end-of-timeline.
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(audio_mu);
+                if (audio_stop) return;
+                if (!audio_running || audio_dirty) break;
+            }
+            bool reos = false;
+            if (auto rc = mixer->advance_next(blk, reos); !rc) break;
+            if (reos) {
+                // Timeline audio ended: stop feeding; the ring drains to silence
+                // while the device clock keeps advancing. Wait for a new command.
+                std::unique_lock<std::mutex> lk(audio_mu);
+                audio_cv.wait(lk, [this] {
+                    return audio_stop || audio_dirty || !audio_running;
+                });
+                if (audio_stop) return;
+                break;
+            }
+            if (!write_block(blk)) break;
+        }
     }
 }
 
@@ -642,6 +780,16 @@ bool Editor::Impl::pace_until(ClockTime pts) {
 }
 
 void Editor::Impl::teardown_timeline() {
+    // Stop the audio mix worker before tearing down the Mixer it pulls.
+    {
+        std::lock_guard<std::mutex> lk(audio_mu);
+        audio_stop    = true;
+        audio_running = false;
+    }
+    audio_cv.notify_all();
+    if (audio_thread.joinable()) audio_thread.join();
+    tl_mixer.reset();
+
     if (tl_active) {
         {
             std::lock_guard<std::mutex> lk(tl_mu);
@@ -661,9 +809,7 @@ void Editor::Impl::teardown_timeline() {
         pipeline->bus_object()->disable_watcher();
         pipeline.reset();
     }
-    demux = nullptr;
     vsink = nullptr;
-    adec  = nullptr;
     asink = nullptr;
     prepared_tl = false;
     tl_first_presented = false;
@@ -677,13 +823,59 @@ Result<void> Editor::prepare() {
     if (impl_->clips.empty()) {
         return fail(ErrorCode::InvalidState, "no clip added; call add_clip first");
     }
-    if (impl_->clips.size() > 1) {
-        return fail(ErrorCode::NotSupported,
-                    "multi-clip preview not supported in P1");
+
+    /**
+     * 构建时间线的扁平剪辑列表并验证放置（issues 0012 / 0014）：每个剪辑需要一个显式的source_out（在pull Mixer上统一音频，时间线的范围必须在开始时知道，以便计划间隙/总和）。
+     * 同一track的剪辑不能重叠；不同track的剪辑可以重叠（Mixer总和它们，Compositor将在0013中z-order复合它们）。空track_id是隐式的"track-0"。
+     */
+    std::vector<android::TrackClip> track_clips;
+    track_clips.reserve(impl_->clips.size());
+    for (const auto& c : impl_->clips) {
+        android::TrackClip tc;
+        tc.track_id       = c.track_id;
+        tc.source_uri     = c.source_uri;
+        tc.source_in      = c.source_in.is_valid()      ? c.source_in      : ClockTime(0);
+        tc.source_out     = c.source_out;
+        tc.timeline_start = c.timeline_start.is_valid() ? c.timeline_start : ClockTime(0);
+        tc.gain           = c.gain;
+        tc.opacity        = c.opacity;
+        track_clips.push_back(std::move(tc));
     }
 
-    const ClipDescriptor& clip = impl_->clips.front();
-    if (auto rc = impl_->build_preview_graph(clip); !rc) {
+    std::sort(track_clips.begin(), track_clips.end(),
+              [](const android::TrackClip& a, const android::TrackClip& b) {
+                  if (a.track_id != b.track_id) return a.track_id < b.track_id;
+                  return a.timeline_start < b.timeline_start;
+              });
+    {
+        // Count clips per track to know which tracks are "single-clip".
+        std::map<std::string, size_t> per_track_count;
+        for (const auto& tc : track_clips) ++per_track_count[tc.track_id];
+        for (const auto& tc : track_clips) {
+            if (!tc.source_out.is_valid() && per_track_count[tc.track_id] > 1) {
+                return fail(ErrorCode::InvalidArgument,
+                            "multi-clip track requires explicit source_out on every clip");
+            }
+        }
+    }
+    // Per-track non-overlap: walk runs of identical track_id.
+    for (size_t i = 0; i + 1 < track_clips.size(); ++i) {
+        if (track_clips[i].track_id != track_clips[i + 1].track_id) continue;
+        if (!track_clips[i].source_out.is_valid()) continue;  // tail clip; harmless
+        const ClockTime end_i = track_clips[i].timeline_start +
+            (track_clips[i].source_out - track_clips[i].source_in);
+        if (end_i > track_clips[i + 1].timeline_start) {
+            return fail(ErrorCode::InvalidArgument,
+                        "clips on one track must not overlap");
+        }
+    }
+
+    const ClipDescriptor* first = &impl_->clips.front();
+    for (const auto& c : impl_->clips) {
+        if (c.timeline_start < first->timeline_start) first = &c;
+    }
+
+    if (auto rc = impl_->build_preview_graph(*first); !rc) {
         impl_->teardown_timeline();
         return rc;
     }
@@ -693,14 +885,55 @@ Result<void> Editor::prepare() {
         return fail(ErrorCode::InvalidState, "prepare: sink EGL not ready");
     }
 
-    // Compositor (pull-tree root) over the clip, sharing the sink's GL context.
-    // Single-track pass-through for now (issue 0011).
-    impl_->tl_uri = clip.source_uri;
+    std::vector<std::string> z_order;
+    auto push_unique = [&](const std::string& id) {
+        if (std::find(z_order.begin(), z_order.end(), id) == z_order.end()) {
+            z_order.push_back(id);
+        }
+    };
+    for (const auto& t : impl_->tracks) {
+        if (t.kind == TrackKind::Effect) continue;
+        push_unique(t.id);
+    }
+    for (const auto& c : impl_->clips) {
+        push_unique(Impl::norm_track_id(c.track_id));
+    }
+
+    // Compositor (pull-tree root) over the track, sharing the sink's GL context.
+    impl_->tl_uri = first->source_uri;
     impl_->tl_comp = std::make_unique<android::Compositor>("timeline-comp");
-    impl_->tl_comp->set_source_url(impl_->tl_uri);
+    impl_->tl_comp->set_clips(track_clips);  // copy; the Mixer needs them too
+    impl_->tl_comp->set_track_order(z_order);  // explicit z-order (issue 0016)
+
+    // 全局效果Track跨度（issue 0017）：对于这个切片，每个跨度都是全局范围，所以它们直接平铺到Compositor的复合传递中。
+    if (!impl_->effect_spans.empty()) {
+        std::vector<android::EffectSpan> spans;
+        spans.reserve(impl_->effect_spans.size());
+        for (const auto& s : impl_->effect_spans) {
+            spans.push_back({s.effect, s.start, s.end});
+        }
+        const size_t n = spans.size();
+        impl_->tl_comp->set_effect_spans(std::move(spans));
+        AVF_INFO(TAG, "prepare: %zu global effect span(s)", n);
+    }
     impl_->tl_comp->set_shared_egl_context(impl_->vsink->egl_display(),
                                            impl_->vsink->egl_context(),
                                            impl_->vsink->egl_config());
+
+    impl_->tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
+    impl_->tl_mixer->set_clips(std::move(track_clips));
+    if (auto rc = impl_->tl_mixer->open(); !rc) {
+        impl_->teardown_timeline();
+        return rc;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->audio_mu);
+        impl_->audio_stop    = false;
+        impl_->audio_running = false;
+        impl_->audio_dirty   = false;
+    }
+    impl_->audio_thread =
+        std::thread([impl = impl_.get()] { impl->audio_loop(); });
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         impl_->tl_stop            = false;
@@ -728,10 +961,12 @@ Result<void> Editor::prepare() {
     }
 
     impl_->prepared_tl = true;
-    AVF_INFO(TAG, "prepared timeline over %s", impl_->tl_uri.c_str());
+    AVF_INFO(TAG, "prepared timeline over %s (%zu clip(s))", impl_->tl_uri.c_str(),
+             impl_->clips.size());
 
-    // 呈现第一帧
-    const ClockTime in = clip.t_start.is_valid() ? clip.t_start : ClockTime(0);
+    // Present the first frame: seek to the first clip's timeline start.
+    const ClockTime in =
+        first->timeline_start.is_valid() ? first->timeline_start : ClockTime(0);
     (void)seek(in);
     return ok();
 }
@@ -755,18 +990,20 @@ Result<void> Editor::seek(ClockTime position) {
     }
 
     if (playing) {
-        // 重新定位音频主分支到目标位置。
-        // 它的 demux 与视频 TrackSource 独立（ADR-0005），并独自进行 seek；
-        // GStreamer 风格的 flush + 新段重新定位音频。
-        // 然后重新锚定音频主时钟，以便工作线程持有 seeked 视频帧，直到新的音频可听为止，然后从目标位置恢复。
-        if (impl_->demux) impl_->demux->seek(position, /*seqnum=*/0);
+        // 1. 重置设备时钟锚点并启动主时钟宽容窗口，以便时间线工作线程在新的音频可听时hold住post-seek视频帧；
+        // 2. 告诉混合工作线程新的目标以重新锚定。
         if (impl_->asink && impl_->asink->audio_clock()) {
             impl_->asink->audio_clock()->reset_anchor();
         }
         impl_->invalidate_clock_anchor(target_ns, kSeekReanchorGraceNs);
+        {
+            std::lock_guard<std::mutex> lk(impl_->audio_mu);
+            impl_->audio_start = position;
+            impl_->audio_dirty = true;
+            impl_->audio_cv.notify_all();
+        }
     } else {
-        // 暂停：音频读取器是空闲的。现在定位视频帧并保持；
-        // 延迟音频重新定位到下一个 play()，以便我们不会在这里过早启动读取器。
+        // 暂停：音频读取器是空闲的。现在定位视频帧并保持。延迟音频重新定位到下一个 play()，以便我们不会在这里过早启动读取器。
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         impl_->tl_audio_dirty = true;
     }
@@ -790,10 +1027,7 @@ Result<void> Editor::play() {
 
     const int64_t cursor_ns = cursor.is_valid() ? cursor.nanoseconds() : 0;
 
-    // 如果一个 seek 在暂停时落地，音频读取器是空闲的，从未移动。
-    if (audio_dirty && impl_->demux && cursor_ns > 0) {
-        impl_->demux->seek(cursor, /*seqnum=*/0);
-    }
+    // 重置设备时钟锚点。
     if (impl_->asink && impl_->asink->audio_clock()) {
         impl_->asink->audio_clock()->reset_anchor();
     }
@@ -803,7 +1037,7 @@ Result<void> Editor::play() {
         return fail(ErrorCode::StateChangeFailed, "play: pipeline -> PLAYING");
     }
 
-    // 重新锚定音频主时钟到 cursor。
+    // 重新锚定主时钟到光标（当音频必须重新寻址时，有一个宽容窗口，以便时间线工作线程hold住寻址的视频帧，直到新的音频可听）。
     constexpr int64_t kSeekReanchorGraceNs = 150'000'000LL;
     impl_->invalidate_clock_anchor(
         cursor_ns, (audio_dirty && cursor_ns > 0) ? kSeekReanchorGraceNs : 0);
@@ -815,6 +1049,14 @@ Result<void> Editor::play() {
         impl_->tl_playing        = true;
     }
     impl_->tl_cv.notify_one();
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->audio_mu);
+        impl_->audio_start   = cursor;
+        impl_->audio_dirty   = true;
+        impl_->audio_running = true;
+        impl_->audio_cv.notify_all();
+    }
     AVF_INFO(TAG, "play: clock-paced advance started");
     return ok();
 }
@@ -830,12 +1072,17 @@ Result<void> Editor::pause() {
     }
     impl_->tl_cv.notify_all();  // wake a pace_until() wait promptly
 
-    // 暂停音频主分支，并忘记时钟锚点，以便恢复的 paced 不会与陈旧的时间戳失准。
+    // 停止音频混合工作线程并忘记时钟锚点，以便随后的恢复以新的时间戳重新pace（而不是陈旧的时间戳）。
     if (impl_->pipeline) {
         (void)impl_->pipeline->change_state(State::Paused);
     }
     if (impl_->asink && impl_->asink->audio_clock()) {
         impl_->asink->audio_clock()->reset_anchor();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->audio_mu);
+        impl_->audio_running = false;
+        impl_->audio_cv.notify_all();
     }
     AVF_INFO(TAG, "pause: advance stopped, holding frame");
     return ok();
@@ -861,11 +1108,19 @@ Result<void> Editor::step(int frames) {
     return ok();
 }
 
+Result<void> Editor::set_project_fps(int fps) {
+    if (fps < 1)   fps = 1;
+    if (fps > 240) fps = 240;
+    impl_->project_frame_dur_ns.store(1'000'000'000LL / fps,
+                                      std::memory_order_relaxed);
+    AVF_INFO(TAG, "project fps set to %d (frame_dur=%lldns)", fps,
+             (long long)(1'000'000'000LL / fps));
+    return ok();
+}
+
 ClockTime Editor::duration() const {
-    if (!impl_->demux || !impl_->prepared_tl) {
-        return ClockTime{kClockTimeNone};
-    }
-    return impl_->demux->duration();
+    if (!impl_->prepared_tl) return ClockTime{kClockTimeNone};
+    return impl_->tl_comp ? impl_->tl_comp->duration() : ClockTime{kClockTimeNone};
 }
 
 ClockTime Editor::position() const {

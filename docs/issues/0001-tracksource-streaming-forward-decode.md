@@ -1,10 +1,10 @@
-# TrackSource: streaming forward decode + tick-drain back-pressure
+# VideoTrackSource: streaming forward decode + tick-drain back-pressure
 
 > Ready for AFK. Risk gate for the whole effort (ADR-0004). Source: ADR-0004.
 
 ## What to build
 
-Give the TrackSource a **streaming forward-decode** mode so it can serve
+Give the VideoTrackSource a **streaming forward-decode** mode so it can serve
 real-time playback, not just random-access scrub. When the requested time
 advances **monotonically** into already-decoding territory — including across
 GOP boundaries — it must keep the running decode going and return frames in

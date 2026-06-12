@@ -1,0 +1,270 @@
+#include "avf/platforms/android/video_track_pump.h"
+
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+#include "avf/core/logger.h"
+
+namespace avf {
+namespace android {
+
+namespace {
+const char* const TAG = "avf::VideoTrackPump";
+
+/**
+ * 解码提前边界。pump最多保持kAheadFrames个解码帧在播放头之后，并且永远不会让ring超过kRingMax。
+ */
+constexpr size_t  kAheadFrames   = 16;
+constexpr size_t  kRingMax        = 24;
+// 保持一小段历史在播放头之后，以便在composition tick有小幅度后退时，仍然命中缓存的帧而不是冷样本。
+constexpr int64_t kEvictMarginNs  = 120'000'000LL;  // 120ms
+}  // namespace
+
+struct VideoTrackPump::Impl {
+    Impl(std::unique_ptr<VideoTrack> t, std::string n)
+        : track(std::move(t)), name(std::move(n)) {}
+
+    std::unique_ptr<VideoTrack> track;
+    std::string            name;
+    std::thread            thread;
+
+    // --- command state (guarded by cmd_mu) ---------------------------------
+    std::mutex              cmd_mu;
+    std::condition_variable cmd_cv;
+    std::condition_variable ready_cv;   // signalled when a seek preview lands
+    bool      stop_         = false;
+    bool      playing_      = false;
+    bool      seek_pending_ = false;
+    ClockTime seek_target_{0};
+    uint64_t  seek_seq_     = 0;   // bumped on each seek()
+    uint64_t  ready_seq_    = 0;   // last seek whose preview frame is in the ring
+
+    // open() handshake
+    bool      open_done_ = false;
+    bool      open_ok_   = false;
+    std::condition_variable open_cv;
+
+    // --- ring (guarded by ring_mu) -----------------------------------------
+    std::mutex             ring_mu;
+    std::deque<CachedFrame> ring;   // timeline-stamped, ascending pts
+
+    std::atomic<int64_t> playhead_ns{0};
+    std::atomic<bool>    eos{false};
+    ClockTime            duration{kClockTimeNone};
+
+    // 解码是否需要
+    bool decode_wanted() {
+        if (eos.load(std::memory_order_relaxed)) return false;
+        const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(ring_mu);
+        if (ring.size() >= kRingMax) return false;
+        size_t ahead = 0;
+        for (const auto& e : ring) {
+            if (e.pts.is_valid() && e.pts.nanoseconds() > ph) ++ahead;
+        }
+        return ahead < kAheadFrames;
+    }
+
+    // 移除过时的帧，但始终保留当前覆盖播放头的帧（最新的pts <= ph的帧）以及它之后的所有帧。ring_mu由调用者持有。
+    void evict_locked() {
+        const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
+        while (ring.size() > 1) {
+            const auto& second = ring[1];
+            const int64_t s_ns = second.pts.is_valid() ? second.pts.nanoseconds()
+                                                        : INT64_MIN;
+            // 如果下一个帧的pts仍然在播放头之前（ph - margin），则移除最早的帧。
+            if (s_ns <= ph - kEvictMarginNs) ring.pop_front();
+            else break;
+        }
+        while (ring.size() > kRingMax) ring.pop_front();
+    }
+
+    void push_frame(const CachedFrame& f) {
+        std::lock_guard<std::mutex> lk(ring_mu);
+        ring.push_back(f);
+        evict_locked();
+    }
+
+    void do_decode_one() {
+        CachedFrame f;
+        bool        src_eos = false;
+        auto rc = track->advance_next(f, src_eos);
+        if (!rc) {
+            AVF_WARN(TAG, "[%s] advance_next failed: %s", name.c_str(),
+                     rc.error().message().c_str());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return;
+        }
+        if (src_eos) {
+            eos.store(true, std::memory_order_relaxed);
+            return;
+        }
+        push_frame(f);
+    }
+
+    void do_seek(ClockTime t, uint64_t seq) {
+        {
+            std::lock_guard<std::mutex> lk(ring_mu);
+            ring.clear();
+        }
+        eos.store(false, std::memory_order_relaxed);
+        CachedFrame f;
+        if (auto rc = track->get_frame_at(t, f); rc) {
+            push_frame(f);
+        } else {
+            AVF_WARN(TAG, "[%s] seek get_frame_at %lldms failed: %s", name.c_str(),
+                     (long long)(t.is_valid() ? t.nanoseconds() / 1'000'000 : -1),
+                     rc.error().message().c_str());
+        }
+        {
+            std::lock_guard<std::mutex> lk(cmd_mu);
+            if (seq > ready_seq_) ready_seq_ = seq;
+        }
+        ready_cv.notify_all();
+    }
+
+    void loop() {
+        auto rc = track->open();
+        {
+            std::lock_guard<std::mutex> lk(cmd_mu);
+            open_ok_   = static_cast<bool>(rc);
+            open_done_ = true;
+        }
+        open_cv.notify_all();
+        if (!rc) {
+            AVF_ERROR(TAG, "[%s] VideoTrack open failed: %s", name.c_str(),
+                      rc.error().message().c_str());
+            return;
+        }
+        duration = track->duration();
+
+        for (;;) {
+            bool      do_seek_now = false;
+            ClockTime seek_t{0};
+            uint64_t  seek_s = 0;
+            {
+                std::unique_lock<std::mutex> lk(cmd_mu);
+                cmd_cv.wait(lk, [this] {
+                    return stop_ || seek_pending_ ||
+                           (playing_ && decode_wanted());
+                });
+                if (stop_) break;
+                if (seek_pending_) {
+                    do_seek_now  = true;
+                    seek_t       = seek_target_;
+                    seek_s       = seek_seq_;
+                    seek_pending_ = false;
+                }
+            }
+            if (do_seek_now) {
+                do_seek(seek_t, seek_s);
+                continue;
+            }
+            do_decode_one();
+        }
+        track->close();
+    }
+};
+
+VideoTrackPump::VideoTrackPump(std::unique_ptr<VideoTrack> track, std::string name)
+    : impl_(std::make_unique<Impl>(std::move(track), std::move(name))) {}
+
+VideoTrackPump::~VideoTrackPump() { stop(); }
+
+Result<void> VideoTrackPump::start() {
+    if (impl_->thread.joinable()) return ok();  // already started
+    impl_->thread = std::thread([impl = impl_.get()] { impl->loop(); });
+    std::unique_lock<std::mutex> lk(impl_->cmd_mu);
+    impl_->open_cv.wait(lk, [this] { return impl_->open_done_; });
+    if (!impl_->open_ok_) {
+        return fail(ErrorCode::IoFailed, "VideoTrackPump: VideoTrack open failed");
+    }
+    return ok();
+}
+
+void VideoTrackPump::stop() {
+    if (!impl_->thread.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->stop_ = true;
+    }
+    impl_->cmd_cv.notify_all();
+    impl_->ready_cv.notify_all();
+    impl_->thread.join();
+}
+
+void VideoTrackPump::play() {
+    {
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->playing_ = true;
+    }
+    impl_->cmd_cv.notify_all();
+}
+
+void VideoTrackPump::pause() {
+    std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+    impl_->playing_ = false;
+}
+
+void VideoTrackPump::seek(ClockTime timeline_t) {
+    {
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->seek_pending_ = true;
+        impl_->seek_target_  = timeline_t;
+        ++impl_->seek_seq_;
+    }
+    impl_->cmd_cv.notify_all();
+}
+
+bool VideoTrackPump::wait_ready(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(impl_->cmd_mu);
+    const uint64_t want = impl_->seek_seq_;
+    return impl_->ready_cv.wait_for(
+        lk, std::chrono::milliseconds(timeout_ms),
+        [this, want] { return impl_->stop_ || impl_->ready_seq_ >= want; }) &&
+           !impl_->stop_;
+}
+
+void VideoTrackPump::set_playhead(ClockTime t) noexcept {
+    {
+        // Store under cmd_mu so the pump's wait predicate (also under cmd_mu)
+        // can't miss the wakeup when the moved playhead re-opens the
+        // decode-ahead window.
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->playhead_ns.store(t.is_valid() ? t.nanoseconds() : 0,
+                                 std::memory_order_relaxed);
+    }
+    impl_->cmd_cv.notify_all();
+}
+
+bool VideoTrackPump::sample(ClockTime t, CachedFrame& out) {
+    const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+    std::lock_guard<std::mutex> lk(impl_->ring_mu);
+    if (impl_->ring.empty()) return false;
+    const CachedFrame* best = nullptr;
+    for (const auto& e : impl_->ring) {
+        const int64_t e_ns = e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN;
+        if (e_ns <= tn && (!best || e_ns > best->pts.nanoseconds())) best = &e;
+    }
+    // None at/before t (t precedes everything we have): hold the earliest frame
+    // rather than flashing black.
+    if (!best) best = &impl_->ring.front();
+    out = *best;
+    return true;
+}
+
+bool VideoTrackPump::open_ok() const noexcept { return impl_->open_ok_; }
+
+ClockTime VideoTrackPump::duration() const noexcept { return impl_->duration; }
+
+bool VideoTrackPump::reached_eos() const noexcept {
+    return impl_->eos.load(std::memory_order_relaxed);
+}
+
+}  // namespace android
+}  // namespace avf
+
+#endif  // __ANDROID__

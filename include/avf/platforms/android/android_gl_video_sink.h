@@ -146,14 +146,14 @@ public:
     [[nodiscard]] ClockTime current_position() const noexcept;
 
     // Shared EGL handles, valid only AFTER the sink reaches PAUSED (the render
-    // thread has run init_egl_and_gl_). A TrackSource creates a context that
+    // thread has run init_egl_and_gl_). A VideoTrackSource creates a context that
     // SHARES with egl_context() so its cached 2D textures can be presented
     // here without a copy. Returned as opaque void* to keep EGL out of callers.
     [[nodiscard]] void* egl_display() const noexcept { return egl_display_; }
     [[nodiscard]] void* egl_context() const noexcept { return egl_context_; }
     [[nodiscard]] void* egl_config()  const noexcept { return egl_config_; }
 
-    // Present an external GL 2D texture (e.g. a TrackSource scrub frame, living
+    // Present an external GL 2D texture (e.g. a VideoTrackSource scrub frame, living
     // in a context that shares with egl_context()) onto the display window.
     // Thread-safe: stashes the request and wakes the render thread, which owns
     // the window EGL surface and does the actual draw + swap. Intended for use
@@ -161,11 +161,18 @@ public:
     // path. The texture must stay valid until the next present request.
     void present_external_2d(uint32_t texture, int32_t width, int32_t height) noexcept;
 
+    // Present a black frame (clear the window to opaque black + swap). Used to
+    // render timeline gaps between clips, where no track contributes a frame
+    // (issue 0012). Same thread-safe stash-and-wake contract as
+    // present_external_2d; no external texture is sampled.
+    void present_black() noexcept;
+
     // Drop any pending scrub present. Call before destroying the external
-    // texture's owning context (TrackSource teardown) so the render thread
+    // texture's owning context (VideoTrackSource teardown) so the render thread
     // won't sample a dangling texture.
     void clear_scrub() noexcept {
         scrub_pending_.store(false, std::memory_order_release);
+        scrub_black_.store(false, std::memory_order_release);
         scrub_tex_.store(0, std::memory_order_release);
     }
 
@@ -213,13 +220,6 @@ private:
     // the frame was dropped (late); the codec slot is released inside.
     bool build_render_frame_(const BufferPtr& buffer, PendingFrame& out);
 
-    // Watchdog: a tiny independent thread that watches the render thread's
-    // current stage marker. The render-thread heartbeat can only fire when
-    // the thread is alive and looping — if it blocks inside a step
-    // (eglSwapBuffers, releaseOutputBuffer, updateTexImage, draw) the
-    // heartbeat goes silent and we lose all visibility. The watchdog runs
-    // off-thread so it keeps logging even when the render thread is wedged,
-    // pinning the exact step that hung.
     void watchdog_main();
 
     // Render-loop stages, recorded into render_stage_ before each step so
@@ -253,7 +253,7 @@ private:
     // with `root_xform`) followed by the shared tail effect passes
     // (effect_passes_[1..N], always sampler2D, identity xform), ping-ponging
     // through the FBO chain and presenting the final pass to the window. Both
-    // the live OES path and the external-2D (TrackSource/scrub) path funnel
+    // the live OES path and the external-2D (VideoTrackSource/scrub) path funnel
     // through here so a clip's effects render identically whether playing or
     // scrubbing. Runs on the render thread. Returns false on a GL error.
     bool draw_chain_(const EffectPass& root, uint32_t input_tex,
@@ -263,7 +263,7 @@ private:
     // assumes updateTexImage just succeeded and oes_texture_ holds the frame.
     bool draw_one_frame_(const float oes_xform_4x4[16]);
 
-    // Scrub/TrackSource present: an external 2D texture (sampler2D) → shared
+    // Scrub/VideoTrackSource present: an external 2D texture (sampler2D) → shared
     // effect tail, via the sampler2D root program (present2d_root_). Effects
     // now apply on this path too (issue 0003). Runs on the render thread.
     bool draw_external_2d_(uint32_t texture);
@@ -387,6 +387,9 @@ private:
     std::atomic<int32_t>  scrub_w_{0};
     std::atomic<int32_t>  scrub_h_{0};
     std::atomic<bool>     scrub_pending_{false};
+    // When set alongside scrub_pending_, the next scrub present clears to black
+    // (a timeline gap) instead of drawing scrub_tex_ (issue 0012).
+    std::atomic<bool>     scrub_black_{false};
 
     // SurfaceTexture / Surface — owned by us. JNI globals released on
     // teardown. ASurfaceTexture* is the native handle obtained via

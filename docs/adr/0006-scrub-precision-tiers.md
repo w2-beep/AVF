@@ -6,7 +6,7 @@ status: proposed
 
 ## Context
 
-`TrackSource::get_frame_at(T)` always lands on the **exact** frame: on a cache
+`VideoTrackSource::get_frame_at(T)` always lands on the **exact** frame: on a cache
 miss it seeks to the keyframe `K ≤ T` and then decodes the whole `K..T` GOP
 (ADR-0002). That is correct for a single deliberate seek, but it makes
 *interactive* scrubbing (dragging the progress bar) expensive: every settle that
@@ -29,7 +29,7 @@ Give scrub two precision tiers, chosen per request:
 The accuracy is a hint carried on the seek request; the UI sends `Keyframe`
 during a drag gesture and `Exact` when it ends. This reuses the existing
 coalescing + single-flight worker; it only adds a cheap path inside the
-TrackSource that stops after the keyframe instead of decoding to `T`.
+VideoTrackSource that stops after the keyframe instead of decoding to `T`.
 
 This is **not** the same as frame-step (issue 0007): step moves the paused
 cursor by exact decoded neighbours; scrub-precision-tiers is about the cost of
@@ -45,7 +45,7 @@ cursor by exact decoded neighbours; scrub-precision-tiers is about the cost of
 
 ## Consequences
 
-- The TrackSource seek path gains a `Keyframe` early-out (stop after the seek's
+- The VideoTrackSource seek path gains a `Keyframe` early-out (stop after the seek's
   keyframe; skip the decode-to-`T` loop). Its cache window semantics must stay
   consistent so a following `Exact` seek to the same region is still a hit.
 - The Editor `seek()` surface grows an accuracy argument (or a parallel

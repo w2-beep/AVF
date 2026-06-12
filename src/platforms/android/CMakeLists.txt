@@ -52,13 +52,19 @@ set(AVF_ANDROID_SOURCES
     android_audio_decoder.cc
     android_audio_src.cc
     android_gl_video_sink.cc
+    gl_util.cc
     gl_surface_texture.cc
     android_jvm.cc
     android_video_decoder.cc
     android_video_frame_meta.cc
     android_video_sink.cc
-    track_source.cc
+    video_track_source.cc
+    video_track.cc
+    video_track_pump.cc
     compositor.cc
+    audio_track_source.cc
+    audio_track.cc
+    mixer.cc
     android_video_encoder.cc
     android_camera_src.cc
     plugin.cc)

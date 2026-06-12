@@ -12,7 +12,7 @@ source-time S" — i.e. random access — neither of which is a natural push.
 
 Add **pull** as a first-class pad scheduling mode alongside the existing push.
 Consumers can then pull "next frame in order" (the video sink ← `q-v-render`)
-or, later, "frame at time T" (the compositor ← a random-access `TrackSource`).
+or, later, "frame at time T" (the compositor ← a random-access `VideoTrackSource`).
 
 The generic `Queue` becomes **dual-mode**:
 

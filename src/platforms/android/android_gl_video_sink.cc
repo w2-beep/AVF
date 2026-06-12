@@ -24,6 +24,7 @@
 #include "avf/platforms/android/android_jvm.h"
 #include "avf/platforms/android/android_video_frame_meta.h"
 #include "avf/platforms/android/gl_surface_texture.h"
+#include "avf/platforms/android/gl_util.h"  // shared GL primitives (issue 0023)
 #include "avf/system/clock.h"
 
 namespace avf {
@@ -115,49 +116,9 @@ void main() {
 }
 )";
 
-// Full-screen quad: pos.xy in clip space, uv in [0,1].
-const float kQuadVertices[] = {
-    // pos       uv
-    -1.0f, -1.0f, 0.0f, 0.0f,
-     1.0f, -1.0f, 1.0f, 0.0f,
-    -1.0f,  1.0f, 0.0f, 1.0f,
-     1.0f,  1.0f, 1.0f, 1.0f,
-};
-
-uint32_t compile_shader(GLenum type, const char* src) noexcept {
-    GLuint sh = glCreateShader(type);
-    if (!sh) return 0;
-    glShaderSource(sh, 1, &src, nullptr);
-    glCompileShader(sh);
-    GLint status = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &status);
-    if (!status) {
-        char log[512] = {0};
-        glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
-        AVF_ERROR(TAG, "shader compile failed: %s", log);
-        glDeleteShader(sh);
-        return 0;
-    }
-    return sh;
-}
-
-uint32_t link_program(GLuint vs, GLuint fs) noexcept {
-    GLuint prog = glCreateProgram();
-    if (!prog) return 0;
-    glAttachShader(prog, vs);
-    glAttachShader(prog, fs);
-    glLinkProgram(prog);
-    GLint status = 0;
-    glGetProgramiv(prog, GL_LINK_STATUS, &status);
-    if (!status) {
-        char log[512] = {0};
-        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
-        AVF_ERROR(TAG, "program link failed: %s", log);
-        glDeleteProgram(prog);
-        return 0;
-    }
-    return prog;
-}
+// Full-screen quad lives in gl_util (kGlFullscreenQuad); shader compile/link
+// reuse gl_compile_shader / gl_link_program (issue 0023). The vsink keeps its
+// own VBO + window EGL surface + effect-chain ping-pong.
 
 }  // namespace
 
@@ -802,16 +763,16 @@ bool AndroidGLVideoSink::init_egl_and_gl_() {
     glGenBuffers(1, &vbo);
     quad_vbo_ = vbo;
     glBindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(kQuadVertices), kQuadVertices, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kGlFullscreenQuad), kGlFullscreenQuad, GL_STATIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     // Dedicated sampler2D passthrough program for scrub present (external
-    // TrackSource textures), kept separate from the OES-rooted effect chain.
+    // VideoTrackSource textures), kept separate from the OES-rooted effect chain.
     {
-        GLuint vs2 = compile_shader(GL_VERTEX_SHADER, kVertexShader);
-        GLuint fs2 = compile_shader(GL_FRAGMENT_SHADER, kFragPassthrough);
+        GLuint vs2 = gl_compile_shader(GL_VERTEX_SHADER, kVertexShader);
+        GLuint fs2 = gl_compile_shader(GL_FRAGMENT_SHADER, kFragPassthrough);
         if (vs2 && fs2) {
-            present2d_program_ = link_program(vs2, fs2);
+            present2d_program_ = gl_link_program(vs2, fs2);
         }
         if (vs2) glDeleteShader(vs2);
         if (fs2) glDeleteShader(fs2);
@@ -833,7 +794,7 @@ bool AndroidGLVideoSink::init_egl_and_gl_() {
     }
 
     // SurfaceTexture + Surface + ANativeWindow + ASurfaceTexture. Shared with
-    // TrackSource via this helper so the fiddly JNI lives in exactly one place.
+    // VideoTrackSource via this helper so the fiddly JNI lives in exactly one place.
     DecoderSurfaceTexture st;
     if (!create_decoder_surface_texture(env, oes_texture_,
                                         caps_width_, caps_height_, st)) {
@@ -900,16 +861,16 @@ void AndroidGLVideoSink::teardown_egl_and_gl_() {
 }
 
 bool AndroidGLVideoSink::compile_effect_chain_() {
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertexShader);
+    GLuint vs = gl_compile_shader(GL_VERTEX_SHADER, kVertexShader);
     if (!vs) return false;
 
     // Always-on pass 0: OES → 2D (we need a "raw" copy of the OES texture
     // so the rest of the chain can operate on sampler2D).
     {
-        GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragOES);
+        GLuint fs = gl_compile_shader(GL_FRAGMENT_SHADER, kFragOES);
         if (!fs) { glDeleteShader(vs); return false; }
         EffectPass p;
-        p.program = link_program(vs, fs);
+        p.program = gl_link_program(vs, fs);
         glDeleteShader(fs);
         if (!p.program) { glDeleteShader(vs); return false; }
         p.is_oes  = true;
@@ -932,10 +893,10 @@ bool AndroidGLVideoSink::compile_effect_chain_() {
             AVF_ERROR(TAG, "effect compile: unknown name %s", name.c_str());
             return false;
         }
-        GLuint fs = compile_shader(GL_FRAGMENT_SHADER, e->fragment_shader);
+        GLuint fs = gl_compile_shader(GL_FRAGMENT_SHADER, e->fragment_shader);
         if (!fs) { glDeleteShader(vs); return false; }
         EffectPass p;
-        p.program = link_program(vs, fs);
+        p.program = gl_link_program(vs, fs);
         glDeleteShader(fs);
         if (!p.program) { glDeleteShader(vs); return false; }
         p.is_oes  = false;
@@ -1066,9 +1027,9 @@ bool AndroidGLVideoSink::draw_one_frame_(const float oes_xform_4x4[16]) {
 }
 
 bool AndroidGLVideoSink::draw_external_2d_(uint32_t texture) {
-    // External-2D (TrackSource/scrub) path: sampler2D root + shared effect
+    // External-2D (VideoTrackSource/scrub) path: sampler2D root + shared effect
     // tail, so a clip's effects render here exactly as on the live path.
-    // The TrackSource already baked the SurfaceTexture transform into its 2D
+    // The VideoTrackSource already baked the SurfaceTexture transform into its 2D
     // texture, so the root xform is identity.
     static const float kIdentity[16] = {
         1.f, 0.f, 0.f, 0.f,  0.f, 1.f, 0.f, 0.f,
@@ -1079,6 +1040,17 @@ bool AndroidGLVideoSink::draw_external_2d_(uint32_t texture) {
 
 bool AndroidGLVideoSink::maybe_present_scrub_() {
     if (!scrub_pending_.exchange(false, std::memory_order_acq_rel)) return false;
+    // Gap present: clear the window to opaque black and swap (issue 0012).
+    if (scrub_black_.exchange(false, std::memory_order_acq_rel)) {
+        set_render_stage_(RenderStage::Draw);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        set_render_stage_(RenderStage::Swap);
+        eglSwapBuffers(egl_display_, egl_surface_);
+        set_render_stage_(RenderStage::Idle);
+        AVF_INFO(TAG, "scrub present: black (gap)");
+        return true;
+    }
     const uint32_t t = scrub_tex_.load(std::memory_order_acquire);
     if (!t) return false;
     set_render_stage_(RenderStage::Draw);
@@ -1105,6 +1077,13 @@ void AndroidGLVideoSink::present_external_2d(uint32_t texture, int32_t width,
     { std::lock_guard<std::mutex> lk(flush_mu_); flush_cv_.notify_all(); }
     AVF_INFO(TAG, "present_external_2d req: tex=%u %dx%d flushing=%d", texture,
              width, height, flushing_.load(std::memory_order_acquire) ? 1 : 0);
+}
+
+void AndroidGLVideoSink::present_black() noexcept {
+    scrub_black_.store(true, std::memory_order_release);
+    scrub_pending_.store(true, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(q_mu_);    q_cv_.notify_one(); }
+    { std::lock_guard<std::mutex> lk(flush_mu_); flush_cv_.notify_all(); }
 }
 
 bool AndroidGLVideoSink::wait_for_new_frame_locked_() {

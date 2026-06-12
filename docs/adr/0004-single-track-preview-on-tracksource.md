@@ -2,13 +2,13 @@
 status: proposed
 ---
 
-# Single-track preview runs on TrackSource (streaming), not the push path
+# Single-track preview runs on VideoTrackSource (streaming), not the push path
 
 ## Context
 
 We want a seek that lands on the **exact** target frame and then, on tapping
 Preview, **continues playing from that frame with no backward jump**. Today this
-is impossible: scrub (frame-accurate, via `TrackSource`) and preview (real-time,
+is impossible: scrub (frame-accurate, via `VideoTrackSource`) and preview (real-time,
 via the linear `demux → vdec → q-v-render → vsink` push path) are **two separate
 decoders** that share only the GL sink. Resuming after a scrub forces
 `end_scrub` to do a keyframe-accurate `demux->seek`, so playback restarts at the
@@ -18,22 +18,22 @@ off seamlessly because the playback decoder is never positioned at `T`.
 ## Decision
 
 For **single-track** preview, retire the linear push video path and drive
-preview from `TrackSource::get_frame_at(T)` — the unified by-time pull tree of
+preview from `VideoTrackSource::get_frame_at(T)` — the unified by-time pull tree of
 ADR-0003. Scrub and preview become the same mechanism differing only in how `T`
 moves: scrub jumps `T`; preview steps `T` at frame rate paced off the clock.
-Because the same `TrackSource` (with `T` already GOP-cached from the scrub) just
+Because the same `VideoTrackSource` (with `T` already GOP-cached from the scrub) just
 keeps advancing, scrub → preview is seamless from the exact frame.
 
 This requires three things:
 
-1. **TrackSource gains a streaming forward mode.** When `T` advances
+1. **VideoTrackSource gains a streaming forward mode.** When `T` advances
    monotonically into the next GOP, it must **not** seek+re-decode the GOP
    (today's `get_frame_at` flush-seeks on every cache miss — a per-GOP hitch
    unfit for real-time). Instead it keeps the demux/decoder streaming across the
    GOP boundary with a small bounded read-ahead. The existing seek+GOP path is
    kept only for **jumps** (scrub, large/backward `T`).
 
-2. **A single timeline-worker thread** owns the `TrackSource` and its shared GL
+2. **A single timeline-worker thread** owns the `VideoTrackSource` and its shared GL
    context and drives both scrub and preview. The vsink is reduced to drawing
    the shared texture via `present_external_2d` on the display thread; the
    vsink push render thread / `q-v-render` are retired for single-track preview.
@@ -51,11 +51,11 @@ This requires three things:
    `begin_scrub`/`scrub_to`/`end_scrub` and `seek_preview` are **retired** as
    user concepts: scrubbing is now "seek/step while paused", preview is "play".
    `seek(T)` is state-dependent — paused: land on the exact frame and hold;
-   playing: land and auto-resume from `T`. Exact frame-step needs TrackSource
+   playing: land and auto-resume from `T`. Exact frame-step needs VideoTrackSource
    neighbor primitives (`step_forward`/`step_backward`), not a fixed ms offset,
    so it is correct on variable-frame-rate content.
 
-This **refines ADR-0002**, which sequenced single-track playback onto TrackSource
+This **refines ADR-0002**, which sequenced single-track playback onto VideoTrackSource
 *last*; we are pulling that milestone forward because seamless seek→preview is
 the immediate requirement and cannot be met by the two-decoder split.
 
@@ -67,8 +67,8 @@ the immediate requirement and cannot be met by the two-decoder split.
   scrub frame stays on screen while the push pipeline re-seeks, drops `pts < T`,
   and takes over at `T` (reusing the deferred-play `AsyncDone` machinery).
   Rejected here because it preserves the two-decoder split we want gone — kept on
-  record as the lower-risk fallback if streaming-from-TrackSource underperforms.
-- **Facade over two engines** (push streams, TrackSource jumps, one by-time
+  record as the lower-risk fallback if streaming-from-VideoTrackSource underperforms.
+- **Facade over two engines** (push streams, VideoTrackSource jumps, one by-time
   interface). Rejected: same split, just hidden behind an interface.
 
 ## Consequences
@@ -104,14 +104,14 @@ the immediate requirement and cannot be met by the two-decoder split.
 - **The draw path unifies on a 2D-rooted effect chain.** Today effects live only
   on the OES path; the scrub `present_external_2d` path is a passthrough — so a
   clip with effects scrubs un-effected but plays effected (a latent bug). Since
-  play/seek/step now all present a TrackSource 2D texture, the effect chain is
-  re-rooted at `sampler2D` (the TrackSource blit replaces the chain's old
+  play/seek/step now all present a VideoTrackSource 2D texture, the effect chain is
+  re-rooted at `sampler2D` (the VideoTrackSource blit replaces the chain's old
   `OES→2D` pass 0) and the OES-direct draw is retired for single-track. This
   makes paused and playing frames identical **and fixes the scrub-no-effects
   bug**. Per-frame cost ≈ one extra full-screen copy; deep-GOP VRAM is avoided by
   keeping only a **shallow ring** in streaming mode (enough for short step-back).
 - **Seek-while-playing converges A/V audio-first.** A jump becomes two
-  independent seeks (video via TrackSource's demux, audio via the audio-branch
+  independent seeks (video via VideoTrackSource's demux, audio via the audio-branch
   demux). Resolved: the audio seek re-anchors the master clock; the video jumps
   and **freezes on the exact `T` frame**; the timeline worker gates the paced
   forward advance on the audio clock passing the `apply_audio_pll_` rebase-grace

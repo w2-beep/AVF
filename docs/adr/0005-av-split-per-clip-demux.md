@@ -17,17 +17,17 @@ re-seek (audible breakup) or fight the video for the read position.
 ## Decision
 
 Each clip opens **two independent demux contexts**: video is owned by the
-clip's `TrackSource` (random-access leaf, ADR-0002/0003), and audio runs as a
+clip's `VideoTrackSource` (random-access leaf, ADR-0002/0003), and audio runs as a
 separate push branch (`demux → adec → asink`) that provides the master clock
 (ADR-0004). They seek independently. This is why a single-clip preview shows
 two `FfmpegDemux` instances over the same URI.
 
 Only **container parsing + packet reads** are duplicated; decoding is not (video
-decodes once in the TrackSource, audio once in the audio branch).
+decodes once in the VideoTrackSource, audio once in the audio branch).
 
 In the current single-track P1, the Editor wires the audio branch directly. In
 the full pull-tree model the per-clip audio source feeds the **Mixer** and the
-per-clip video `TrackSource` feeds the **Compositor**; the timeline only
+per-clip video `VideoTrackSource` feeds the **Compositor**; the timeline only
 orchestrates the cursor and clip activation.
 
 ## Considered options

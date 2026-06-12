@@ -1,0 +1,76 @@
+// Mixer — root of the editing core's by-time AUDIO pull tree (ADR-0007). The
+// audio mirror of Compositor.
+//
+// Consumers (the audio mix worker for preview, the lockstep loop for export)
+// pull the Mixer by time and own the pacing; the Mixer fans out the pull to N
+// AudioTracks, each of which maps timeline->source per active clip, runs the
+// per-clip resample (libswresample, 48 kHz / stereo / float32), applies the
+// clip's gain, and returns canonical blocks. The Mixer then sums those tracks
+// into one canonical block and soft-limits the result back into [-1, 1] before
+// handing it off (issue 0014).
+//
+// Tracks are built from set_clips() by grouping on TrackClip::track_id; an
+// empty id collapses into the implicit "track-0" so callers that don't care
+// about multi-track can pass a flat list and keep behaving as a single track.
+// Frame alignment is the Mixer's responsibility: each underlying AudioTrack
+// may chunk blocks freely across clip boundaries / gaps, the Mixer buffers any
+// excess per-track tail and pulls every track in lock-step (kAudioBlockFrames
+// at a time) so summing is straight element-wise.
+//
+// Like AudioTrackSource the pull methods BLOCK (they drive the codec) and run
+// on the audio mix worker, never the UI thread.
+#pragma once
+
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "avf/core/clock_time.h"
+#include "avf/core/result.h"
+#include "avf/platforms/android/audio_track.h"
+#include "avf/platforms/android/audio_track_source.h"  // AudioBlock
+#include "avf/platforms/android/track_clip.h"
+
+namespace avf {
+namespace android {
+
+class Mixer {
+public:
+    explicit Mixer(std::string name);
+    ~Mixer();
+
+    Mixer(const Mixer&)            = delete;
+    Mixer& operator=(const Mixer&) = delete;
+
+    // Pre-open: declare every clip on every track. Clips with the same
+    // track_id are sequenced by the same AudioTrack (must not overlap); clips
+    // on different tracks may overlap and are summed. Order doesn't matter —
+    // open() groups them and AudioTrack::open() sorts each group by
+    // timeline_start. Empty track_id == implicit "track-0".
+    void set_clips(std::vector<TrackClip> clips);
+
+    Result<void> open();
+    void         close();
+
+    // By-time pull tree (ADR-0003/0007), in TIMELINE time. Returns one
+    // canonical block per call, fixed at kAudioBlockFrames frames except at
+    // EOS / on the seek point where the tail may be shorter. A point in time
+    // where every track is silent (gap on every track) yields out.silent =
+    // true with samples.empty(). reached_eos = true only when ALL tracks have
+    // run out of clips.
+    Result<void> get_block_at(ClockTime timeline_time, AudioBlock& out);
+    Result<void> advance_next(AudioBlock& out, bool& reached_eos);
+
+    [[nodiscard]] ClockTime duration() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace android
+}  // namespace avf
+
+#endif  // __ANDROID__

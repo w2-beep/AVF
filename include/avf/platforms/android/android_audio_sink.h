@@ -52,6 +52,17 @@ public:
         format_known_ = true;
     }
 
+    // External (pull-mode) feed (ADR-0007). Write interleaved S16 PCM directly
+    // into the ring, bypassing the pad/push path: the audio timeline mixer
+    // produces timeline-continuous PCM (gaps = silence) on its own thread and
+    // the Oboe callback drains the ring as the master clock. Single-producer:
+    // only ONE thread may call write_external. Returns bytes accepted (may be
+    // < bytes when the ring is full; the caller retries — that is the
+    // back-pressure that paces the mixer). flush_external drops buffered audio
+    // (e.g. on seek) and must be called while no write_external is in flight.
+    size_t write_external(const void* data, size_t bytes) noexcept;
+    void   flush_external() noexcept;
+
 protected:
     // Element state hooks.
     StateChangeReturn change_state_null_to_ready()     override;

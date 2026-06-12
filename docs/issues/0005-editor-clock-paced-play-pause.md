@@ -5,7 +5,7 @@
 ## What to build
 
 Play and pause single-track preview by advancing the **timeline cursor** at
-frame rate, paced off the **audio master clock**, presenting TrackSource frames
+frame rate, paced off the **audio master clock**, presenting VideoTrackSource frames
 through the 2D effect path. `play` starts audio and the paced advance from the
 current cursor; `pause` stops the advance and holds the current frame without
 flushing — the decoder parks under back-pressure so resume is instant.

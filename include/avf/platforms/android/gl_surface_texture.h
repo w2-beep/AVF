@@ -5,7 +5,7 @@
 // which binds to a GL_TEXTURE_EXTERNAL_OES texture. Building that bundle (the
 // Java SurfaceTexture + Surface, the native ASurfaceTexture handle, and the
 // ANativeWindow the codec targets) is fiddly JNI that both AndroidGLVideoSink
-// (display path) and TrackSource (headless decode→cache path) need verbatim.
+// (display path) and VideoTrackSource (headless decode→cache path) need verbatim.
 //
 // Requires a current JNIEnv (use avf::android::EnvAttacher) and an already-
 // generated OES texture name owned by the caller's current GL context.

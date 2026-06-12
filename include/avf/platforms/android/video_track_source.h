@@ -1,4 +1,4 @@
-// TrackSource — a single clip's random-access video provider.
+// VideoTrackSource — a single clip's random-access video provider.
 //
 // Given a source-time, it yields the decoded frame presented at that time.
 // This is the leaf of the editing render core's by-time pull tree: the
@@ -13,7 +13,7 @@
 //
 // Decode/cache model (ADR-0002):
 //   - Surface-mode MediaCodec decodes into an internal SurfaceTexture.
-//   - Each decoded frame is blitted into a TrackSource-owned GL 2D texture and
+//   - Each decoded frame is blitted into a VideoTrackSource-owned GL 2D texture and
 //     the codec output slot is released immediately (so the ~8-slot pool is
 //     never starved).
 //   - The cache is a GOP-aligned window keyed by PTS: a miss seeks to the
@@ -42,22 +42,23 @@ struct CachedFrame {
     int32_t   width   = 0;   // 宽度
     int32_t   height  = 0;   // 高度
     ClockTime pts{kClockTimeNone};   // 时间戳
+    bool      black   = false;
 };
 
-class TrackSource {
+class VideoTrackSource {
 public:
-    explicit TrackSource(std::string name);
-    ~TrackSource();
+    explicit VideoTrackSource(std::string name);
+    ~VideoTrackSource();
 
-    TrackSource(const TrackSource&)            = delete;
-    TrackSource& operator=(const TrackSource&) = delete;
+    VideoTrackSource(const VideoTrackSource&)            = delete;
+    VideoTrackSource& operator=(const VideoTrackSource&) = delete;
 
     // --- configuration (call before open()) -------------------------------
     // Mutually exclusive, last one wins (mirrors FfmpegDemux).
     void set_source_url(std::string url);
     void set_source_fd(int fd);
 
-    // The TrackSource caches into GL 2D textures in a context that SHARES with
+    // The VideoTrackSource caches into GL 2D textures in a context that SHARES with
     // the display sink's EGL context, so cached textures can be drawn by the
     // sink without a copy. Pass the sink's display/context/config (opaque EGL
     // handles as void*). Must be set before open().
@@ -67,7 +68,7 @@ public:
     // --- lifecycle ---------------------------------------------------------
     // Opens the source, finds the video stream, creates the decoder and the
     // headless GL context. Idempotent failure-safe: on error, leaves the
-    // TrackSource closed.
+    // VideoTrackSource closed.
     Result<void> open();
     void         close();
 

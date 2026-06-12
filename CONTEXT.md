@@ -12,8 +12,10 @@ The editable arrangement of clips across tracks, measured in timeline-time
 (the output's own clock, independent of any source's timestamps).
 
 **Track**:
-An ordered layer of non-overlapping clips. Tracks stack: at a given
-timeline-time several tracks may be active and are composited together.
+A layer in the timeline, of one kind — video, audio, or effect. Tracks are
+declared in an explicit order which is the z-order: later-declared tracks sit on
+top and are composited over earlier ones. A video/audio track holds
+non-overlapping clips; an Effect Track holds time-ranged effects instead.
 
 **Clip**:
 A positioned reference to a segment of a source: a source URI plus an in/out
@@ -25,31 +27,85 @@ The element that combines one frame from each active video track into a single
 output frame at a given timeline-time. The audio equivalent is the Mixer.
 _Avoid_: mixer (reserve for audio), blender.
 
-**TrackSource**:
+**VideoTrack**:
+A video track's clip sequencer: it serves the timeline-time video pull tree for
+one track, selecting the active clip, emitting black across gaps, and feeding the
+Compositor.
+
+**VideoTrackSource**:
 A single clip's random-access video provider: given a source-time, it yields the
 decoded frame presented at that time. Backs scrubbing and feeds the Compositor.
-_Avoid_: decoder (a TrackSource owns one but is not one), reader.
+_Avoid_: decoder (a VideoTrackSource owns one but is not one), reader.
+
+**Mixer**:
+The element that combines one block of audio from each active audio track into a
+single output block at a given timeline-time. The audio equivalent of the
+Compositor; gaps contribute silence.
+_Avoid_: compositor (reserve for video).
+
+**AudioTrack**:
+An audio track's clip sequencer: it serves the timeline-time audio pull tree for
+one track, selecting the active clip and emitting silence across gaps. The audio
+equivalent of a VideoTrack as realised in the pull tree, feeding the Mixer.
+
+**AudioTrackSource**:
+A single clip's random-access audio provider: given a source-time it yields the
+decoded, canonical-format audio block at that time. The audio equivalent of
+VideoTrackSource; feeds an AudioTrack.
+_Avoid_: decoder (it owns one but is not one), reader.
+
+**Clip Effect**:
+An effect attached to a single clip, moving and trimming with it, affecting only
+that clip before it is composited/mixed with other tracks. Video: a visual
+filter (grayscale, blur). Audio: voice-change, reverb, EQ, fade — the audio
+analogue, since audio has no Effect Track.
+_Avoid_: bare "effect" (ambiguous — say Clip Effect or Effect Track), filter.
+
+**Effect Track**:
+A **video** track that carries time-ranged effects rather than a source. Each
+effect span has an explicit Scope — `global` (the whole composited frame) or one
+specific track — independent of where the effect track sits. Video-only: audio
+has no z-order, so audio effects are per-clip (a Clip Effect), not an Effect Track.
+_Avoid_: bare "effect" (say Effect Track), adjustment layer, overlay track.
+
+**Scope**:
+An Effect Track span's declared target: `global` (re-process the whole composited
+frame) or a single track (re-process only that track's picture). Explicit, not
+inferred from stack position.
+_Avoid_: 作用对象 region (English: Scope).
 
 **Seek**:
-Jumping the timeline cursor to an absolute time. State-dependent: while paused
-it lands on the exact frame and holds; while playing it lands and auto-resumes
-from there, audio converging.
+Jumping the timeline cursor to an absolute time, snapped to the Composition Rate
+grid (the cursor always rests on a whole composition frame). State-dependent:
+while paused it lands on the grid frame covering that time and holds; while
+playing it lands and auto-resumes from there, audio converging.
 
 **Step**:
-Moving the timeline cursor to an exact adjacent frame while paused — by real
-decoded frames, not a fixed time offset, so it is correct on variable-frame-rate
-content. `step(±n)` moves n frames in the given direction.
+Moving the timeline cursor by whole composition frames while paused: `step(±n)`
+moves n frames of 1/Composition-Rate each along the absolute frame grid,
+independent of any source's frame rate. Each step lands on an adjacent frame the
+Export would produce, so Preview and Export agree.
 
 **Scrubbing**:
 Interactively inspecting individual frames, including backwards, without
 real-time playback. Not a separate mechanism or API: scrubbing is Seek and Step
 while paused.
 
+**Composition Rate**:
+The timeline's own fixed output frame rate (project fps), independent of any
+source's frame rate. Preview produces exactly one composite per composition tick
+at this rate; sources faster than it are sub-sampled, slower ones are repeated.
+_Avoid_: source fps, frame rate (ambiguous — say Composition Rate or source fps).
+
 **Preview**:
-Real-time, clock-paced rendering of the timeline to the screen. Drops late
-frames; audio is the master clock.
+Real-time rendering of the timeline to the screen at the Composition Rate. Audio
+is the master clock; each composite samples every track for the frame covering
+the current timeline-time. Drops/repeats per-track frames to hold the rate;
+never stalls the master clock.
 
 **Export**:
 Non-real-time rendering of the timeline to an encoded file. Deterministic,
-lockstep, no real-time clock, no dropped frames.
+lockstep, no real-time clock, no dropped frames. Walks the same Composition Rate
+grid and samples each track by the same rule as Preview (the frame covering each
+grid time), so the two are frame-identical.
 _Avoid_: render, transcode.

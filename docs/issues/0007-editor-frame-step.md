@@ -5,7 +5,7 @@
 ## What to build
 
 While paused, step single frames forward/backward, landing on exact adjacent
-frames regardless of frame rate, using the TrackSource neighbor primitives.
+frames regardless of frame rate, using the VideoTrackSource neighbor primitives.
 `step(±n)` advances n frames in the given direction.
 
 ## Acceptance criteria

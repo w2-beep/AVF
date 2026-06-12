@@ -22,4 +22,4 @@ presents. Per-pixel source alpha and Transitions are out of scope.
 
 ## Blocked by
 
-- 0012 (Track + clip activation)
+- 0012 (VideoTrack + clip activation)
