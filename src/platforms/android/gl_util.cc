@@ -60,6 +60,24 @@ GLuint gl_build_program(const char* vertex_src, const char* fragment_src) noexce
     return prog;
 }
 
+void gl_set_uniform(GLint location, const ParamValue& value) noexcept {
+    if (location < 0) return;
+    switch (value.kind) {
+        case ParamValue::Kind::Float:
+            glUniform1f(location, value.v[0]);
+            break;
+        case ParamValue::Kind::Vec2:
+            glUniform2fv(location, 1, value.v.data());
+            break;
+        case ParamValue::Kind::Vec3:
+            glUniform3fv(location, 1, value.v.data());
+            break;
+        case ParamValue::Kind::Vec4:
+            glUniform4fv(location, 1, value.v.data());
+            break;
+    }
+}
+
 const float kGlFullscreenQuad[16] = {
     -1.0f, -1.0f, 0.0f, 0.0f,
      1.0f, -1.0f, 1.0f, 0.0f,

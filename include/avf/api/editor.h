@@ -9,9 +9,13 @@
 // compositing (0013) and start_export (0015) are stubbed (NotSupported).
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "avf/core/clock_time.h"
@@ -27,6 +31,65 @@ namespace avf {
 // is the default so the existing demo flow (no explicit declaration) keeps
 // auto-appending media tracks.
 enum class TrackKind { Video, Audio, Effect };
+
+// One typed value bound to a single Effect Definition parameter (ADR-0012,
+// issue 0019). The variant is intentionally OPEN: today only scalar / vec /
+// color shapes are populated; sampler2D textures are a planned future kind for
+// generative Effect Track effects (issue 0022) but deliberately not in the
+// 0019 surface so the texture lifecycle problem stays out of this slice.
+struct ParamValue {
+    enum class Kind : std::uint8_t {
+        Float = 1,  // v[0]
+        Vec2  = 2,  // v[0..2)
+        Vec3  = 3,  // v[0..3)
+        Vec4  = 4,  // v[0..4)  — also used for RGBA color
+    };
+
+    Kind                  kind = Kind::Float;
+    std::array<float, 4>  v{0.0f, 0.0f, 0.0f, 0.0f};
+
+    ParamValue() = default;
+    /*implicit*/ ParamValue(float x) noexcept : kind(Kind::Float), v{x, 0, 0, 0} {}
+
+    static ParamValue make_float(float x) noexcept { return ParamValue{x}; }
+    static ParamValue make_vec2(float x, float y) noexcept {
+        ParamValue p; p.kind = Kind::Vec2; p.v = {x, y, 0, 0}; return p;
+    }
+    static ParamValue make_vec3(float x, float y, float z) noexcept {
+        ParamValue p; p.kind = Kind::Vec3; p.v = {x, y, z, 0}; return p;
+    }
+    static ParamValue make_vec4(float x, float y, float z, float w) noexcept {
+        ParamValue p; p.kind = Kind::Vec4; p.v = {x, y, z, w}; return p;
+    }
+    static ParamValue make_color(float r, float g, float b, float a = 1.0f) noexcept {
+        return make_vec4(r, g, b, a);
+    }
+
+    [[nodiscard]] int component_count() const noexcept {
+        return static_cast<int>(kind);
+    }
+};
+
+// One use of an Effect Definition on the timeline (ADR-0012, issue 0019). A
+// Clip Effect is an EffectInstance attached to a clip; an Effect Track span is
+// an EffectInstance attached to a time range. `name` is one of
+// available_effects(); `params` carries values for any of the definition's
+// declared parameters and falls back to defaults for the rest, so an instance
+// constructed from just a name (`"grayscale"`) always renders correctly.
+//
+// The implicit constructors from `string` / `const char*` are deliberate
+// back-compat for callers that wrote `clip.effects = {"grayscale"}` before
+// 0019; existing code keeps compiling with no behaviour change.
+struct EffectInstance {
+    std::string                       name;
+    std::map<std::string, ParamValue> params;
+
+    EffectInstance() = default;
+    /*implicit*/ EffectInstance(const char* n) : name(n ? n : "") {}
+    /*implicit*/ EffectInstance(std::string n) : name(std::move(n)) {}
+    EffectInstance(std::string n, std::map<std::string, ParamValue> p)
+        : name(std::move(n)), params(std::move(p)) {}
+};
 
 struct ClipDescriptor {
     std::string track_id;
@@ -44,9 +107,12 @@ struct ClipDescriptor {
     // are allowed and render black.
     ClockTime   timeline_start{0};
 
-    // Each name must be one of Editor::available_effects(). Unknown names cause
-    // prepare() to fail (validated when the graph walks to PAUSED).
-    std::vector<std::string> effects;
+    // Effect chain applied to this clip's picture in declaration order (issue
+    // 0019 / ADR-0012). Each entry is an EffectInstance — name + per-param
+    // values; missing values fall back to the Effect Definition's defaults.
+    // Implicit string conversion means historical `effects = {"grayscale"}`
+    // still compiles unchanged. Unknown names cause prepare() to fail.
+    std::vector<EffectInstance> effects;
 
     // Linear audio gain applied to this clip's samples in the canonical domain
     // before the Mixer sums tracks (ADR-0007). 1.0 = unity; 0.0 = mute. Values
@@ -60,6 +126,36 @@ struct ClipDescriptor {
     // z-order — later tracks composite on top — and `opacity` weights the
     // top-track contribution at each pixel. No-op for audio Mixer.
     float opacity = 1.0f;
+
+    // Per-clip destination rectangle in NORMALISED output space [0..1]
+    // (issue 0024) — the sub-rect of the final composite this clip's picture
+    // is drawn to. Coordinates use a top-left origin (UI / CapCut convention,
+    // NOT GL's bottom-left): x grows right, y grows DOWN; w/h are the rect's
+    // size. {0,0,1,1} (default) = full screen, identical to pre-0024
+    // behaviour, so existing callers see no change.
+    //
+    // Examples:
+    //   - top-right 30% PIP with 5% margins: {0.65f, 0.05f, 0.30f, 0.30f}
+    //   - lower third caption strip:        {0.00f, 0.80f, 1.00f, 0.20f}
+    //
+    // The clip's source picture is STRETCHED into the rect (no aspect
+    // preservation in MVP). Letterbox / cover modes and rotation are out of
+    // scope for 0024 and tracked separately.
+    //
+    // Single-track preview (one declared track) bypasses the Compositor and
+    // ignores this rect — the surface stays full-screen. Multi-track preview
+    // and Export honour it. No-op for audio.
+    struct DstRect {
+        float x = 0.0f;  // top-left X in [0..1]
+        float y = 0.0f;  // top-left Y in [0..1]   (top-down)
+        float w = 1.0f;  // width  in [0..1]
+        float h = 1.0f;  // height in [0..1]
+
+        [[nodiscard]] bool is_full_screen() const noexcept {
+            return x == 0.0f && y == 0.0f && w == 1.0f && h == 1.0f;
+        }
+    };
+    DstRect dst_rect;
 };
 
 struct ExportConfig {
@@ -94,17 +190,32 @@ class Editor {
 
     Result<void> add_clip(ClipDescriptor descriptor);
 
-    // Add a time-ranged effect to an Effect Track (issue 0017 / ADR-0010).
-    // `effect_track_id` is auto-declared as a TrackKind::Effect track if it
-    // does not exist yet (declaring it explicitly first is also fine); an id
-    // already declared as a non-Effect track is rejected. `effect` must be one
-    // of available_effects(). The span covers timeline-time [start, end); for
-    // this slice the scope is always `global` — while the playhead is inside
-    // the span the WHOLE composited frame is re-processed by `effect`, and
-    // outside it the effect is a pass-through. Call before prepare().
+    // Add a time-ranged effect to an Effect Track (issue 0017 / 0018 /
+    // ADR-0010).
+    //
+    // `effect_track_id` names the owning Effect Track (auto-declared as a
+    // TrackKind::Effect track if absent; an id already declared as a non-
+    // Effect track is rejected).
+    //
+    // `effect.name` must be one of available_effects(); per-param values in
+    // `effect.params` override the definition's defaults (issue 0019). The
+    // span covers timeline-time [start, end).
+    //
+    // `target_track_id` selects the span's **scope** (ADR-0010, the explicit
+    // 作用对象 axis):
+    //   - empty (default) → `global`: while the playhead is inside the span,
+    //     the WHOLE composited frame is re-processed by the effect.
+    //   - non-empty       → `track:<id>`: the effect runs only on that one
+    //     declared track's picture, BEFORE it is composited with the others.
+    //     The id must reference a track declared via add_track() (or auto-
+    //     declared by add_clip()); referencing the owning Effect Track or an
+    //     unknown id is rejected.
+    //
+    // Outside the span the effect is a pass-through. Call before prepare().
     Result<void> add_effect_span(const std::string& effect_track_id,
-                                 const std::string& effect,
-                                 ClockTime start, ClockTime end);
+                                 EffectInstance effect,
+                                 ClockTime start, ClockTime end,
+                                 const std::string& target_track_id = "");
 
     Result<void> set_preview_surface(void* native_surface);
 

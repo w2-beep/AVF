@@ -106,30 +106,77 @@ public:
 
     bool make_current() { return ctx_.make_current(); }
 
-    // 开始复合，将FBO绑定到out_tex_，并设置视口为out_w_和out_h_。
-    void begin() {
+    // Re-enter the compositing FB binding: rebind out_tex_ as the colour
+    // attachment, restore viewport and blend state. Used both at the start of
+    // a composite (begin() chains to this then clears) and to RESUME
+    // compositing after an apply_effect() bounced the FB binding to
+    // effect_fbo_ — see Compositor::Impl::apply_track_scoped_effect (issue
+    // 0018), which interleaves per-track effect passes between blits.
+    void bind_for_blend() {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, out_tex_, 0);
         glViewport(0, 0, out_w_, out_h_);
-
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 
+    // 开始复合，将FBO绑定到out_tex_，并设置视口为out_w_和out_h_。
+    void begin() {
+        bind_for_blend();
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
     // 复合一个track的RGBA 2D纹理到FBO中，并设置透明度。当透明度接近0时，跳过。
-    void blit_2d(uint32_t tex, float opacity) {
+    // 0024 后:dst_rect 决定纹理画进 FBO 的子矩形(归一化 [0..1]、UI 顶左
+    // 原点、y 向下)。{0,0,1,1} = 全屏、与 0024 之前的行为完全一致。
+    // 以 glViewport 子矩形 + 不变的全屏 quad 实现:简单、无 shader 改动,
+    // 且能与现有的 GL_BLEND(SRC_ALPHA / ONE_MINUS_SRC_ALPHA)对接 ——
+    // 子矩形外的像素保留之前(底层 track 已 blit 的)内容。
+    void blit_2d_to_rect(uint32_t tex, float opacity,
+                         float dst_x, float dst_y, float dst_w, float dst_h) {
         if (!tex || opacity <= 0.0f) return;
         if (opacity > 1.0f) opacity = 1.0f;
+
+        // Defensive clamp: a malformed rect should be a no-op rather than
+        // a GL error 50ms later inside drawArrays.
+        if (dst_w <= 0.0f || dst_h <= 0.0f) return;
+        if (dst_x < 0.0f) { dst_w += dst_x; dst_x = 0.0f; }
+        if (dst_y < 0.0f) { dst_h += dst_y; dst_y = 0.0f; }
+        if (dst_x + dst_w > 1.0f) dst_w = 1.0f - dst_x;
+        if (dst_y + dst_h > 1.0f) dst_h = 1.0f - dst_y;
+        if (dst_w <= 0.0f || dst_h <= 0.0f) return;
+
+        const bool is_full = (dst_x == 0.0f && dst_y == 0.0f &&
+                              dst_w == 1.0f && dst_h == 1.0f);
+        if (!is_full) {
+            // GL viewport origin is bottom-left; the public API uses top-left
+            // origin (UI / CapCut convention). Flip y.
+            const int vx = static_cast<int>(dst_x * out_w_ + 0.5f);
+            const int vw = static_cast<int>(dst_w * out_w_ + 0.5f);
+            const int vh = static_cast<int>(dst_h * out_h_ + 0.5f);
+            const int vy = static_cast<int>(out_h_ - (dst_y * out_h_) - vh + 0.5f);
+            glViewport(vx, vy, vw, vh);
+        }
         glUseProgram(program_);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         glUniform1i(u_tex_, 0);
         if (u_opacity_ >= 0) glUniform1f(u_opacity_, opacity);
         quad_.draw(a_pos_, a_uv_);
+        if (!is_full) {
+            // Restore the full-FBO viewport so the next blit / effect pass
+            // / accumulator clear behaves as before.
+            glViewport(0, 0, out_w_, out_h_);
+        }
+    }
+
+    // Backwards-compatible full-screen blit. Equivalent to
+    // blit_2d_to_rect(tex, opacity, 0, 0, 1, 1); kept as a thin wrapper to
+    // minimise churn in callers that don't care about positioning.
+    void blit_2d(uint32_t tex, float opacity) {
+        blit_2d_to_rect(tex, opacity, 0.0f, 0.0f, 1.0f, 1.0f);
     }
 
     // 结束复合，解除FBO绑定，禁用混合，glFlush使得产生的纹理对sink可见。
@@ -140,12 +187,14 @@ public:
     }
 
     /**
-     * 应用一个内置的效果着色器，将src_tex重新处理，写入一个专用的输出纹理（从不别名输入）。
+     * 把 Effect Definition `def` 的着色器跑在 src_tex 上,把结果写到专用的
+     * effect_tex_(永远不别名输入)。如果 inst 提供了 param 覆盖,逐项 bind;
+     * 否则用 def 的默认值(issue 0019 / ADR-0012)。
      */
-    uint32_t apply_effect(uint32_t src_tex, const std::string& name,
-                          const char* frag) {
-        if (!src_tex || !frag) return 0;
-        EffectProg* p = get_effect_prog(name, frag);
+    uint32_t apply_effect(uint32_t src_tex, const GLEffect& def,
+                          const EffectInstance& inst) {
+        if (!src_tex || !def.fragment_shader) return 0;
+        EffectProg* p = get_effect_prog(def);
         if (!p || !p->program) return 0;
         if (!ensure_effect_target()) return 0;
 
@@ -158,6 +207,16 @@ public:
         glClear(GL_COLOR_BUFFER_BIT);
 
         glUseProgram(p->program);
+        for (size_t i = 0; i < def.params.size(); ++i) {
+            const GLint loc = (i < p->param_locations.size())
+                                  ? p->param_locations[i] : -1;
+            if (loc < 0) continue;
+            const auto it = inst.params.find(def.params[i].name);
+            const ParamValue& pv = (it != inst.params.end())
+                                       ? it->second
+                                       : def.params[i].default_value;
+            gl_set_uniform(loc, pv);
+        }
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src_tex);
         glUniform1i(p->u_tex, 0);
@@ -190,24 +249,33 @@ public:
 private:
     // One linked program per built-in effect name (lazy, cached). All effect
     // fragment shaders share kCompVertexShader and sample sampler2D u_tex.
+    // `param_locations` is parallel to GLEffect::params (issue 0019),
+    // resolved once at link time so the per-frame bind in apply_effect avoids
+    // glGetUniformLocation calls.
     struct EffectProg {
-        GLuint program = 0;
-        GLint  u_tex   = -1;
-        GLint  a_pos   = -1;
-        GLint  a_uv    = -1;
+        GLuint              program = 0;
+        GLint               u_tex   = -1;
+        GLint               a_pos   = -1;
+        GLint               a_uv    = -1;
+        std::vector<GLint>  param_locations;
     };
 
-    EffectProg* get_effect_prog(const std::string& name, const char* frag) {
-        auto it = effect_progs_.find(name);
+    EffectProg* get_effect_prog(const GLEffect& def) {
+        auto it = effect_progs_.find(def.name);
         if (it != effect_progs_.end()) return &it->second;
-        GLuint prog = gl_build_program(kCompVertexShader, frag);
+        GLuint prog = gl_build_program(kCompVertexShader, def.fragment_shader);
         if (!prog) return nullptr;
         EffectProg ep;
         ep.program = prog;
         ep.u_tex   = glGetUniformLocation(prog, "u_tex");
         ep.a_pos   = glGetAttribLocation(prog, "a_pos");
         ep.a_uv    = glGetAttribLocation(prog, "a_uv");
-        return &effect_progs_.emplace(name, ep).first->second;
+        ep.param_locations.reserve(def.params.size());
+        for (const auto& d : def.params) {
+            ep.param_locations.push_back(
+                glGetUniformLocation(prog, d.name));
+        }
+        return &effect_progs_.emplace(def.name, std::move(ep)).first->second;
     }
 
     // Lazily create the effect output texture + FBO, sized to the composite
@@ -275,23 +343,41 @@ struct Compositor::Impl {
     // while timeline-time is inside a span.
     std::vector<EffectSpan>         effect_spans;
 
-    const EffectSpan* active_effect_span(ClockTime t) const noexcept {
+    // Find the first ACTIVE effect span at timeline-time `t` whose target
+    // track id matches `target_track_id` (empty = global scope, ADR-0010 /
+    // issue 0018). Returns nullptr if no span matches.
+    const EffectSpan* active_effect_span_for(ClockTime t,
+                                              const std::string& target_track_id)
+        const noexcept {
         for (const auto& s : effect_spans) {
+            if (s.target_track_id != target_track_id) continue;
             if (t >= s.start && t < s.end) return &s;
         }
         return nullptr;
     }
 
-    // 运行当前全局效果（如果有）在刚刚产生的帧上：重新渲染f.texture通过span的效果着色器，并交换效果输出纹理。
-    // 当没有span活动、帧是黑色/空或效果名称未知时，不执行任何操作。
-    void maybe_apply_effect(CachedFrame& f, ClockTime t) {
+    // Re-process `f` through the active Effect Track span at timeline-time
+    // `t` whose scope matches `target_track_id` (issue 0017 / 0018):
+    //   - target_track_id == ""        → look for the global span.
+    //   - target_track_id == "<tid>"   → look for a track:<tid> span.
+    //
+    // Used from the OUTSIDE-COMPOSITE call sites (single-track fast path,
+    // multi-track post-composite global pass). Inside the multi-track
+    // composite loop the per-track pass uses apply_track_scoped_effect()
+    // instead, which skips ensure_fbo/make_current because composite()
+    // already established them.
+    //
+    // No-op if there's no matching span, the frame is black/empty, or the
+    // effect name is unknown.
+    void maybe_apply_effect(CachedFrame& f, ClockTime t,
+                            const std::string& target_track_id = "") {
         if (effect_spans.empty()) return;
-        const EffectSpan* s = active_effect_span(t);
+        const EffectSpan* s = active_effect_span_for(t, target_track_id);
         if (!s) return;
         if (f.black || f.texture == 0 || f.width <= 0 || f.height <= 0) return;
         const GLEffect* e = nullptr;
         for (const auto& be : builtin_effects()) {
-            if (s->effect == be.name) { e = &be; break; }
+            if (s->effect.name == be.name) { e = &be; break; }
         }
         if (!e) return;
         if (!fbo || !fbo->ready()) {
@@ -299,11 +385,60 @@ struct Compositor::Impl {
             if (!ensure_fbo(one)) return;
         }
         if (!fbo->make_current()) return;
-        uint32_t out = fbo->apply_effect(f.texture, s->effect, e->fragment_shader);
+        uint32_t out = fbo->apply_effect(f.texture, *e, s->effect);
         if (out) {
             f.texture = out;
             f.black   = false;
         }
+    }
+
+    // Single-track post-pull effects (issue 0017 / 0018 fast path). The
+    // single-track shortcut bypasses composite() entirely (no FBO blends
+    // needed for one source), so the per-track Effect Track scope has to be
+    // applied here too — otherwise a track:<id> span on the only track would
+    // silently be a pass-through. Apply the track-scoped span first (mirrors
+    // the multi-track order: per-track-then-global), then the global span.
+    void apply_effects_single_track(CachedFrame& f, ClockTime t) {
+        if (effect_spans.empty()) return;
+        if (!tracks.empty()) {
+            maybe_apply_effect(f, t, tracks.front().id);
+        }
+        maybe_apply_effect(f, t, /*target=*/"");
+    }
+
+    // Per-track effect pass (issue 0018, ADR-0010 `track:<id>` scope). Run
+    // the active track-scoped effect span (if any) on `f` BEFORE it is blit
+    // into the composite accumulator. Mutates f.texture in place to point at
+    // the effect output (`effect_tex_`); the caller must NOT cache the
+    // texture across iterations because the next per-track apply will
+    // overwrite it.
+    //
+    // Returns true if an effect was applied (so the caller can re-bind the
+    // composite FBO state via bind_for_blend before the next blit). False on
+    // no-op — frame is black, no matching span, unknown effect name, etc.
+    //
+    // 0018 deliberately picks the FIRST matching span; stacking multiple
+    // track-scoped effects on one track within one timeline-time would need
+    // a ping-pong texture pair, which is a future increment.
+    bool apply_track_scoped_effect(CachedFrame& f, ClockTime t,
+                                    const std::string& track_id) {
+        if (effect_spans.empty()) return false;
+        if (f.black || f.texture == 0 || f.width <= 0 || f.height <= 0) {
+            return false;
+        }
+        const EffectSpan* s = active_effect_span_for(t, track_id);
+        if (!s) return false;
+        const GLEffect* e = nullptr;
+        for (const auto& be : builtin_effects()) {
+            if (s->effect.name == be.name) { e = &be; break; }
+        }
+        if (!e) return false;
+        if (!fbo || !fbo->ready()) return false;  // composite() guarantees this
+        const uint32_t out = fbo->apply_effect(f.texture, *e, s->effect);
+        if (!out) return false;
+        f.texture = out;
+        f.black   = false;
+        return true;
     }
 
     int top_idx() const noexcept {
@@ -325,6 +460,28 @@ struct Compositor::Impl {
             }
         }
         return 0.0f;
+    }
+
+    // Active clip's dst_rect on `track_idx` at timeline-time `t` (issue 0024).
+    // Mirrors opacity_at: walks the track's clips to find the one covering
+    // `t` and returns its destination rectangle. Defaults to full-screen when
+    // no clip is active or the rect is malformed — keeping pre-0024 callers
+    // visually identical. Output is the four floats {x, y, w, h} via output
+    // params (cheaper than returning a struct, easier to extend later).
+    void dst_rect_at(int track_idx, ClockTime t,
+                     float& x, float& y, float& w, float& h) const noexcept {
+        x = 0.0f; y = 0.0f; w = 1.0f; h = 1.0f;
+        if (track_idx < 0 || track_idx >= (int)tracks.size()) return;
+        const auto& cs = tracks[track_idx].clips;
+        for (const auto& c : cs) {
+            const ClockTime end = c.timeline_start +
+                (c.source_out.is_valid() ? (c.source_out - c.source_in)
+                                         : ClockTime(0));
+            if (t >= c.timeline_start && t < end) {
+                x = c.dst_x; y = c.dst_y; w = c.dst_w; h = c.dst_h;
+                return;
+            }
+        }
     }
 
     // 确保FBO已初始化，并返回是否成功。
@@ -350,6 +507,12 @@ struct Compositor::Impl {
 
     // 复合N>=2帧到FBO中（底部向上混合），并将结果标记到`out`中，使用顶部track的PTS。
     // 如果没有任何track贡献（所有黑色），则返回false——调用者回退到顶部帧作为is，以便sink看到一个黑色 scrub。
+    //
+    // `frames` is index-aligned with `tracks` (caller — Compositor::pull_frame
+    // — guarantees the order). For each non-black frame we may apply a
+    // track-scoped Effect Track span (issue 0018, ADR-0010) BEFORE blit so
+    // the effect lands on that track's picture only; the global span (if
+    // any) runs later in maybe_apply_effect on the final composite.
     bool composite(const std::vector<CachedFrame>& frames,
                    ClockTime tl_time, CachedFrame& out) {
         if (!ensure_fbo(frames)) return false;
@@ -357,11 +520,24 @@ struct Compositor::Impl {
         fbo->begin();
         bool any_drawn = false;
         for (size_t i = 0; i < frames.size(); ++i) {
-            const auto& f = frames[i];
+            CachedFrame f = frames[i];   // mutable copy: per-track effect may swap textures
             if (f.black || f.texture == 0) continue;
             const float a = opacity_at((int)i, tl_time);
             if (a <= 0.0f) continue;
-            fbo->blit_2d(f.texture, a);
+            const std::string& tid = (i < tracks.size()) ? tracks[i].id
+                                                          : std::string{};
+            if (!tid.empty() && apply_track_scoped_effect(f, tl_time, tid)) {
+                // apply_effect bounced the FB binding to effect_fbo_; restore
+                // the composite FB + viewport + blend without clearing.
+                fbo->bind_for_blend();
+            }
+            // Per-clip destination rect (issue 0024). Track-scoped effects
+            // already wrote into a full-FBO-sized effect_tex_, so the rect
+            // sub-window draw still reads the entire post-effect picture and
+            // shrinks/positions it into the rect — effect first, then layout.
+            float dx, dy, dw, dh;
+            dst_rect_at((int)i, tl_time, dx, dy, dw, dh);
+            fbo->blit_2d_to_rect(f.texture, a, dx, dy, dw, dh);
             any_drawn = true;
         }
         fbo->end();
@@ -488,7 +664,7 @@ Result<void> Compositor::get_frame_at(ClockTime timeline_time, CachedFrame& out)
     }
     if (impl_->tracks.size() == 1) {
         auto rc = impl_->tracks.front().track->get_frame_at(timeline_time, out);
-        if (rc) impl_->maybe_apply_effect(out, timeline_time);
+        if (rc) impl_->apply_effects_single_track(out, timeline_time);
         return rc;
     }
     // Multi-track: pull every track at T, then composite bottom-up.
@@ -522,7 +698,7 @@ Result<void> Compositor::advance_next(CachedFrame& out, bool& reached_eos) {
     }
     if (impl_->tracks.size() == 1) {
         auto rc = impl_->tracks.front().track->advance_next(out, reached_eos);
-        if (rc) impl_->maybe_apply_effect(out, out.pts);
+        if (rc) impl_->apply_effects_single_track(out, out.pts);
         return rc;
     }
 
@@ -583,7 +759,7 @@ Result<void> Compositor::step_forward(CachedFrame& out, bool& reached_eos) {
     }
     if (impl_->tracks.size() == 1) {
         auto rc = impl_->tracks.front().track->step_forward(out, reached_eos);
-        if (rc) impl_->maybe_apply_effect(out, out.pts);
+        if (rc) impl_->apply_effects_single_track(out, out.pts);
         return rc;
     }
     reached_eos = false;
@@ -616,7 +792,7 @@ Result<void> Compositor::step_backward(CachedFrame& out) {
     }
     if (impl_->tracks.size() == 1) {
         auto rc = impl_->tracks.front().track->step_backward(out);
-        if (rc) impl_->maybe_apply_effect(out, out.pts);
+        if (rc) impl_->apply_effects_single_track(out, out.pts);
         return rc;
     }
     std::vector<CachedFrame> frames(impl_->tracks.size());
@@ -733,16 +909,21 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     if (impl_->tracks.size() == 1) {
         out = frames[0];
         out.pts = t;
+        // Single-track sample-composite path: no FBO blend, so we mirror
+        // get_frame_at and apply per-track-then-global Effect Track scopes
+        // (issue 0017 / 0018) right here.
+        impl_->apply_effects_single_track(out, t);
     } else if (!impl_->composite(frames, t, out)) {
         out.texture = 0;
         out.width   = 0;
         out.height  = 0;
         out.pts     = t;
         out.black   = true;
+        impl_->maybe_apply_effect(out, t);   // global only; black is mostly a no-op
     } else {
         out.pts = t;  // tick time drives the timeline, not the sampled frame pts
+        impl_->maybe_apply_effect(out, t);   // composite() already did per-track
     }
-    impl_->maybe_apply_effect(out, t);
     return ok();
 }
 

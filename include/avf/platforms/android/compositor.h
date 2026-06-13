@@ -23,6 +23,7 @@
 
 #include <vector>
 
+#include "avf/api/editor.h"          // EffectInstance (issue 0019 / ADR-0012)
 #include "avf/core/clock_time.h"
 #include "avf/core/result.h"
 #include "avf/platforms/android/video_track.h"
@@ -31,15 +32,22 @@
 namespace avf {
 namespace android {
 
-// A time-ranged effect on an Effect Track (issue 0017 / ADR-0010). For this
-// slice the scope is always `global`: the effect re-processes the whole
-// composited frame for timeline-times in [start, end). `effect` is a built-in
-// effect name (see builtin_effects()); outside the range the effect is a
-// pass-through.
+// A time-ranged effect on an Effect Track (issue 0017 / 0018 / ADR-0010).
+// `effect` carries the definition name + per-instance param overrides
+// (issue 0019 / ADR-0012). The span covers timeline-time [start, end);
+// outside the range the effect is a pass-through.
+//
+// `target_track_id` is the explicit Scope (ADR-0010, the 作用对象 axis):
+//   - empty       → global: re-process the whole composited frame.
+//   - non-empty   → track:<id>: re-process that one track's picture before
+//                   it is composited with the others (issue 0018).
+// The Editor validates the id at add_effect_span time; the Compositor
+// matches it against Compositor::Impl::PerTrack::id at composite time.
 struct EffectSpan {
-    std::string effect;
-    ClockTime   start{0};
-    ClockTime   end{0};
+    EffectInstance effect;
+    ClockTime      start{0};
+    ClockTime      end{0};
+    std::string    target_track_id;
 };
 
 class Compositor {

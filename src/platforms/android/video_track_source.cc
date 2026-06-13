@@ -175,6 +175,28 @@ public:
         return tex;
     }
 
+    // 清空 SurfaceTexture 队列中的帧
+    void drain_pre_seek_pending_images() noexcept {
+        if (!st_.surface_texture) {
+            last_latched_ts_ = INT64_MIN;
+            return;
+        }
+        int drained = 0;
+        for (int i = 0; i < 16; ++i) {
+            if (ASurfaceTexture_updateTexImage(st_.surface_texture) != 0) {
+                break;
+            }
+            const int64_t ts = ASurfaceTexture_getTimestamp(st_.surface_texture);
+            ++drained;
+            if (ts <= last_latched_ts_) break;
+            last_latched_ts_ = ts;
+        }
+        if (drained > 0) {
+            AVF_INFO(TAG, "GlFrameCache: drained %d pending SurfaceTexture image(s)", drained);
+        }
+        last_latched_ts_ = INT64_MIN;
+    }
+
     // 查找小于等于 target_ns 的最后一帧
     uint32_t lookup(int64_t target_ns, int64_t& out_pts_ns) const {
         uint32_t best = 0;
@@ -750,6 +772,7 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
              (long long)(target_ns / 1000));
 
     impl_->gl->discard_all_frames();
+    impl_->gl->drain_pre_seek_pending_images();
 
     // 未命中：seek 到 keyframe 并解码到 T。
     if (impl_->pipeline->current_state() != State::Playing) {
@@ -785,6 +808,12 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     uint32_t target_tex = 0, first_tex = 0;
     int64_t  target_pts = INT64_MIN, first_pts = INT64_MIN;
     int      budget = 1200;   // 防止无限循环
+    // SurfaceTexture can still hold a pre-seek image even after the codec /
+    // collector flush has completed. After release_slot(render=true), the
+    // frame we latch should be the same frame the CollectorSink just popped;
+    // if its timestamp is far away, it is a stale queued image. Ignore it and
+    // keep draining until a post-seek frame reaches the SurfaceTexture.
+    constexpr int64_t kSurfacePtsToleranceNs = 100'000'000LL;  // 100ms
     CollectorSink::Item item;
 
     while (budget-- > 0) {
@@ -804,6 +833,17 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         int64_t latched = 0;
         uint32_t tex = impl_->gl->capture_current(latched);
         if (!tex) continue;                              // missed the latch; skip
+        const int64_t delta = (latched >= pts) ? (latched - pts) : (pts - latched);
+        if (delta > kSurfacePtsToleranceNs) {
+            AVF_WARN(TAG,
+                     "get_frame_at %lldus: skip stale SurfaceTexture frame "
+                     "item_pts=%lldus latched=%lldus delta=%lldus",
+                     (long long)(target_ns / 1000),
+                     (long long)(pts / 1000),
+                     (long long)(latched / 1000),
+                     (long long)(delta / 1000));
+            continue;
+        }
         if (!first_tex) { first_tex = tex; first_pts = latched; }
         if (latched <= target_ns && latched > target_pts) { target_pts = latched; target_tex = tex; }
         if (latched > target_ns) break;                  // overshot
@@ -832,8 +872,30 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
 
     impl_->collector->begin_flush();
 
-    const uint32_t chosen     = target_tex ? target_tex : first_tex;
-    const int64_t  chosen_pts = target_tex ? target_pts : first_pts;
+    uint32_t chosen = 0;
+    int64_t  chosen_pts = INT64_MIN;
+    if (target_tex) {
+        chosen = target_tex;
+        chosen_pts = target_pts;
+    } else if (first_tex && first_pts >= target_ns &&
+               first_pts - target_ns <= kSurfacePtsToleranceNs) {
+        // If the target falls before the first decoded frame but that first
+        // frame is nearby (e.g. after a sparse/keyframe seek), use it as a
+        // pragmatic preview frame. Do NOT accept a frame far in the future:
+        // that was the root cause of paused backward-seek showing the wrong
+        // full-screen track (e.g. target 2.6s returning 9.0s).
+        chosen = first_tex;
+        chosen_pts = first_pts;
+        AVF_WARN(TAG,
+                 "get_frame_at %lldus: using near-future first frame pts=%lldus",
+                 (long long)(target_ns / 1000),
+                 (long long)(chosen_pts / 1000));
+    } else if (first_tex) {
+        AVF_WARN(TAG,
+                 "get_frame_at %lldus: reject distant first frame pts=%lldus",
+                 (long long)(target_ns / 1000),
+                 (long long)(first_pts / 1000));
+    }
     if (!chosen) {
         AVF_WARN(TAG, "get_frame_at %lldus: no frame decoded (budget=%d)",
                  (long long)(target_ns / 1000), budget);

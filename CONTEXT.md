@@ -54,11 +54,28 @@ decoded, canonical-format audio block at that time. The audio equivalent of
 VideoTrackSource; feeds an AudioTrack.
 _Avoid_: decoder (it owns one but is not one), reader.
 
+**Effect Definition**:
+The template that names and parameterises a kind of effect: `{name, shader,
+param schema}`. The built-in list (e.g. `grayscale`, `blur`, `vignette`) is
+fixed at compile time; instances reference a definition by name and supply
+argument values for its parameters. Same definition shape backs both Clip
+Effect and Effect Track — there is one effect catalogue, not two.
+_Avoid_: bare "effect" (ambiguous — say Effect Definition or Effect Instance).
+
+**Effect Instance**:
+A particular *use* of an Effect Definition on the timeline: the definition's
+name plus argument values for its parameters. A Clip Effect is an instance
+attached to a clip; an Effect Track span is an instance attached to a time
+range with a Scope. Two instances of the same definition with different
+arguments coexist freely (e.g. two blurs at different radii).
+_Avoid_: bare "effect" (say Clip Effect or Effect Track when placement matters;
+Effect Instance when it doesn't).
+
 **Clip Effect**:
-An effect attached to a single clip, moving and trimming with it, affecting only
-that clip before it is composited/mixed with other tracks. Video: a visual
-filter (grayscale, blur). Audio: voice-change, reverb, EQ, fade — the audio
-analogue, since audio has no Effect Track.
+An Effect Instance attached to a single clip, moving and trimming with it,
+affecting only that clip before it is composited/mixed with other tracks.
+Video: a visual filter (grayscale, blur). Audio: voice-change, reverb, EQ,
+fade — the audio analogue, since audio has no Effect Track.
 _Avoid_: bare "effect" (ambiguous — say Clip Effect or Effect Track), filter.
 
 **Effect Track**:

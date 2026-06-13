@@ -59,6 +59,7 @@
 #include <thread>
 #include <vector>
 
+#include "avf/api/editor.h"          // ParamValue, EffectInstance (issue 0019)
 #include "avf/base/base_sink.h"
 #include "avf/core/buffer.h"
 #include "avf/core/event.h"
@@ -77,19 +78,32 @@ namespace android {
 
 class AndroidVideoFrameMeta;
 
-// Built-in fragment-shader effects. Editor surfaces these via
-// Editor::available_effects(). Keep the names short and stable — they're
-// part of the public ClipDescriptor::effects vocabulary.
+// Built-in fragment-shader effect DEFINITIONS (CONTEXT: Effect Definition).
+// Editor surfaces these via Editor::available_effects(). Keep the names short
+// and stable — they're part of the public ClipDescriptor::effects vocabulary.
 //
-// "passthrough" copies OES → sampler2D unchanged. It's implicitly inserted
-// as the first pass so the rest of the chain works on a normal sampler2D.
+// "passthrough" copies OES → sampler2D unchanged. It's implicitly inserted as
+// the first pass so the rest of the chain works on a normal sampler2D.
+//
+// Each definition declares the GLSL `uniform` slots it accepts via `params`
+// (issue 0019 / ADR-0012). Zero-param effects (e.g. invert) ship with an empty
+// schema; an effect grows a param by adding a ParamDecl whose name matches the
+// shader's uniform identifier and whose default reproduces the previous
+// param-less behaviour. EffectInstance::params overrides the declared
+// defaults; values for keys not in the schema are silently ignored.
 struct GLEffect {
-    const char* name;
-    const char* fragment_shader;
+    struct ParamDecl {
+        const char* name;          // GLSL uniform name, e.g. "u_intensity"
+        ParamValue  default_value; // applied when an instance omits this param
+    };
+
+    const char*            name;
+    const char*            fragment_shader;
+    std::vector<ParamDecl> params;
 };
 
-// Returns the list of built-in effects. Stable across the process. The
-// first entry ("passthrough") is informational; users typically omit it.
+// Returns the list of built-in effect definitions. Stable across the process.
+// The first entry ("passthrough") is informational; users typically omit it.
 const std::vector<GLEffect>& builtin_effects() noexcept;
 
 class AndroidGLVideoSink final : public BaseSink {
@@ -104,11 +118,13 @@ public:
         display_window_ = window;
     }
 
-    // Comma-position vector of built-in effect names. Unknown names cause
-    // change_state_ready_to_paused() to fail with NotSupported. Empty
-    // vector is fine — the implicit OES→2D passthrough still runs so the
-    // raw decoded frame is presented.
-    void set_effects(std::vector<std::string> effects) {
+    // Ordered Clip Effect chain (CONTEXT: Effect Instance). Each entry's
+    // `name` must be one of builtin_effects(); per-instance `params` override
+    // the definition's defaults (issue 0019 / ADR-0012). Unknown names cause
+    // change_state_ready_to_paused() to fail with NotSupported. An empty
+    // vector is fine — the implicit OES→2D passthrough still runs so the raw
+    // decoded frame is presented.
+    void set_effects(std::vector<EffectInstance> effects) {
         std::lock_guard<std::mutex> lk(state_mu_);
         requested_effects_ = std::move(effects);
     }
@@ -346,9 +362,9 @@ private:
     std::atomic<bool>     watchdog_stop_{false};
 
     // --- configuration set from outside ---
-    mutable std::mutex      state_mu_;
-    NativeWindowHandle      display_window_ = nullptr;
-    std::vector<std::string> requested_effects_;
+    mutable std::mutex          state_mu_;
+    NativeWindowHandle          display_window_ = nullptr;
+    std::vector<EffectInstance> requested_effects_;
 
     // Cached video caps (set from Caps event).
     int32_t caps_width_  = 0;
@@ -405,13 +421,23 @@ private:
     // fragment-shader pass. The first pass always samples OES; subsequent
     // passes sample sampler2D from the previous FBO. Last pass renders to
     // EGL window framebuffer.
+    //
+    // `bound_params` carries one entry per ParamDecl on the effect definition
+    // (issue 0019). The location is resolved at compile time
+    // (compile_effect_chain_) and the value is the EffectInstance override or
+    // the definition default; bind_pass_uniforms_ uniforms them per draw.
+    struct BoundParam {
+        int32_t    location = -1;
+        ParamValue value{};
+    };
     struct EffectPass {
-        uint32_t program  = 0;
-        int32_t  u_tex    = -1;
-        int32_t  u_xform  = -1;  // only used by pass 0 (OES)
-        int32_t  a_pos    = -1;
-        int32_t  a_uv     = -1;
-        bool     is_oes   = false;
+        uint32_t                program  = 0;
+        int32_t                 u_tex    = -1;
+        int32_t                 u_xform  = -1;  // only used by pass 0 (OES)
+        int32_t                 a_pos    = -1;
+        int32_t                 a_uv     = -1;
+        bool                    is_oes   = false;
+        std::vector<BoundParam> bound_params;
     };
     std::vector<EffectPass> effect_passes_;
 

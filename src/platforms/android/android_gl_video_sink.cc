@@ -93,15 +93,22 @@ uniform sampler2D u_tex;
 void main() { frag = texture(u_tex, v_uv); }
 )";
 
+// Adjustable-intensity grayscale (issue 0019, ADR-0012). u_intensity is the
+// definition's only parameter; its default is 1.0 so historical callers
+// passing just "grayscale" with no params get the original full-strength
+// effect. Intensity 0.0 is a pass-through; values in between desaturate
+// proportionally.
 constexpr const char* kFragGrayscale = R"(#version 300 es
 precision mediump float;
 in  vec2 v_uv;
 out vec4 frag;
 uniform sampler2D u_tex;
+uniform float     u_intensity;
 void main() {
-    vec4 c = texture(u_tex, v_uv);
+    vec4  c = texture(u_tex, v_uv);
     float y = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-    frag = vec4(y, y, y, c.a);
+    vec3  g = vec3(y);
+    frag = vec4(mix(c.rgb, g, clamp(u_intensity, 0.0, 1.0)), c.a);
 }
 )";
 
@@ -125,11 +132,18 @@ void main() {
 // ---------------------------------------------------------------------------
 // Built-in effects table
 // ---------------------------------------------------------------------------
+// Each entry is an Effect Definition (CONTEXT.md term: name + shader + param
+// schema). After 0019 every definition carries a (possibly empty) param
+// schema; the catalogue is uniform — there is no separate "param-less effect"
+// code path. invert / passthrough ship with empty schemas; grayscale gains a
+// single `u_intensity` float defaulting to 1.0 so historical callers see no
+// visual change (ADR-0012).
 const std::vector<GLEffect>& builtin_effects() noexcept {
     static const std::vector<GLEffect> kList = {
-        {"passthrough", kFragPassthrough},
-        {"grayscale",   kFragGrayscale},
-        {"invert",      kFragInvert},
+        { "passthrough", kFragPassthrough, {} },
+        { "grayscale",   kFragGrayscale,
+          { { "u_intensity", ParamValue::make_float(1.0f) } } },
+        { "invert",      kFragInvert,      {} },
     };
     return kList;
 }
@@ -292,9 +306,9 @@ StateChangeReturn AndroidGLVideoSink::change_state_ready_to_paused() {
     // GL error 50 ms later inside the render thread).
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        for (const auto& n : requested_effects_) {
-            if (!find_effect(n)) {
-                AVF_ERROR(TAG, "unknown effect: %s", n.c_str());
+        for (const auto& inst : requested_effects_) {
+            if (!find_effect(inst.name)) {
+                AVF_ERROR(TAG, "unknown effect: %s", inst.name.c_str());
                 return StateChangeReturn::Failure;
             }
         }
@@ -881,16 +895,16 @@ bool AndroidGLVideoSink::compile_effect_chain_() {
         effect_passes_.push_back(p);
     }
 
-    std::vector<std::string> effects_copy;
+    std::vector<EffectInstance> effects_copy;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         effects_copy = requested_effects_;
     }
-    for (const auto& name : effects_copy) {
-        const GLEffect* e = find_effect(name);
+    for (const auto& inst : effects_copy) {
+        const GLEffect* e = find_effect(inst.name);
         if (!e) {
             glDeleteShader(vs);
-            AVF_ERROR(TAG, "effect compile: unknown name %s", name.c_str());
+            AVF_ERROR(TAG, "effect compile: unknown name %s", inst.name.c_str());
             return false;
         }
         GLuint fs = gl_compile_shader(GL_FRAGMENT_SHADER, e->fragment_shader);
@@ -904,7 +918,19 @@ bool AndroidGLVideoSink::compile_effect_chain_() {
         p.a_uv    = glGetAttribLocation (p.program, "a_uv");
         p.u_tex   = glGetUniformLocation(p.program, "u_tex");
         p.u_xform = glGetUniformLocation(p.program, "u_xform");
-        effect_passes_.push_back(p);
+        // Resolve each declared parameter once at link time (issue 0019 /
+        // ADR-0012): location from the linked program, value from the
+        // EffectInstance override or the definition's default.
+        p.bound_params.reserve(e->params.size());
+        for (const auto& d : e->params) {
+            BoundParam bp;
+            bp.location = glGetUniformLocation(p.program, d.name);
+            const auto it = inst.params.find(d.name);
+            bp.value = (it != inst.params.end()) ? it->second
+                                                  : d.default_value;
+            p.bound_params.push_back(bp);
+        }
+        effect_passes_.push_back(std::move(p));
     }
     glDeleteShader(vs);
     AVF_INFO(TAG, "effect chain compiled: %zu passes", effect_passes_.size());
@@ -980,6 +1006,11 @@ bool AndroidGLVideoSink::draw_chain_(const EffectPass& root, uint32_t input_tex,
         }
         if (p.u_tex >= 0)   glUniform1i(p.u_tex, 0);
         if (p.u_xform >= 0) glUniformMatrix4fv(p.u_xform, 1, GL_FALSE, xform);
+        // Per-instance Effect Definition param uniforms (issue 0019 /
+        // ADR-0012). Negative locations are silently ignored by gl_set_uniform.
+        for (const auto& bp : p.bound_params) {
+            gl_set_uniform(bp.location, bp.value);
+        }
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glDisableVertexAttribArray(p.a_pos);
         glDisableVertexAttribArray(p.a_uv);

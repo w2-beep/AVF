@@ -36,6 +36,16 @@ struct TrackClip {
     ClockTime   timeline_start{0};
     float       gain    = 1.0f;
     float       opacity = 1.0f;
+
+    // Normalised destination rectangle in output space [0..1], top-left
+    // origin (UI convention, y-down) — see ClipDescriptor::DstRect for
+    // semantics. {0,0,1,1} (default) means "fill the whole composite",
+    // identical to pre-0024 behaviour. The Compositor reads this per-clip
+    // at composite time via dst_rect_at(track_idx, t).
+    float dst_x = 0.0f;
+    float dst_y = 0.0f;
+    float dst_w = 1.0f;
+    float dst_h = 1.0f;
 };
 
 }  // namespace android

@@ -20,6 +20,8 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 
+#include "avf/api/editor.h"   // ParamValue (for gl_set_uniform)
+
 namespace avf {
 namespace android {
 
@@ -33,6 +35,13 @@ GLuint gl_link_program(GLuint vs, GLuint fs) noexcept;
 // Compile + link in one shot, deleting the intermediate shaders. Returns the
 // linked program, or 0 on any failure. The context must be current.
 GLuint gl_build_program(const char* vertex_src, const char* fragment_src) noexcept;
+
+// Bind one Effect Definition parameter to its shader uniform (issue 0019 /
+// ADR-0012). Dispatches on `value.kind` to glUniform1f / 2fv / 3fv / 4fv. A
+// negative `location` (uniform absent or optimised out) is a silent no-op so
+// callers don't need to gate on `glGetUniformLocation` returning -1. The
+// program containing `location` must already be glUseProgram-bound.
+void gl_set_uniform(GLint location, const ParamValue& value) noexcept;
 
 // Full-screen quad: pos.xy in clip space, uv in [0,1], interleaved as
 // {pos.x, pos.y, uv.x, uv.y} (stride 4 floats). Right-side-up identity quad —

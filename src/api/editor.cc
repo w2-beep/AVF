@@ -51,15 +51,19 @@ struct Editor::Impl {
     std::vector<DeclaredTrack>   tracks;
     std::vector<ClipDescriptor>  clips;
 
-    // Effect Track spans (issue 0017). For this slice every span is `global`
-    // scope (re-process the whole composite). `track_id` records which effect
-    // track owns the span (vestigial for global scope, load-bearing once
-    // track:<id> scope lands in 0018).
+    // Effect Track spans (issue 0017 / 0018). `track_id` records which Effect
+    // Track owns the span (vestigial today, load-bearing once Effect Tracks
+    // gain their own ordering). `target_track_id` carries the explicit Scope
+    // (ADR-0010): empty = global (run on the final composite); non-empty =
+    // track:<id> (run on that one declared track's frame before compositing).
+    // `effect` is an EffectInstance carrying the definition name + per-
+    // instance param overrides (issue 0019).
     struct EffectSpanDesc {
-        std::string track_id;
-        std::string effect;
-        ClockTime   start{0};
-        ClockTime   end{0};
+        std::string    track_id;
+        std::string    target_track_id;
+        EffectInstance effect;
+        ClockTime      start{0};
+        ClockTime      end{0};
     };
     std::vector<EffectSpanDesc>  effect_spans;
 
@@ -281,6 +285,26 @@ Result<void> Editor::remove_track(const std::string& id) {
 }
 
 Result<void> Editor::add_clip(ClipDescriptor c) {
+    // Auto-declare the clip's track as Video on first sight so it appears in
+    // impl_->tracks immediately — this is what lets add_effect_span() validate
+    // a `target_track_id` against the declared track list at add-time without
+    // forcing the demo to call add_track() first (issue 0018). Re-declaring
+    // an existing id is a no-op; an existing non-Video track of the same id
+    // is rejected.
+    const std::string nid = Impl::norm_track_id(c.track_id);
+    bool found = false;
+    for (const auto& t : impl_->tracks) {
+        if (t.id == nid) {
+            if (t.kind != TrackKind::Video) {
+                return fail(ErrorCode::InvalidArgument,
+                            "track '" + nid + "' already exists as a non-Video track");
+            }
+            found = true;
+            break;
+        }
+    }
+    if (!found) impl_->tracks.push_back({nid, TrackKind::Video});
+
     // Clips accumulate on a single video track; prepare() sorts them by
     // timeline_start, validates non-overlap, and builds the Track (issue 0012).
     impl_->clips.push_back(std::move(c));
@@ -288,9 +312,10 @@ Result<void> Editor::add_clip(ClipDescriptor c) {
 }
 
 Result<void> Editor::add_effect_span(const std::string& effect_track_id,
-                                     const std::string& effect,
-                                     ClockTime start, ClockTime end) {
-    if (effect.empty()) {
+                                     EffectInstance effect,
+                                     ClockTime start, ClockTime end,
+                                     const std::string& target_track_id) {
+    if (effect.name.empty()) {
         return fail(ErrorCode::InvalidArgument, "effect name is empty");
     }
     if (!start.is_valid() || !end.is_valid() || !(start < end)) {
@@ -301,8 +326,8 @@ Result<void> Editor::add_effect_span(const std::string& effect_track_id,
     // (empty on non-Android host builds, where we can't validate — accept).
     const auto names = available_effects();
     if (!names.empty() &&
-        std::find(names.begin(), names.end(), effect) == names.end()) {
-        return fail(ErrorCode::InvalidArgument, "unknown effect: " + effect);
+        std::find(names.begin(), names.end(), effect.name) == names.end()) {
+        return fail(ErrorCode::InvalidArgument, "unknown effect: " + effect.name);
     }
 
     const std::string nid = Impl::norm_track_id(effect_track_id);
@@ -321,7 +346,39 @@ Result<void> Editor::add_effect_span(const std::string& effect_track_id,
     }
     if (!found) impl_->tracks.push_back({nid, TrackKind::Effect});
 
-    impl_->effect_spans.push_back({nid, effect, start, end});
+    // Validate Scope (issue 0018 / ADR-0010). Empty target = global. A
+    // non-empty target must reference a DIFFERENT, already-declared,
+    // non-Effect track — auto-declaring a target track here would silently
+    // create an empty media track, which is almost always a typo.
+    std::string target_nid;
+    if (!target_track_id.empty()) {
+        target_nid = Impl::norm_track_id(target_track_id);
+        if (target_nid == nid) {
+            return fail(ErrorCode::InvalidArgument,
+                        "target_track_id '" + target_nid +
+                        "' refers to the owning Effect Track");
+        }
+        bool target_found = false;
+        for (const auto& t : impl_->tracks) {
+            if (t.id == target_nid) {
+                if (t.kind == TrackKind::Effect) {
+                    return fail(ErrorCode::InvalidArgument,
+                                "target_track_id '" + target_nid +
+                                "' must be a media track, not an Effect Track");
+                }
+                target_found = true;
+                break;
+            }
+        }
+        if (!target_found) {
+            return fail(ErrorCode::InvalidArgument,
+                        "target_track_id '" + target_nid +
+                        "' is not a declared track");
+        }
+    }
+
+    impl_->effect_spans.push_back(
+        {nid, target_nid, std::move(effect), start, end});
     return ok();
 }
 
@@ -839,6 +896,12 @@ Result<void> Editor::prepare() {
         tc.timeline_start = c.timeline_start.is_valid() ? c.timeline_start : ClockTime(0);
         tc.gain           = c.gain;
         tc.opacity        = c.opacity;
+        // dst_rect (issue 0024). The Compositor will clamp + sanity-check at
+        // composite time; here we just forward.
+        tc.dst_x          = c.dst_rect.x;
+        tc.dst_y          = c.dst_rect.y;
+        tc.dst_w          = c.dst_rect.w;
+        tc.dst_h          = c.dst_rect.h;
         track_clips.push_back(std::move(tc));
     }
 
@@ -910,7 +973,12 @@ Result<void> Editor::prepare() {
         std::vector<android::EffectSpan> spans;
         spans.reserve(impl_->effect_spans.size());
         for (const auto& s : impl_->effect_spans) {
-            spans.push_back({s.effect, s.start, s.end});
+            android::EffectSpan span;
+            span.effect          = s.effect;
+            span.start           = s.start;
+            span.end             = s.end;
+            span.target_track_id = s.target_track_id;
+            spans.push_back(std::move(span));
         }
         const size_t n = spans.size();
         impl_->tl_comp->set_effect_spans(std::move(spans));
