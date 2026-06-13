@@ -131,6 +131,15 @@ struct Editor::Impl {
     bool                                  tl_active     = false;
     bool                                  tl_stop       = false;
     bool                                  tl_has_target = false;
+    // ADR-0013: the latest target's present policy — true = proxy-immediate
+    // (dragging), false = wait-for-exact (committed/discrete landing). Coalesced
+    // with tl_target under tl_mu; the most recent seek's flag wins.
+    bool                                  tl_target_interactive = true;
+    // R2 of ADR-0013: a pump published a new ring frame, so the timeline
+    // worker should re-sample at the current target and present (paused-seek
+    // proxy → exact convergence). Guarded by tl_mu, set by the frame-ready
+    // callback installed on the Compositor in build_preview_graph.
+    bool                                  tl_repaint_request = false;
     bool                                  tl_open_done  = false;
     bool                                  tl_open_ok    = false;
     bool                                  tl_first_presented = false;
@@ -549,25 +558,39 @@ void Editor::Impl::timeline_loop() {
 
     for (;;) {
         bool      do_seek = false;
+        bool      seek_interactive = true;  // false = committed: wait for exact
         bool      playing = false;
+        bool      repaint_only = false;  // R2: re-present at tick_pts_ns
         int       step_dir = 0;   // -1 / 0 / +1 — consume one step per loop
         ClockTime target;
         {
             std::unique_lock<std::mutex> lk(tl_mu);
             tl_cv.wait(lk, [this] {
-                return tl_stop || tl_has_target || tl_playing || tl_step_pending != 0;
+                return tl_stop || tl_has_target || tl_playing
+                    || tl_step_pending != 0 || tl_repaint_request;
             });
             if (tl_stop) break;
             if (tl_has_target) {
-                target          = tl_target;   // 合并最新的目标时间
-                tl_has_target   = false;
-                do_seek         = true;
-                tl_step_pending = 0;           // 绝对 seek 作废排队的相对 step
+                target            = tl_target;    // 合并最新的目标时间
+                seek_interactive  = tl_target_interactive;
+                tl_has_target     = false;
+                do_seek           = true;
+                tl_step_pending   = 0;            // 绝对 seek 作废排队的相对 step
+                tl_repaint_request = false;       // 新 seek 取代待处理 repaint
             } else if (tl_step_pending != 0) {
                 step_dir         = (tl_step_pending > 0) ? +1 : -1;
                 tl_step_pending -= step_dir;
+                tl_repaint_request = false;       // step 自身就会 present
+            } else if (tl_repaint_request && !tl_playing) {
+                // R2 (ADR-0013): a pump landed a fresh frame for the latest
+                // seek; re-present at the current tick so the on-screen proxy
+                // is upgraded to exact in place. Skipped while playing — the
+                // play loop already redraws every tick.
+                tl_repaint_request = false;
+                repaint_only       = true;
             } else {
-                playing = tl_playing;
+                tl_repaint_request = false;       // 播放中,清掉无关的 repaint
+                playing            = tl_playing;
             }
         }
 
@@ -578,13 +601,34 @@ void Editor::Impl::timeline_loop() {
             // 将目标时间量化到绝对合成网格。
             const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
             tl_comp->seek(ClockTime(g));
-            tl_comp->wait_pumps_ready(/*timeout_ms=*/300);
+            // R2 (ADR-0013): interactive (dragging) seeks present immediately —
+            // sample_composite falls back to the nearest Proxy Frame when the
+            // pump's ring isn't yet close to t, and the frame-ready callback
+            // wakes us for re-present (`repaint_only`) when the late decode
+            // lands. A committed/discrete landing (tap, drag release) instead
+            // briefly waits for the exact decode and presents THAT, so the
+            // picture doesn't visibly jump from a coarse-grid proxy to the exact
+            // frame on settle (same policy as step()).
+            if (!seek_interactive) {
+                // Wait long enough for a BACKWARD exact decode (keyframe seek +
+                // forward decode, often 300-500ms) to land before presenting, so
+                // a committed landing shows the exact frame directly instead of a
+                // coarse proxy that then visibly converges. wait_pumps_ready
+                // returns early the moment the target frame is ready, so forward
+                // / cached landings stay snappy.
+                tl_comp->wait_pumps_ready(/*timeout_ms=*/600);
+            }
             tick_pts_ns = g;
             present_at(ClockTime(g));
             std::lock_guard<std::mutex> lk(tl_mu);
             pace_wall_base_ns = -1;
             pace_pts_base_ns  = -1;
             gate_deadline_ns  = -1;  // a fresh seek re-arms the warmup hold
+            continue;
+        }
+
+        if (repaint_only) {
+            if (tick_pts_ns >= 0) present_at(ClockTime(tick_pts_ns));
             continue;
         }
 
@@ -596,6 +640,9 @@ void Editor::Impl::timeline_loop() {
             int64_t nt = base + step_dir * frame_dur_ns;
             if (nt < 0) nt = 0;
             tl_comp->seek(ClockTime(nt));
+            // step() is paused-only and exact — keep the synchronous wait so
+            // the present after this loop iteration draws the precise neighbour
+            // frame, not a proxy approximation.
             tl_comp->wait_pumps_ready(/*timeout_ms=*/300);
             tick_pts_ns = nt;
             present_at(ClockTime(nt));
@@ -988,6 +1035,19 @@ Result<void> Editor::prepare() {
                                            impl_->vsink->egl_context(),
                                            impl_->vsink->egl_config());
 
+    // R2 (ADR-0013): wake the timeline worker whenever any pump publishes a
+    // frame, so a paused interactive seek converges from the proxy fallback
+    // to the exact decoded frame in place. Set BEFORE start_pumps so the
+    // very first preview frame after start_pumps also triggers a re-present.
+    {
+        Impl* impl = impl_.get();
+        impl_->tl_comp->set_frame_ready_callback([impl] {
+            std::lock_guard<std::mutex> lk(impl->tl_mu);
+            impl->tl_repaint_request = true;
+            impl->tl_cv.notify_all();
+        });
+    }
+
     impl_->tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
     impl_->tl_mixer->set_clips(std::move(track_clips));
     if (auto rc = impl_->tl_mixer->open(); !rc) {
@@ -1004,15 +1064,16 @@ Result<void> Editor::prepare() {
         std::thread([impl = impl_.get()] { impl->audio_loop(); });
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
-        impl_->tl_stop            = false;
-        impl_->tl_has_target      = false;
-        impl_->tl_open_done       = false;
-        impl_->tl_open_ok         = false;
-        impl_->tl_first_presented = false;
-        impl_->tl_playing         = false;
-        impl_->pace_wall_base_ns  = -1;
-        impl_->pace_pts_base_ns   = -1;
-        impl_->tl_active          = true;
+        impl_->tl_stop             = false;
+        impl_->tl_has_target       = false;
+        impl_->tl_repaint_request  = false;
+        impl_->tl_open_done        = false;
+        impl_->tl_open_ok          = false;
+        impl_->tl_first_presented  = false;
+        impl_->tl_playing          = false;
+        impl_->pace_wall_base_ns   = -1;
+        impl_->pace_pts_base_ns    = -1;
+        impl_->tl_active           = true;
     }
     impl_->tl_thread = std::thread([impl = impl_.get()] { impl->timeline_loop(); });
 
@@ -1039,7 +1100,7 @@ Result<void> Editor::prepare() {
     return ok();
 }
 
-Result<void> Editor::seek(ClockTime position) {
+Result<void> Editor::seek(ClockTime position, bool interactive) {
     if (!impl_->prepared_tl) {
         return fail(ErrorCode::InvalidState, "seek before prepare");
     }
@@ -1051,9 +1112,10 @@ Result<void> Editor::seek(ClockTime position) {
     bool playing = false;
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
-        impl_->tl_target       = position;   // latest target wins (coalesced)
-        impl_->tl_has_target   = true;
-        impl_->tl_step_pending = 0;          // Q3: 绝对 seek 作废排队的相对 step
+        impl_->tl_target             = position;   // latest target wins (coalesced)
+        impl_->tl_target_interactive = interactive;
+        impl_->tl_has_target         = true;
+        impl_->tl_step_pending       = 0;    // Q3: 绝对 seek 作废排队的相对 step
         playing                = impl_->tl_playing;
     }
 
@@ -1200,6 +1262,36 @@ Result<void> Editor::start_export(ExportConfig, ProgressCallback, DoneCallback) 
     return fail(ErrorCode::NotSupported, "export not implemented in P1");
 }
 
+Result<void> Editor::enqueue_scrub_proxy(const std::string& track_id,
+                                         int clip_index, ClockTime source_time,
+                                         const std::uint8_t* rgba,
+                                         std::int32_t width, std::int32_t height) {
+    if (!impl_->prepared_tl || !impl_->tl_comp) {
+        return fail(ErrorCode::InvalidState,
+                    "Editor: enqueue_scrub_proxy requires prepare()");
+    }
+    if (!rgba || width <= 0 || height <= 0) {
+        return fail(ErrorCode::InvalidArgument,
+                    "Editor: enqueue_scrub_proxy: empty pixel buffer");
+    }
+    if (!source_time.is_valid()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "Editor: enqueue_scrub_proxy: invalid source_time");
+    }
+    if (clip_index < 0) {
+        return fail(ErrorCode::InvalidArgument,
+                    "Editor: enqueue_scrub_proxy: negative clip_index");
+    }
+    impl_->tl_comp->enqueue_scrub_proxy(track_id, clip_index, source_time, rgba,
+                                        width, height);
+    return ok();
+}
+
+std::size_t Editor::scrub_proxy_count() const {
+    if (!impl_->prepared_tl || !impl_->tl_comp) return 0;
+    return impl_->tl_comp->scrub_proxy_count();
+}
+
 #else  // non-Android host build
 
 Result<void> Editor::set_preview_surface(void*) {
@@ -1208,7 +1300,7 @@ Result<void> Editor::set_preview_surface(void*) {
 Result<void> Editor::prepare() {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
-Result<void> Editor::seek(ClockTime) {
+Result<void> Editor::seek(ClockTime, bool) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<void> Editor::play() {
@@ -1225,6 +1317,13 @@ ClockTime Editor::position() const { return ClockTime{kClockTimeNone}; }
 Result<void> Editor::start_export(ExportConfig, ProgressCallback, DoneCallback) {
     return fail(ErrorCode::NotSupported, "Editor export requires Android backend");
 }
+Result<void> Editor::enqueue_scrub_proxy(const std::string&, int, ClockTime,
+                                         const std::uint8_t*, std::int32_t,
+                                         std::int32_t) {
+    return fail(ErrorCode::NotSupported,
+                "Editor scrub cache requires Android backend");
+}
+std::size_t Editor::scrub_proxy_count() const { return 0; }
 
 #endif
 

@@ -3,9 +3,12 @@
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <utility>
 
 #include "avf/core/logger.h"
+#include "avf/platforms/android/scrub_cache.h"
 
 namespace avf {
 namespace android {
@@ -13,6 +16,11 @@ namespace android {
 namespace {
 const char* const TAG = "avf::VideoTrack";
 const ClockTime    kOneTick{1};  // 1 ns, to land "just inside" a clip's end
+
+// Scrub Cache GPU fill knobs (ADR-0014). One proxy roughly every 100ms of
+// source time, downscaled to a 960px long edge.
+constexpr int64_t kFillSampleIntervalNs = 100'000'000LL;
+constexpr int32_t kFillProxyMaxDim      = 960;
 }  // namespace
 
 struct VideoTrack::Impl {
@@ -31,6 +39,96 @@ struct VideoTrack::Impl {
     void*                egl_share   = nullptr;
     void*                egl_config  = nullptr;
     std::vector<ClipRt>  clips;
+    bool                 opened = false;
+
+    // Persistent Scrub Cache (ADR-0013): owned here, NOT by the churning
+    // sources, so background-filled proxies for far clips survive until the
+    // playhead reaches them. Started in open() when EGL handles are present.
+    std::unique_ptr<ScrubCache> scrub;
+
+    // Background GPU fill (ADR-0014): a dedicated decode source per clip sweeps
+    // forward and registers downscaled proxies into `scrub`. Replaces the Kotlin
+    // MediaMetadataRetriever filler. Started in open(), stopped in close().
+    std::thread       fill_thread;
+    std::atomic<bool> fill_stop{false};
+
+    void start_fill() {
+        if (!scrub || clips.empty()) return;
+        if (fill_thread.joinable()) return;   // already sweeping (defensive)
+        fill_stop = false;
+        fill_thread = std::thread([this] { fill_loop(); });
+    }
+
+    void stop_fill() {
+        fill_stop = true;
+        if (fill_thread.joinable()) fill_thread.join();
+    }
+
+    // Sweep every clip forward with its own decode source, downscaling each
+    // sampled frame into a proxy on the GPU. No per-frame seek, no CPU readback.
+    void fill_loop() {
+        for (int ci = 0; ci < (int)clips.size() && !fill_stop; ++ci) {
+            if (!scrub) break;
+            const ClipRt& c = clips[ci];
+            const int64_t in_ns  = c.source_in.nanoseconds();
+            const int64_t out_ns = c.source_out.is_valid()
+                                       ? c.source_out.nanoseconds()
+                                       : INT64_MAX;
+
+            auto src = std::make_unique<VideoTrackSource>(
+                name + ".fill" + std::to_string(ci));
+            src->set_source_url(c.source_uri);
+            src->set_shared_egl_context(egl_display, egl_share, egl_config);
+            if (auto rc = src->open(); !rc) {
+                AVF_WARN(TAG, "[%s] fill: clip %d open failed: %s", name.c_str(),
+                         ci, rc.error().message().c_str());
+                continue;   // best-effort: scrub still works for visited regions
+            }
+
+            int64_t next_sample = in_ns;
+
+            // Trimmed clip (source_in > 0): jump near the in-point so we don't
+            // decode the discarded head; the following advance_next resumes
+            // streaming from there without a re-seek.
+            if (in_ns > 0) {
+                CachedFrame jf;
+                if (auto rc = src->get_frame_at(c.source_in, jf);
+                    rc && jf.texture_lease) {
+                    const int64_t pts = jf.pts.nanoseconds();
+                    if (pts < out_ns) {
+                        scrub->enqueue_proxy_texture(ci, pts, jf.texture_lease,
+                                                     jf.width, jf.height,
+                                                     kFillProxyMaxDim);
+                        next_sample = pts + kFillSampleIntervalNs;
+                    }
+                }
+            }
+
+            while (!fill_stop) {
+                CachedFrame f;
+                bool eos = false;
+                auto rc = src->advance_next(f, eos);
+                if (!rc || eos) break;
+                const int64_t pts = f.pts.nanoseconds();
+                if (pts >= out_ns) break;          // past this clip's trim
+                if (pts < in_ns) continue;         // before the in-point
+                if (pts + 1 < next_sample) continue;  // not yet a sample point
+                if (!f.texture_lease) continue;
+                scrub->enqueue_proxy_texture(ci, pts, f.texture_lease, f.width,
+                                             f.height, kFillProxyMaxDim);
+                next_sample = pts + kFillSampleIntervalNs;
+            }
+
+            // Drain pending downscales BEFORE closing this source: GlFrameCache
+            // teardown deletes its textures unconditionally, so a still-pending
+            // downscale must finish sampling them first (ADR-0014).
+            if (scrub) scrub->flush();
+            src->close();
+            src.reset();
+        }
+        AVF_INFO(TAG, "[%s] fill: sweep done (%zu proxies resident)",
+                 name.c_str(), scrub ? scrub->count() : 0);
+    }
 
     // Bounded activation: the streaming clip (active) + a prefetched neighbour.
     std::unique_ptr<VideoTrackSource> active_src;
@@ -153,6 +251,13 @@ void VideoTrack::set_shared_egl_context(void* display, void* share_context,
 }
 
 Result<void> VideoTrack::open() {
+    // Idempotent: the track is opened once by Compositor::open() (to validate
+    // and resolve timeline extents) and again by the pump's loop after the same
+    // track object is moved into the pump. The second call must NOT re-run setup
+    // — re-creating the Scrub Cache would churn its context/thread, and (since
+    // ADR-0014) re-entering start_fill() would move-assign over an already
+    // running fill thread, which std::terminate()s.
+    if (impl_->opened) return ok();
     if (impl_->clips.empty()) return fail(ErrorCode::InvalidState, "VideoTrack: no clips");
 
     // Open the first clip as the active source (also resolves a missing
@@ -173,15 +278,39 @@ Result<void> VideoTrack::open() {
     impl_->cursor_tl   = impl_->clips[0].timeline_start;
     impl_->active_ci   = 0;
     impl_->gap_next_ci = -1;
+
+    // Bring up the persistent Scrub Cache. An enhancement, not a prerequisite:
+    // if its context fails (or no EGL handles), preview still works without
+    // proxies, so log and continue.
+    if (impl_->egl_display && impl_->egl_share) {
+        impl_->scrub = std::make_unique<ScrubCache>();
+        if (!impl_->scrub->start(impl_->egl_display, impl_->egl_share,
+                                 impl_->egl_config)) {
+            AVF_WARN(TAG, "[%s] scrub cache unavailable (context init failed)",
+                     impl_->name.c_str());
+            impl_->scrub.reset();
+        } else {
+            // Kick off the background GPU fill sweep (ADR-0014).
+            impl_->start_fill();
+        }
+    }
+    impl_->opened = true;
     return ok();
 }
 
 void VideoTrack::close() {
+    // Stop the background fill sweep first: it drives its own decode sources and
+    // feeds the scrub cache, so it must be quiesced before either is torn down.
+    impl_->stop_fill();
+    // Stop the cache (joins its upload thread + tears down its context),
+    // independent of the decode sources.
+    impl_->scrub.reset();
     if (impl_->active_src) impl_->active_src->close();
     if (impl_->next_src)   impl_->next_src->close();
     impl_->active_src.reset();
     impl_->next_src.reset();
     impl_->active_ci = impl_->next_ci = impl_->gap_next_ci = -1;
+    impl_->opened = false;
 }
 
 Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out) {
@@ -322,6 +451,35 @@ ClockTime VideoTrack::duration() const noexcept {
         if (c.timeline_end > d) d = c.timeline_end;
     }
     return impl_->clips.empty() ? kClockTimeNone : d;
+}
+
+void VideoTrack::enqueue_scrub_proxy(int clip_index, ClockTime source_time,
+                                     const uint8_t* rgba, int32_t width,
+                                     int32_t height) {
+    if (!impl_->scrub || !source_time.is_valid()) return;
+    if (clip_index < 0 || clip_index >= (int)impl_->clips.size()) return;
+    impl_->scrub->enqueue_proxy(clip_index, source_time.nanoseconds(), rgba,
+                                width, height);
+}
+
+bool VideoTrack::scrub_sample(ClockTime timeline_time, bool prefer_after,
+                              CachedFrame& out) const {
+    auto& I = *impl_;
+    if (!I.scrub) return false;
+    const int ci = I.find_clip_at(timeline_time);
+    if (ci < 0) return false;  // gap: no proxy
+    const ClockTime src = I.source_time_for(ci, timeline_time);
+    CachedFrame f;
+    if (!I.scrub->lookup_directional(ci, src.nanoseconds(), prefer_after, f))
+        return false;
+    // Stamp back into timeline-time at the proxy's own source-pts (same
+    // convention as get_frame_at / fill_from).
+    I.fill_from(out, f, ci);
+    return true;
+}
+
+std::size_t VideoTrack::scrub_proxy_count() const {
+    return impl_->scrub ? impl_->scrub->count() : 0;
 }
 
 }  // namespace android

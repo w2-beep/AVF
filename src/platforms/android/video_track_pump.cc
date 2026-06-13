@@ -31,6 +31,12 @@ struct VideoTrackPump::Impl {
     std::string            name;
     std::thread            thread;
 
+    // Frame-ready notifier (issue 0026 R2). Fired AFTER push_frame, off all
+    // locks. Set by Compositor (forwarded from Editor) before start_pumps so
+    // the editor's timeline worker can converge a paused-seek picture from
+    // proxy to exact when the late decode lands.
+    std::function<void()> frame_ready_cb;
+
     // --- command state (guarded by cmd_mu) ---------------------------------
     std::mutex              cmd_mu;
     std::condition_variable cmd_cv;
@@ -83,9 +89,15 @@ struct VideoTrackPump::Impl {
     }
 
     void push_frame(const CachedFrame& f) {
-        std::lock_guard<std::mutex> lk(ring_mu);
-        ring.push_back(f);
-        evict_locked();
+        {
+            std::lock_guard<std::mutex> lk(ring_mu);
+            ring.push_back(f);
+            evict_locked();
+        }
+        // R2 (ADR-0013): wake the timeline worker so a paused-seek picture
+        // can converge from proxy to exact in place. Run off all locks and
+        // out of the ring path so the consumer can call back into us safely.
+        if (frame_ready_cb) frame_ready_cb();
     }
 
     void do_decode_one() {
@@ -111,18 +123,35 @@ struct VideoTrackPump::Impl {
             ring.clear();
         }
         eos.store(false, std::memory_order_relaxed);
+
+        // Run the (blocking) decode to completion before checking liveness:
+        // this is the "non-preemptive" half of latest-wins. Interrupting the
+        // codec mid-flush stalls subsequent decodes far worse than just
+        // running this one out and discarding the result.
         CachedFrame f;
+        bool got = false;
         if (auto rc = track->get_frame_at(t, f); rc) {
-            push_frame(f);
+            got = true;
         } else {
             AVF_WARN(TAG, "[%s] seek get_frame_at %lldms failed: %s", name.c_str(),
                      (long long)(t.is_valid() ? t.nanoseconds() / 1'000'000 : -1),
                      rc.error().message().c_str());
         }
+
+        // Latest-wins: drop the frame if a newer seek superseded us during
+        // the decode — pushing it would briefly flash an out-of-order picture
+        // before the newer seek's frame lands. Older waiters in wait_ready()
+        // are released implicitly when the newer seek's do_seek() bumps
+        // ready_seq_ past their target seq.
+        bool publish = false;
         {
             std::lock_guard<std::mutex> lk(cmd_mu);
-            if (seq > ready_seq_) ready_seq_ = seq;
+            if (seq == seek_seq_) {
+                publish    = got;
+                ready_seq_ = seq;  // mark THIS seq complete (stale or not)
+            }
         }
+        if (publish) push_frame(f);   // fires frame_ready_cb on success
         ready_cv.notify_all();
     }
 
@@ -254,6 +283,27 @@ bool VideoTrackPump::sample(ClockTime t, CachedFrame& out) {
     if (!best) best = &impl_->ring.front();
     out = *best;
     return true;
+}
+
+void VideoTrackPump::enqueue_scrub_proxy(int clip_index, ClockTime source_time,
+                                         const uint8_t* rgba, int32_t width,
+                                         int32_t height) {
+    if (impl_->track)
+        impl_->track->enqueue_scrub_proxy(clip_index, source_time, rgba, width,
+                                          height);
+}
+
+bool VideoTrackPump::scrub_sample(ClockTime t, bool prefer_after,
+                                  CachedFrame& out) const {
+    return impl_->track ? impl_->track->scrub_sample(t, prefer_after, out) : false;
+}
+
+void VideoTrackPump::set_frame_ready_callback(std::function<void()> cb) {
+    impl_->frame_ready_cb = std::move(cb);
+}
+
+std::size_t VideoTrackPump::scrub_proxy_count() const {
+    return impl_->track ? impl_->track->scrub_proxy_count() : 0;
 }
 
 bool VideoTrackPump::open_ok() const noexcept { return impl_->open_ok_; }

@@ -24,8 +24,10 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -84,6 +86,38 @@ public:
     // frame is ever produced (cold start) — caller should hold its previous
     // composite. `out.pts` is timeline-time.
     bool sample(ClockTime t, CachedFrame& out);
+
+    // Read-only, non-blocking lookup against the track's persistent Scrub Cache
+    // (ADR-0013, issue 0026). `t` is TIMELINE time; the underlying VideoTrack
+    // resolves clip + source-time and returns the nearest Proxy Frame with
+    // source-pts <= t (stamped back into timeline-time). False on a gap, on a
+    // miss, or before any proxy has been filled. Never touches the decode
+    // thread or the preview GL context — safe to call every composition tick.
+    // prefer_after selects the Proxy Frame on the trailing side of the drag:
+    // false = at-or-before (forward scrub), true = at-or-after (backward scrub),
+    // so the proxy→exact convergence nudges with the drag (ADR-0013).
+    bool scrub_sample(ClockTime t, bool prefer_after, CachedFrame& out) const;
+
+    // Install a callback fired whenever the pump publishes a new ring frame
+    // (post-seek preview decode or playing decode-ahead). Used by the editor's
+    // timeline worker to converge a paused-seek picture from proxy to exact
+    // (R2 in ADR-0013): when the exact frame lands, the worker re-presents
+    // at the current target. The callback runs on the pump thread; it must be
+    // cheap (a single condition-variable signal in practice). Pass `nullptr`
+    // to clear. Set BEFORE start_pumps — otherwise frames published before
+    // the callback is installed are silently dropped (no signal).
+    void set_frame_ready_callback(std::function<void()> cb);
+
+    // --- Scrub Cache pass-through (ADR-0013, issue 0025) -------------------
+    // Forward to the wrapped VideoTrack's persistent Scrub Cache. These are a
+    // DELIBERATE exception to the "only the pump thread touches the track" rule:
+    // the Scrub Cache is an independently synchronized object (its own mutex +
+    // upload thread + GL context), so the background fill worker calls these
+    // directly without hopping onto the pump thread. Safe once start() has
+    // opened the track. See VideoTrack::enqueue_scrub_proxy / scrub_proxy_count.
+    void enqueue_scrub_proxy(int clip_index, ClockTime source_time,
+                             const uint8_t* rgba, int32_t width, int32_t height);
+    [[nodiscard]] std::size_t scrub_proxy_count() const;
 
     // True once start() opened the VideoTrack successfully.
     [[nodiscard]] bool open_ok() const noexcept;

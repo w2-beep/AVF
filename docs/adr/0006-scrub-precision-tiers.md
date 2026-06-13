@@ -1,8 +1,16 @@
 ---
-status: proposed
+status: superseded by ADR-0013
 ---
 
 # Interactive scrub has two precision tiers: keyframe-only while dragging, exact on settle
+
+> **Superseded by [ADR-0013 — Interactive seek backed by a Scrub Cache of
+> Proxy Frames](0013-interactive-seek-proxy-cache.md).** The two-tier precision
+> story (a "fast" keyframe-only path vs an "exact" decoded path) turned out
+> to bake codec-thrash into the design: the more responsive we tried to make
+> the fast tier, the more it abused the same MediaCodec the exact tier needed.
+> ADR-0013 sidesteps that by precomputing sparse Proxy Frames off the codec
+> entirely, and the implementation is tracked by issues 0025 and 0026.
 
 ## Context
 

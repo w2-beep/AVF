@@ -108,6 +108,19 @@ Interactively inspecting individual frames, including backwards, without
 real-time playback. Not a separate mechanism or API: scrubbing is Seek and Step
 while paused.
 
+**Proxy Frame**:
+A reduced-resolution preview frame of a clip, sampled sparsely across its
+duration, shown during interactive Seek when the exact decoded frame is not yet
+ready. An approximation that tracks the drag cheaply; the exact frame replaces it
+once decoded. _Avoid_: thumbnail (reserve for the timeline strip's tiny images),
+缩略图.
+
+**Scrub Cache**:
+The per-clip collection of Proxy Frames a Seek can draw from immediately. Distinct
+from the exact decoded-frame path: the Scrub Cache trades resolution and temporal
+density for instant, finger-tracking feedback. _Avoid_: frame cache (ambiguous —
+say Scrub Cache for proxies, decode-ahead ring for the exact playback frames).
+
 **Composition Rate**:
 The timeline's own fixed output frame rate (project fps), independent of any
 source's frame rate. Preview produces exactly one composite per composition tick

@@ -59,6 +59,7 @@ set(AVF_ANDROID_SOURCES
     android_video_frame_meta.cc
     android_video_sink.cc
     video_track_source.cc
+    scrub_cache.cc
     video_track.cc
     video_track_pump.cc
     compositor.cc

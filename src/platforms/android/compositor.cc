@@ -340,6 +340,18 @@ struct Compositor::Impl {
     std::vector<PerTrack>           tracks;
     std::unique_ptr<CompositorFbo>  fbo;  // lazy-init on first non-black frame
 
+    // Scrub direction (ADR-0013): updated on every seek() so the Proxy Frame
+    // fallback can pick the frame on the trailing side of the drag — at-or-
+    // before going forward, at-or-after going backward — so the proxy→exact
+    // convergence nudges WITH the drag and never feels like a reversal.
+    int64_t scrub_last_seek_ns = INT64_MIN;
+    bool    scrub_prefer_after = false;  // true = backward drag
+
+    // Forwarded to every pump in start_pumps so the editor's timeline worker
+    // can wake on a late exact decode (R2 in ADR-0013) and converge proxy →
+    // exact in place during paused interactive seek.
+    std::function<void()>           frame_ready_cb;
+
     // Global Effect Track spans (issue 0017). Applied to the composited frame
     // while timeline-time is inside a span.
     std::vector<EffectSpan>         effect_spans;
@@ -830,6 +842,11 @@ Result<void> Compositor::start_pumps() {
         pt.pump = std::make_unique<VideoTrackPump>(
             std::move(pt.track),
             impl_->name + ".pump" + std::to_string(i) + "[" + pt.id + "]");
+        // Wire R2 frame-ready notification BEFORE start so the editor catches
+        // the very first preview frame published after start_pumps too.
+        if (impl_->frame_ready_cb) {
+            pt.pump->set_frame_ready_callback(impl_->frame_ready_cb);
+        }
         if (auto rc = pt.pump->start(); !rc) {
             AVF_ERROR(TAG, "[%s] pump[%zu/%s] start failed: %s",
                       impl_->name.c_str(), i, pt.id.c_str(),
@@ -851,6 +868,45 @@ bool Compositor::pumps_active() const noexcept {
     return !impl_->tracks.empty() && impl_->tracks.front().pump != nullptr;
 }
 
+void Compositor::set_frame_ready_callback(std::function<void()> cb) {
+    impl_->frame_ready_cb = cb;
+    // Pumps may already exist (post start_pumps); rewire them in place. Pumps
+    // started later in start_pumps pick this up directly from the stored cb.
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_frame_ready_callback(cb);
+    }
+}
+
+void Compositor::enqueue_scrub_proxy(const std::string& track_id, int clip_index,
+                                     ClockTime source_time, const uint8_t* rgba,
+                                     int32_t width, int32_t height) {
+    const std::string id = track_id.empty() ? std::string("track-0") : track_id;
+    for (auto& t : impl_->tracks) {
+        if (t.id != id) continue;
+        // The pump-owned track and the pre-pump-open track expose the same
+        // forwarding API; route through whichever is live.
+        if (t.pump) {
+            t.pump->enqueue_scrub_proxy(clip_index, source_time, rgba, width,
+                                        height);
+        } else if (t.track) {
+            t.track->enqueue_scrub_proxy(clip_index, source_time, rgba, width,
+                                         height);
+        }
+        return;
+    }
+    AVF_WARN(TAG, "[%s] enqueue_scrub_proxy: unknown track_id '%s'",
+             impl_->name.c_str(), id.c_str());
+}
+
+std::size_t Compositor::scrub_proxy_count() const noexcept {
+    std::size_t total = 0;
+    for (const auto& t : impl_->tracks) {
+        if (t.pump)       total += t.pump->scrub_proxy_count();
+        else if (t.track) total += t.track->scrub_proxy_count();
+    }
+    return total;
+}
+
 void Compositor::play() {
     for (auto& t : impl_->tracks) if (t.pump) t.pump->play();
 }
@@ -860,6 +916,11 @@ void Compositor::pause() {
 }
 
 void Compositor::seek(ClockTime t) {
+    const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+    if (impl_->scrub_last_seek_ns != INT64_MIN && tn != impl_->scrub_last_seek_ns) {
+        impl_->scrub_prefer_after = tn < impl_->scrub_last_seek_ns;
+    }
+    impl_->scrub_last_seek_ns = tn;
     for (auto& pt : impl_->tracks) {
         if (!pt.pump) continue;
         pt.pump->set_playhead(t);
@@ -897,21 +958,50 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     }
     all_eos = true;
     std::vector<CachedFrame> frames(impl_->tracks.size());
+    // P1 of ADR-0013: per-track, prefer the pump's decoded ring frame when it
+    // is within tolerance of t (exact, full-res); else fall back to the
+    // nearest Proxy Frame from the track's Scrub Cache (non-blocking,
+    // read-only); else hold-last; else black. Tolerance starts at 200ms — a
+    // proxy beats a far-off ring frame, but a frame within the tick's
+    // composition window IS the exact frame and should not be replaced.
+    constexpr int64_t kExactToleranceNs = 200'000'000LL;
+    const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         auto& pt = impl_->tracks[i];
         CachedFrame f;
-        if (pt.pump->sample(t, f)) {
+        const bool    got = pt.pump->sample(t, f);
+        const int64_t fn  = (got && f.pts.is_valid()) ? f.pts.nanoseconds()
+                                                      : INT64_MIN;
+        const int64_t diff = (fn == INT64_MIN) ? INT64_MAX
+                                               : (tn >= fn ? tn - fn : fn - tn);
+        const bool exact_close = got && diff <= kExactToleranceNs;
+        if (exact_close) {
             pt.last_frame = f;
             pt.has_last   = true;
             frames[i]     = f;
-        } else if (pt.has_last) {
-            frames[i] = pt.last_frame;     // hold-last on underrun
         } else {
-            // Cold: nothing decoded yet → black contribution at t.
-            frames[i].texture = 0;
-            frames[i].width = frames[i].height = 0;
-            frames[i].pts   = t;
-            frames[i].black = true;
+            CachedFrame proxy;
+            if (pt.pump->scrub_sample(t, impl_->scrub_prefer_after, proxy)) {
+                // Don't promote the proxy to has_last — has_last tracks the
+                // latest EXACT frame, so a later tick can replace the on-
+                // screen proxy when the (slow) decode lands (R2 convergence).
+                frames[i] = proxy;
+            } else if (pt.has_last) {
+                frames[i] = pt.last_frame;     // hold-last on underrun
+            } else if (got) {
+                // No proxy AND no hold-last yet: rather than flash black,
+                // accept whatever the pump returned (typically the cold-
+                // start frame from the very first do_seek).
+                pt.last_frame = f;
+                pt.has_last   = true;
+                frames[i]     = f;
+            } else {
+                // Cold: nothing decoded yet AND no proxy yet → black.
+                frames[i].texture = 0;
+                frames[i].width = frames[i].height = 0;
+                frames[i].pts   = t;
+                frames[i].black = true;
+            }
         }
         if (!pt.pump->reached_eos()) all_eos = false;
     }

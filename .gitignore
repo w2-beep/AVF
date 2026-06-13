@@ -15,6 +15,10 @@ compile_commands.json
 *.exe
 .cursor/plans/
 
+# Local test artifacts (device logcat dumps, sample media).
+*.log
+*.mp4
+
 # Keep prebuilt third-party binaries that ship with the repo.
 !thirdparty/**/*.a
 !thirdparty/**/*.so

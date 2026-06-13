@@ -243,7 +243,15 @@ class Editor {
     // re-anchoring (issue 0006). Calls coalesce (latest target wins) and run
     // single-flight on the timeline worker, so the UI may call it as fast as
     // the user drags. Requires prepare() first.
-    Result<void> seek(ClockTime position);
+    //
+    // `interactive` (ADR-0013) selects the paused-seek present policy:
+    //   - true  (default): present immediately, falling back to the nearest
+    //     Scrub Cache Proxy Frame when the exact decode isn't ready, then
+    //     converge to exact in place. Smooth for continuous dragging.
+    //   - false: a committed/discrete landing (e.g. tap, drag release). Briefly
+    //     wait for the exact decode and present THAT — no intermediate proxy at
+    //     a coarse-grid time, so the picture doesn't visibly jump on settle.
+    Result<void> seek(ClockTime position, bool interactive = true);
 
     // Clock-paced play/pause of the prepared timeline (issue 0005, ADR-0004).
     // play() starts the standalone audio branch (the master clock) and advances
@@ -284,6 +292,29 @@ class Editor {
     // across the process. Platform-agnostic enumerator: on non-Android
     // builds the list is empty (preview is Android-only in P1).
     [[nodiscard]] std::vector<std::string> available_effects() const;
+
+    // --- Scrub Cache fill entry (ADR-0013, issue 0025) ---------------------
+    // Hand one decoded preview frame into the addressed track's persistent
+    // Scrub Cache. The platform-side fill worker (e.g. an Android Kotlin
+    // MediaMetadataRetriever loop) calls this with RGBA8888 pixels keyed by
+    // (track_id, clip_index, source_time):
+    //   - `track_id`: the timeline track the clip belongs to (empty maps to the
+    //     implicit "track-0", same convention as add_clip).
+    //   - `clip_index`: 0-based into that track's timeline-sorted clip list,
+    //     i.e. the order set_clips/VideoTrack uses (the same order the worker
+    //     itself walks).
+    //   - `source_time`: source-time within the clip's media (NOT timeline-time).
+    // Cheap and thread-safe; the actual GL upload happens on the Scrub Cache's
+    // own thread. NOT yet consulted by the render path (Slice 1) — call it,
+    // observe the count grows, but preview behaviour is unchanged.
+    // Android-only in P1; a no-op on other platforms.
+    Result<void> enqueue_scrub_proxy(const std::string& track_id, int clip_index,
+                                     ClockTime source_time, const std::uint8_t* rgba,
+                                     std::int32_t width, std::int32_t height);
+
+    // Total resident proxies summed over all tracks (debug / fill-progress
+    // reporting from tests + the Kotlin worker). Returns 0 if not prepared.
+    [[nodiscard]] std::size_t scrub_proxy_count() const;
 
     using ProgressCallback = std::function<void(double normalized_progress)>;
     using DoneCallback     = std::function<void(bool success, const std::string& message)>;

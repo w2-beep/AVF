@@ -1,6 +1,11 @@
 # Interactive scrub: keyframe-only while dragging, exact on settle
 
-> Backlog (post-unified-engine). Source: ADR-0006.
+> **Superseded.** ADR-0006 was replaced by ADR-0013 (proxy-backed interactive
+> scrub). The work is now tracked by:
+> - [Issue 0025 — Background-fill the per-track Scrub Cache](0025-scrub-cache-background-fill.md)
+> - [Issue 0026 — Proxy-backed interactive scrub on the render path](0026-proxy-backed-interactive-scrub.md)
+>
+> Backlog (post-unified-engine). Source: ADR-0006 (superseded).
 
 ## What to build
 

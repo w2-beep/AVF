@@ -18,6 +18,9 @@
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -102,6 +105,15 @@ public:
     // drive playback with play/pause/seek + sample_composite at a fixed
     // composition rate. Call once, after open().
     Result<void> start_pumps();
+
+    // Install a callback fired whenever ANY pump publishes a new frame
+    // (issue 0026 R2). The Compositor stores it and forwards to every pump
+    // it owns; if pumps already exist (post start_pumps) they are wired up
+    // immediately, otherwise the callback is held and applied at start_pumps.
+    // The callback runs on the pump thread; keep it cheap (a CV signal on
+    // the editor side). Pass nullptr to clear.
+    void set_frame_ready_callback(std::function<void()> cb);
+
     void         play();
     void         pause();
     // Reposition every pump to timeline-time t (also sets the playhead). Pair
@@ -116,6 +128,20 @@ public:
     // composite only.
     Result<void> sample_composite(ClockTime t, CachedFrame& out, bool& all_eos);
     [[nodiscard]] bool pumps_active() const noexcept;
+
+    // --- Scrub Cache fill entry point (ADR-0013, issue 0025) ---------------
+    // Forward one filled Proxy Frame into the persistent Scrub Cache of the
+    // VideoTrack named by `track_id` (normalised the same way as set_clips: an
+    // empty id maps to "track-0"). `clip_index` is into that track's
+    // timeline-sorted clip list (the order set_clips/VideoTrack uses, which is
+    // the same order the platform fill worker walks). Safe to call before or
+    // after start_pumps(); a no-op if the track is unknown or open() failed.
+    void enqueue_scrub_proxy(const std::string& track_id, int clip_index,
+                             ClockTime source_time, const uint8_t* rgba,
+                             int32_t width, int32_t height);
+
+    // Total resident proxies summed over all tracks (debug / fill progress).
+    [[nodiscard]] std::size_t scrub_proxy_count() const noexcept;
 
     [[nodiscard]] ClockTime duration() const noexcept;
 
