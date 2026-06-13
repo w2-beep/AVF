@@ -36,6 +36,14 @@
 namespace avf {
 namespace android {
 
+struct TextureLease {
+    uint32_t tex = 0;
+    int64_t  pts_ns = 0;
+
+    TextureLease() = default;
+    TextureLease(uint32_t t, int64_t pts) : tex(t), pts_ns(pts) {}
+};
+
 // 缓存帧
 struct CachedFrame {
     uint32_t  texture = 0;   // GL 2D 纹理名称（0 == 无效）
@@ -43,6 +51,10 @@ struct CachedFrame {
     int32_t   height  = 0;   // 高度
     ClockTime pts{kClockTimeNone};   // 时间戳
     bool      black   = false;
+    // Keeps the GL texture alive while this frame is held by a pump ring,
+    // compositor hold-last, or sink-facing preview path. `texture` remains the
+    // draw handle for existing call sites; this lease is the lifetime owner.
+    std::shared_ptr<TextureLease> texture_lease;
 };
 
 class VideoTrackSource {

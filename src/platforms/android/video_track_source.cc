@@ -64,6 +64,11 @@ void main() { frag = texture(u_tex, v_uv); }
 )";
 
 class GlFrameCache {
+    struct Entry {
+        std::shared_ptr<TextureLease> lease;
+        int64_t  pts_ns = INT64_MIN;
+    };
+
 public:
     ~GlFrameCache() { teardown(); }
 
@@ -129,7 +134,7 @@ public:
     bool make_current() { return ctx_.make_current(); }
 
     // 捕获当前帧，并将其渲染到SurfaceTexture中
-    uint32_t capture_current(int64_t& out_pts_ns) {
+    std::shared_ptr<TextureLease> capture_current_lease(int64_t& out_pts_ns) {
         int64_t ts = INT64_MIN;
         bool    got = false;
         const auto deadline = std::chrono::steady_clock::now() +
@@ -147,7 +152,7 @@ public:
         }
         if (!got) {
             AVF_WARN(TAG, "GlFrameCache: no new frame within budget");
-            return 0;
+            return nullptr;
         }
         last_latched_ts_ = ts;
         out_pts_ns       = ts;
@@ -155,7 +160,9 @@ public:
         float xform[16];
         ASurfaceTexture_getTransformMatrix(st_.surface_texture, xform);
 
-        const uint32_t tex = acquire_slot_(ts);
+        auto lease = acquire_slot_(ts);
+        if (!lease || !lease->tex) return nullptr;
+        const uint32_t tex = lease->tex;
 
         glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -172,7 +179,121 @@ public:
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         // 刷新缓冲区
         glFlush();
-        return tex;
+        return lease;
+    }
+
+    [[nodiscard]] std::shared_ptr<TextureLease> lease_for(uint32_t tex) const {
+        if (!tex) return nullptr;
+        for (const auto& e : pool_) {
+            if (e.lease && e.lease->tex == tex) return e.lease;
+        }
+        for (const auto& e : retired_) {
+            if (e.lease && e.lease->tex == tex) return e.lease;
+        }
+        return nullptr;
+    }
+
+    CachedFrame make_frame(uint32_t tex, int32_t w, int32_t h, ClockTime pts) const {
+        CachedFrame f;
+        f.texture = tex;
+        f.width   = w;
+        f.height  = h;
+        f.pts     = pts;
+        f.texture_lease = lease_for(tex);
+        return f;
+    }
+
+    CachedFrame make_frame(std::shared_ptr<TextureLease> lease,
+                           int32_t w, int32_t h, ClockTime pts) const {
+        CachedFrame f;
+        f.texture = lease ? lease->tex : 0;
+        f.width   = w;
+        f.height  = h;
+        f.pts     = pts;
+        f.texture_lease = std::move(lease);
+        return f;
+    }
+
+    [[nodiscard]] std::shared_ptr<TextureLease> lookup_lease(int64_t target_ns,
+                                                             int64_t& out_pts_ns) const {
+        std::shared_ptr<TextureLease> best;
+        int64_t best_pts = INT64_MIN;
+        for (const auto& e : pool_) {
+            if (!e.lease) continue;
+            if (e.pts_ns <= target_ns && e.pts_ns > best_pts) {
+                best_pts = e.pts_ns;
+                best     = e.lease;
+            }
+        }
+        if (best) out_pts_ns = best_pts;
+        return best;
+    }
+
+    [[nodiscard]] std::shared_ptr<TextureLease> lookup_exact_lease(int64_t pts_ns) const {
+        for (const auto& e : pool_) {
+            if (e.pts_ns == pts_ns) return e.lease;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] bool has_after(int64_t target_ns) const {
+        for (const auto& e : pool_) {
+            if (e.pts_ns > target_ns) return true;
+        }
+        return false;
+    }
+
+    void cleanup_retired() {
+        auto it = retired_.begin();
+        while (it != retired_.end()) {
+            if (!it->lease || it->lease.use_count() <= 1) {
+                if (it->lease && it->lease->tex) {
+                    const uint32_t tex = it->lease->tex;
+                    glDeleteTextures(1, &tex);
+                }
+                it = retired_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void retire_or_delete(Entry e) {
+        if (!e.lease || !e.lease->tex) return;
+        if (e.lease.use_count() <= 1) {
+            const uint32_t tex = e.lease->tex;
+            glDeleteTextures(1, &tex);
+        } else {
+            retired_.push_back(std::move(e));
+        }
+    }
+
+    // 查找小于等于 target_ns 的最后一帧
+    uint32_t lookup(int64_t target_ns, int64_t& out_pts_ns) const {
+        auto lease = lookup_lease(target_ns, out_pts_ns);
+        return lease ? lease->tex : 0;
+    }
+
+    // Cached texture with exactly this pts (0 if absent). Used to skip
+    // re-decoding a frame already in the pool.
+    uint32_t lookup_exact(int64_t pts_ns) const {
+        auto lease = lookup_exact_lease(pts_ns);
+        return lease ? lease->tex : 0;
+    }
+
+    // 查找下一个 PTS 大于 pts_ns 的帧
+    uint32_t lookup_after(int64_t pts_ns, int64_t& out_pts_ns) const {
+        uint32_t best = 0;
+        int64_t  best_pts = INT64_MAX;
+        for (const auto& e : pool_) {
+            if (!e.lease) continue;
+            if (e.pts_ns > pts_ns && e.pts_ns < best_pts) {
+                best_pts = e.pts_ns;
+                best     = e.lease->tex;
+            }
+        }
+        if (best) out_pts_ns = best_pts;
+        return best;
     }
 
     // 清空 SurfaceTexture 队列中的帧
@@ -197,51 +318,6 @@ public:
         last_latched_ts_ = INT64_MIN;
     }
 
-    // 查找小于等于 target_ns 的最后一帧
-    uint32_t lookup(int64_t target_ns, int64_t& out_pts_ns) const {
-        uint32_t best = 0;
-        int64_t  best_pts = INT64_MIN;
-        for (const auto& e : pool_) {
-            if (e.pts_ns <= target_ns && e.pts_ns > best_pts) {
-                best_pts = e.pts_ns;
-                best     = e.tex;
-            }
-        }
-        if (best) out_pts_ns = best_pts;
-        return best;
-    }
-
-    // Cached texture with exactly this pts (0 if absent). Used to skip
-    // re-decoding a frame already in the pool.
-    uint32_t lookup_exact(int64_t pts_ns) const {
-        for (const auto& e : pool_) {
-            if (e.pts_ns == pts_ns) return e.tex;
-        }
-        return 0;
-    }
-
-    // 查找下一个 PTS 大于 pts_ns 的帧
-    uint32_t lookup_after(int64_t pts_ns, int64_t& out_pts_ns) const {
-        uint32_t best = 0;
-        int64_t  best_pts = INT64_MAX;
-        for (const auto& e : pool_) {
-            if (e.pts_ns > pts_ns && e.pts_ns < best_pts) {
-                best_pts = e.pts_ns;
-                best     = e.tex;
-            }
-        }
-        if (best) out_pts_ns = best_pts;
-        return best;
-    }
-
-    // 查找是否有大于 target_ns 的帧
-    [[nodiscard]] bool has_after(int64_t target_ns) const {
-        for (const auto& e : pool_) {
-            if (e.pts_ns > target_ns) return true;
-        }
-        return false;
-    }
-
     // Reset the new-frame watermark. Call after a seek: the next GOP's keyframe
     // PTS may be smaller than the last latched timestamp.
     void reset_latch() noexcept { last_latched_ts_ = INT64_MIN; }
@@ -252,15 +328,16 @@ public:
     void finish() { glFinish(); }
 
     void clear() {
+        for (auto& e : pool_) retire_or_delete(std::move(e));
         pool_.clear();
+        cleanup_retired();
         last_latched_ts_ = INT64_MIN;
     }
 
     void discard_all_frames() {
-        for (auto& e : pool_) {
-            if (e.tex) glDeleteTextures(1, &e.tex);
-        }
+        for (auto& e : pool_) retire_or_delete(std::move(e));
         pool_.clear();
+        cleanup_retired();
         last_latched_ts_ = INT64_MIN;
     }
 
@@ -268,9 +345,19 @@ public:
         if (!ctx_.ready()) return;
         ctx_.make_current();
         for (auto& e : pool_) {
-            if (e.tex) glDeleteTextures(1, &e.tex);
+            if (e.lease && e.lease->tex) {
+                const uint32_t tex = e.lease->tex;
+                glDeleteTextures(1, &tex);
+            }
         }
         pool_.clear();
+        for (auto& e : retired_) {
+            if (e.lease && e.lease->tex) {
+                const uint32_t tex = e.lease->tex;
+                glDeleteTextures(1, &tex);
+            }
+        }
+        retired_.clear();
         if (fbo_)       glDeleteFramebuffers(1, &fbo_);
         quad_.teardown();
         if (program_)   glDeleteProgram(program_);
@@ -286,19 +373,21 @@ public:
     }
 
 private:
-    struct Entry {
-        uint32_t tex    = 0;
-        int64_t  pts_ns = INT64_MIN;
-    };
-
     // Returns a 2D texture to render this frame into: reuse the evicted slot's
     // texture when the pool is full (FIFO for now; Step 4 makes this GOP-aware).
-    uint32_t acquire_slot_(int64_t pts_ns) {
+    std::shared_ptr<TextureLease> acquire_slot_(int64_t pts_ns) {
+        cleanup_retired();
         uint32_t tex = 0;
         if (pool_.size() >= budget_) {
-            tex = pool_.front().tex;   // reuse oldest texture object
+            Entry e = std::move(pool_.front());
             pool_.pop_front();
-        } else {
+            if (e.lease && e.lease.use_count() <= 1) {
+                tex = e.lease->tex;   // reuse unleased texture object
+            } else {
+                retire_or_delete(std::move(e));
+            }
+        }
+        if (!tex) {
             glGenTextures(1, &tex);
             glBindTexture(GL_TEXTURE_2D, tex);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
@@ -308,9 +397,15 @@ private:
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glBindTexture(GL_TEXTURE_2D, 0);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glBindTexture(GL_TEXTURE_2D, 0);
         }
-        pool_.push_back(Entry{tex, pts_ns});
-        return tex;
+        auto lease = std::make_shared<TextureLease>(tex, pts_ns);
+        pool_.push_back(Entry{lease, pts_ns});
+        return lease;
     }
 
     GlHeadlessContext ctx_;   // shared pbuffer ES3 context (issue 0023)
@@ -329,6 +424,7 @@ private:
     int32_t height_ = 0;
     size_t  budget_ = kDefaultCacheBudget;
     std::deque<Entry> pool_;
+    std::deque<Entry> retired_;
     int64_t last_latched_ts_ = INT64_MIN;
 };
 
@@ -761,7 +857,8 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
             tex && impl_->gl->has_after(target_ns)) {
             AVF_INFO(TAG, "get_frame_at %lldus: cache HIT tex=%u pts=%lldus",
                      (long long)(target_ns / 1000), tex, (long long)(hit_pts / 1000));
-            out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(hit_pts)};
+            out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
+                                        ClockTime(hit_pts));
             // Establish the streaming cursor at the jumped-to frame.
             impl_->last_returned_pts = hit_pts;
             impl_->streaming         = false;
@@ -806,6 +903,8 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     // 停止一旦一个帧超过 T（前一个缓存的帧覆盖 T）或 at EOS。
     // 每个 popped 缓存的 codec 槽被返回 exactly once。
     uint32_t target_tex = 0, first_tex = 0;
+    std::shared_ptr<TextureLease> target_lease;
+    std::shared_ptr<TextureLease> first_lease;
     int64_t  target_pts = INT64_MIN, first_pts = INT64_MIN;
     int      budget = 1200;   // 防止无限循环
     // SurfaceTexture can still hold a pre-seek image even after the codec /
@@ -821,18 +920,24 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         if (item.eos) break;
 
         const int64_t pts = item.pts_ns;
-        if (uint32_t cached = impl_->gl->lookup_exact(pts); cached) {
+        if (auto cached_lease = impl_->gl->lookup_exact_lease(pts)) {
+            const uint32_t cached = cached_lease->tex;
             release_slot(item.buffer, false);            // already have it
-            if (!first_tex) { first_tex = cached; first_pts = pts; }
-            if (pts <= target_ns && pts > target_pts) { target_pts = pts; target_tex = cached; }
+            if (!first_tex) {
+                first_tex = cached; first_pts = pts; first_lease = cached_lease;
+            }
+            if (pts <= target_ns && pts > target_pts) {
+                target_pts = pts; target_tex = cached; target_lease = cached_lease;
+            }
             if (pts > target_ns) break;
             continue;
         }
 
         release_slot(item.buffer, true);                // present into SurfaceTexture
         int64_t latched = 0;
-        uint32_t tex = impl_->gl->capture_current(latched);
-        if (!tex) continue;                              // missed the latch; skip
+        auto lease = impl_->gl->capture_current_lease(latched);
+        if (!lease || !lease->tex) continue;              // missed the latch; skip
+        const uint32_t tex = lease->tex;
         const int64_t delta = (latched >= pts) ? (latched - pts) : (pts - latched);
         if (delta > kSurfacePtsToleranceNs) {
             AVF_WARN(TAG,
@@ -844,8 +949,12 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
                      (long long)(delta / 1000));
             continue;
         }
-        if (!first_tex) { first_tex = tex; first_pts = latched; }
-        if (latched <= target_ns && latched > target_pts) { target_pts = latched; target_tex = tex; }
+        if (!first_tex) {
+            first_tex = tex; first_pts = latched; first_lease = lease;
+        }
+        if (latched <= target_ns && latched > target_pts) {
+            target_pts = latched; target_tex = tex; target_lease = lease;
+        }
         if (latched > target_ns) break;                  // overshot
     }
 
@@ -866,7 +975,7 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
             }
             release_slot(la.buffer, true);        // present into SurfaceTexture
             int64_t latched = 0;
-            (void)impl_->gl->capture_current(latched);  // cache it; cursor unchanged
+            (void)impl_->gl->capture_current_lease(latched);  // cache it; cursor unchanged
         }
     }
 
@@ -877,6 +986,7 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     if (target_tex) {
         chosen = target_tex;
         chosen_pts = target_pts;
+        if (!target_lease) target_lease = impl_->gl->lease_for(target_tex);
     } else if (first_tex && first_pts >= target_ns &&
                first_pts - target_ns <= kSurfacePtsToleranceNs) {
         // If the target falls before the first decoded frame but that first
@@ -886,6 +996,7 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         // full-screen track (e.g. target 2.6s returning 9.0s).
         chosen = first_tex;
         chosen_pts = first_pts;
+        target_lease = first_lease ? first_lease : impl_->gl->lease_for(first_tex);
         AVF_WARN(TAG,
                  "get_frame_at %lldus: using near-future first frame pts=%lldus",
                  (long long)(target_ns / 1000),
@@ -904,7 +1015,9 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     impl_->gl->finish();   // 在 sink 采样之前进行跨上下文同步
     AVF_INFO(TAG, "get_frame_at %lldus: decoded chosen tex=%u pts=%lldus",
              (long long)(target_ns / 1000), chosen, (long long)(chosen_pts / 1000));
-    out = CachedFrame{chosen, impl_->width, impl_->height, ClockTime(chosen_pts)};
+    out = impl_->gl->make_frame(target_lease ? target_lease
+                                             : impl_->gl->lease_for(chosen),
+                                impl_->width, impl_->height, ClockTime(chosen_pts));
     // demux 被暂停在上面的；建立流式 cursor，以便一个 following
     // advance_next() 从这里开始继续解码（无需重新 seek）。
     impl_->last_returned_pts = chosen_pts;
@@ -929,7 +1042,8 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         int64_t nxt_pts = 0;
         if (uint32_t tex = impl_->gl->lookup_after(impl_->last_returned_pts, nxt_pts)) {
             impl_->last_returned_pts = nxt_pts;
-            out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(nxt_pts)};
+            out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
+                                        ClockTime(nxt_pts));
             return ok();
         }
     }
@@ -976,12 +1090,13 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         }
         release_slot(item.buffer, true);              // present into SurfaceTexture
         int64_t latched = 0;
-        uint32_t tex = impl_->gl->capture_current(latched);
-        if (!tex) continue;                           // missed the latch; try next
+        auto lease = impl_->gl->capture_current_lease(latched);
+        if (!lease || !lease->tex) continue;           // missed the latch; try next
         impl_->gl->finish();                          // cross-context safe
         impl_->last_returned_pts = latched;
         ++impl_->frames_streamed;
-        out = CachedFrame{tex, impl_->width, impl_->height, ClockTime(latched)};
+        out = impl_->gl->make_frame(lease, impl_->width, impl_->height,
+                                    ClockTime(latched));
         return ok();
     }
     return fail(ErrorCode::Timeout, "VideoTrackSource: forward stream budget exhausted");

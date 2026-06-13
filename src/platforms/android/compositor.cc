@@ -6,6 +6,7 @@
 #include <GLES3/gl3.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -870,8 +871,17 @@ void Compositor::seek(ClockTime t) {
 
 bool Compositor::wait_pumps_ready(int timeout_ms) {
     bool all = true;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
     for (auto& t : impl_->tracks) {
-        if (t.pump) all = t.pump->wait_ready(timeout_ms) && all;
+        if (!t.pump) continue;
+        const auto now = std::chrono::steady_clock::now();
+        const int remaining_ms = now >= deadline
+            ? 0
+            : static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now).count());
+        all = t.pump->wait_ready(remaining_ms) && all;
     }
     return all;
 }

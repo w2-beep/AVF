@@ -100,14 +100,16 @@ struct VideoTrack::Impl {
     }
 
     void fill_from(CachedFrame& out, const CachedFrame& f, int ci) {
-        out.texture = f.texture;
-        out.width   = f.width;
-        out.height  = f.height;
-        out.pts     = remap_to_timeline(f.pts, ci);
-        out.black   = false;
+        out.texture       = f.texture;
+        out.width         = f.width;
+        out.height        = f.height;
+        out.pts           = remap_to_timeline(f.pts, ci);
+        out.black         = false;
+        out.texture_lease = f.texture_lease;
     }
     static void fill_black(CachedFrame& out, ClockTime pts) {
         out.texture = 0; out.width = 0; out.height = 0; out.pts = pts; out.black = true;
+        out.texture_lease.reset();
     }
 
     // Activate clip `ci` and return its first frame (at source_in), stamped at
