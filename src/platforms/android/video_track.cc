@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -17,10 +21,15 @@ namespace {
 const char* const TAG = "avf::VideoTrack";
 const ClockTime    kOneTick{1};  // 1 ns, to land "just inside" a clip's end
 
-// Scrub Cache GPU fill knobs (ADR-0014). One proxy roughly every 100ms of
-// source time, downscaled to a 960px long edge.
-constexpr int64_t kFillSampleIntervalNs = 100'000'000LL;
-constexpr int32_t kFillProxyMaxDim      = 960;
+// Scrub Cache GPU fill knobs (ADR-0014/0015). The downscale long edge is fixed
+// (proxies are interaction-only so we don't need full res); the sampling
+// intervals are defaults — the Compositor overrides per-track via
+// set_scrub_geometry when the editor's UI zoom changes.
+constexpr int32_t kFillProxyMaxDim       = 960;
+constexpr int64_t kDefaultDenseSpanNs    = 10'000'000'000LL;   // ±10s near center
+constexpr int64_t kDefaultDenseIntervalNs = 100'000'000LL;     // 100 ms
+constexpr int64_t kDefaultCoarseIntervalNs = 1'000'000'000LL;  // 1 s
+constexpr std::size_t kDefaultByteBudget = 512ull * 1024 * 1024;
 }  // namespace
 
 struct VideoTrack::Impl {
@@ -46,11 +55,33 @@ struct VideoTrack::Impl {
     // playhead reaches them. Started in open() when EGL handles are present.
     std::unique_ptr<ScrubCache> scrub;
 
-    // Background GPU fill (ADR-0014): a dedicated decode source per clip sweeps
-    // forward and registers downscaled proxies into `scrub`. Replaces the Kotlin
-    // MediaMetadataRetriever filler. Started in open(), stopped in close().
+    // Background GPU fill (ADR-0014/0015): a dedicated decode source streams
+    // forward through the timeline-sorted clips and registers downscaled proxies
+    // into `scrub`. Replaces the Kotlin MediaMetadataRetriever filler. Density
+    // is per-frame adaptive: dense (kFillDenseInterval) inside ±dense_span_ns of
+    // the live Scrub Window center, coarse (kFillCoarseInterval) elsewhere.
+    //
+    // Lifecycle (B-strict): the worker parks until fill_active is true, runs a
+    // single forward sweep over all clips, then waits for the next stimulus
+    // (window change or fill_active toggle). The thread itself lives for the
+    // VideoTrack's lifetime; only the per-clip VideoTrackSource churns. See
+    // start_fill() / stop_fill().
     std::thread       fill_thread;
     std::atomic<bool> fill_stop{false};
+
+    // --- Scrub Window state (ADR-0015), guarded by window_mu_ ---------------
+    // Read by the fill thread on every advance_next iteration to choose dense
+    // vs. coarse density and react to center moves. window_seq_ is bumped on
+    // any change so the fill thread can park / wake on the CV.
+    mutable std::mutex      window_mu_;
+    std::condition_variable window_cv_;
+    uint64_t   window_seq_              = 0;
+    bool       fill_active_             = true;     // gated by Compositor pause/play (Phase 4)
+    int64_t    scrub_center_tl_ns_      = 0;
+    int64_t    scrub_dense_span_ns_     = kDefaultDenseSpanNs;
+    int64_t    scrub_dense_interval_ns_ = kDefaultDenseIntervalNs;
+    int64_t    scrub_coarse_interval_ns_ = kDefaultCoarseIntervalNs;
+    std::size_t scrub_byte_budget_      = kDefaultByteBudget;
 
     void start_fill() {
         if (!scrub || clips.empty()) return;
@@ -60,74 +91,322 @@ struct VideoTrack::Impl {
     }
 
     void stop_fill() {
-        fill_stop = true;
+        {
+            std::lock_guard<std::mutex> lk(window_mu_);
+            fill_stop = true;
+        }
+        window_cv_.notify_all();
         if (fill_thread.joinable()) fill_thread.join();
     }
 
-    // Sweep every clip forward with its own decode source, downscaling each
-    // sampled frame into a proxy on the GPU. No per-frame seek, no CPU readback.
+    // Push the current clip layout to the Scrub Cache so it can map
+    // (clip_index, src_pts) → timeline-pts for distance-from-center eviction
+    // (ADR-0015).
+    void push_clip_layout_to_cache() {
+        if (!scrub) return;
+        std::vector<int64_t> starts(clips.size());
+        std::vector<int64_t> ins(clips.size());
+        for (size_t i = 0; i < clips.size(); ++i) {
+            starts[i] = clips[i].timeline_start.nanoseconds();
+            ins[i]    = clips[i].source_in.nanoseconds();
+        }
+        scrub->set_clip_layout(starts.data(), ins.data(),
+                               static_cast<int32_t>(clips.size()));
+    }
+
+    // ADR-0015: snapshot of the live Scrub Window state, taken under
+    // window_mu_ at well-defined points (sweep entry, every iteration). Cheap.
+    struct WindowSnapshot {
+        bool       active        = false;
+        uint64_t   seq           = 0;
+        int64_t    center_tl_ns  = 0;
+        int64_t    dense_span_ns = 0;
+        int64_t    dense_int_ns  = 0;
+        int64_t    coarse_int_ns = 0;
+    };
+
+    WindowSnapshot snapshot_window() {
+        std::lock_guard<std::mutex> lk(window_mu_);
+        return WindowSnapshot{fill_active_, window_seq_, scrub_center_tl_ns_,
+                              scrub_dense_span_ns_, scrub_dense_interval_ns_,
+                              scrub_coarse_interval_ns_};
+    }
+
+    // For a frame at clip `ci` source-pts `src_pts_ns`, choose dense_int when
+    // its timeline-pts is within ±dense_span of the snapshot center, else
+    // coarse_int. Both intervals must be > 0 (caller ensures defaults).
+    static int64_t pick_interval(const ClipRt& c, int64_t src_pts_ns,
+                                 const WindowSnapshot& w) {
+        const int64_t tl_pts = c.timeline_start.nanoseconds() +
+                               (src_pts_ns - c.source_in.nanoseconds());
+        const int64_t dist   = std::llabs(tl_pts - w.center_tl_ns);
+        return (dist <= w.dense_span_ns) ? w.dense_int_ns : w.coarse_int_ns;
+    }
+
+    // Open a fresh fill-only VideoTrackSource for clip `ci`. Same configuration
+    // as preview sources, but on its own thread it never touches the preview
+    // GL context.
+    std::unique_ptr<VideoTrackSource> open_fill_source(int ci) {
+        if (ci < 0 || ci >= (int)clips.size()) return nullptr;
+        const ClipRt& c = clips[ci];
+        auto src = std::make_unique<VideoTrackSource>(
+            name + ".fill" + std::to_string(ci));
+        src->set_source_url(c.source_uri);
+        src->set_shared_egl_context(egl_display, egl_share, egl_config);
+        if (auto rc = src->open(); !rc) {
+            AVF_WARN(TAG, "[%s] fill: clip %d open failed: %s", name.c_str(),
+                     ci, rc.error().message().c_str());
+            return nullptr;
+        }
+        return src;
+    }
+
+    // ADR-0015: outer fill loop. Parks until fill_active && something needs
+    // doing, runs ONE adaptive-density sweep, then parks again.
     void fill_loop() {
-        for (int ci = 0; ci < (int)clips.size() && !fill_stop; ++ci) {
-            if (!scrub) break;
-            const ClipRt& c = clips[ci];
+        std::unique_lock<std::mutex> lk(window_mu_);
+        while (!fill_stop) {
+            // Park until something has changed AND we're actively filling.
+            window_cv_.wait(lk, [this] {
+                return fill_stop || (fill_active_ && !clips.empty());
+            });
+            if (fill_stop) break;
+            const uint64_t entered_seq = window_seq_;
+            const int64_t  center_at_wake = scrub_center_tl_ns_;
+            lk.unlock();
+            AVF_INFO(TAG, "[%s] fill: outer wake -> sweep (seq=%llu center=%.3fs)",
+                     name.c_str(), (unsigned long long)entered_seq,
+                     center_at_wake / 1e9);
+
+            run_sweep();   // owns its own fill_src; checks state via snapshot
+
+            lk.lock();
+            const uint64_t seq_after_sweep = window_seq_;
+            const bool     active_after    = fill_active_;
+            const int64_t  center_after    = scrub_center_tl_ns_;
+            AVF_INFO(TAG,
+                     "[%s] fill: post-sweep wait (entered_seq=%llu now_seq=%llu "
+                     "active=%d center=%.3fs)",
+                     name.c_str(), (unsigned long long)entered_seq,
+                     (unsigned long long)seq_after_sweep,
+                     active_after ? 1 : 0, center_after / 1e9);
+            // After a sweep: wait for the next stimulus (window change OR
+            // fill_active toggle OR stop). The seq we entered with marks the
+            // boundary so we don't immediately re-run on stale state.
+            window_cv_.wait(lk, [this, entered_seq] {
+                return fill_stop || !fill_active_ || window_seq_ != entered_seq;
+            });
+            AVF_INFO(TAG,
+                     "[%s] fill: post-sweep wake (seq=%llu active=%d center=%.3fs)",
+                     name.c_str(), (unsigned long long)window_seq_,
+                     fill_active_ ? 1 : 0, scrub_center_tl_ns_ / 1e9);
+        }
+        AVF_INFO(TAG, "[%s] fill: loop exit", name.c_str());
+    }
+
+    // ADR-0015: run one forward sweep starting at the clip the user is
+    // centered on (or clip 0 if center maps to a gap), streaming through all
+    // subsequent clips with per-frame adaptive density (dense within
+    // ±dense_span of the live center, coarse elsewhere).
+    //
+    // The sweep is forward-only between clips. User input that moves the
+    // center to a DIFFERENT clip restarts the sweep at that clip; small
+    // in-clip moves don't restart — the per-frame interval recompute absorbs
+    // them. Returns when:
+    //   - fill_stop is set (track close)
+    //   - fill_active drops to false (Compositor played)
+    //   - the sweep reached past the last clip (sweep done; outer parks)
+    void run_sweep() {
+        // Decide which clip to start from given the live center. Falls back to
+        // clip 0 when the center maps outside any clip (gap, before t=0, past
+        // EOT) so a sweep always has somewhere to begin.
+        auto desired_start_ci = [&](const WindowSnapshot& w) -> int {
+            for (size_t i = 0; i < clips.size(); ++i) {
+                const ClockTime cur{w.center_tl_ns};
+                if (cur >= clips[i].timeline_start && cur < clips[i].timeline_end) {
+                    return static_cast<int>(i);
+                }
+            }
+            return 0;
+        };
+
+        std::unique_ptr<VideoTrackSource> src;
+        int     start_ci    = -1;       // sweep entry point; restarts on user move
+        int     fill_ci     = -1;       // current clip; advances forward only
+        int64_t next_sample = INT64_MIN;
+        // Source-time pts of the fill decoder's last decoded frame. Drives
+        // the in-clip "large jump" reseed below (ADR-0015 follow-up): when
+        // the live center has moved more than 2× dense_span away from where
+        // we're decoding, advance_next will not reach the new dense region in
+        // a reasonable time, so we get_frame_at the dense window front
+        // directly. INT64_MIN means "not yet decoded a frame in this src".
+        int64_t cur_src_pts = INT64_MIN;
+
+        // Per-sweep diagnostics (printed at sweep done).
+        size_t enq_dense  = 0;
+        size_t enq_coarse = 0;
+        size_t reseeds    = 0;
+        const auto sweep_t0 = std::chrono::steady_clock::now();
+
+        while (!fill_stop) {
+            const WindowSnapshot w = snapshot_window();
+            if (!w.active) break;
+
+            const int desired_ci = desired_start_ci(w);
+            if (desired_ci < 0) break;
+
+            // User moved center to a different clip → restart sweep there.
+            // (Small in-clip moves leave start_ci unchanged.)
+            if (start_ci != desired_ci) {
+                AVF_INFO(TAG,
+                         "[%s] fill: clip change %d -> %d (center=%.3fs)",
+                         name.c_str(), start_ci, desired_ci,
+                         w.center_tl_ns / 1e9);
+                if (src) {
+                    if (scrub) scrub->flush();
+                    src->close();
+                    src.reset();
+                }
+                start_ci = desired_ci;
+                fill_ci  = desired_ci;
+            }
+
+            if (!src) {
+                if (fill_ci < 0 || fill_ci >= (int)clips.size()) break;
+                src = open_fill_source(fill_ci);
+                if (!src) {
+                    AVF_WARN(TAG,
+                             "[%s] fill: open clip %d failed; skipping",
+                             name.c_str(), fill_ci);
+                    // Best-effort: skip this clip and continue forward.
+                    fill_ci += 1;
+                    if (fill_ci >= (int)clips.size()) break;
+                    continue;
+                }
+                AVF_INFO(TAG, "[%s] fill: opened clip %d (center=%.3fs)",
+                         name.c_str(), fill_ci, w.center_tl_ns / 1e9);
+                next_sample = INT64_MIN;   // first frame inside clip always passes
+                cur_src_pts = INT64_MIN;   // unknown until first advance_next
+            }
+
+            const ClipRt& c      = clips[fill_ci];
             const int64_t in_ns  = c.source_in.nanoseconds();
             const int64_t out_ns = c.source_out.is_valid()
                                        ? c.source_out.nanoseconds()
                                        : INT64_MAX;
 
-            auto src = std::make_unique<VideoTrackSource>(
-                name + ".fill" + std::to_string(ci));
-            src->set_source_url(c.source_uri);
-            src->set_shared_egl_context(egl_display, egl_share, egl_config);
-            if (auto rc = src->open(); !rc) {
-                AVF_WARN(TAG, "[%s] fill: clip %d open failed: %s", name.c_str(),
-                         ci, rc.error().message().c_str());
-                continue;   // best-effort: scrub still works for visited regions
-            }
-
-            int64_t next_sample = in_ns;
-
-            // Trimmed clip (source_in > 0): jump near the in-point so we don't
-            // decode the discarded head; the following advance_next resumes
-            // streaming from there without a re-seek.
-            if (in_ns > 0) {
+            // ADR-0015 in-clip reseed: a paused user who jumps the playhead
+            // far inside the same clip (e.g. 0s → 150s in a 3 min video)
+            // must not wait for advance_next to stream the gap. Compute the
+            // dense window's source-time front and seek there directly when
+            // our current decode cursor is >2× dense_span away from the
+            // live center. The 2× hysteresis keeps small drag motions inside
+            // the dense region from triggering thrash seeks.
+            const int64_t center_src = in_ns +
+                                       (w.center_tl_ns - c.timeline_start.nanoseconds());
+            // First frame of the current dense window in source-time, clamped
+            // to the clip's source trim.
+            const int64_t dense_front_src = std::max(
+                in_ns,
+                std::min(out_ns - 1, center_src - w.dense_span_ns));
+            // For the reseed-distance check, treat a freshly-opened source as
+            // sitting at source_in (its first advance_next will land there).
+            const int64_t cur_for_check = (cur_src_pts == INT64_MIN) ? in_ns
+                                                                     : cur_src_pts;
+            const int64_t reseed_threshold = 2 * w.dense_span_ns;
+            const bool need_reseed =
+                std::llabs(center_src - cur_for_check) > reseed_threshold &&
+                dense_front_src > in_ns;
+            if (need_reseed) {
+                ++reseeds;
+                AVF_INFO(TAG,
+                         "[%s] fill: reseed clip=%d front=%.3fs (center_src=%.3fs "
+                         "cur=%.3fs thresh=%.3fs)",
+                         name.c_str(), fill_ci, dense_front_src / 1e9,
+                         center_src / 1e9, cur_for_check / 1e9,
+                         reseed_threshold / 1e9);
                 CachedFrame jf;
-                if (auto rc = src->get_frame_at(c.source_in, jf);
-                    rc && jf.texture_lease) {
+                if (auto rcs = src->get_frame_at(ClockTime{dense_front_src}, jf);
+                    rcs && jf.texture_lease) {
                     const int64_t pts = jf.pts.nanoseconds();
-                    if (pts < out_ns) {
-                        scrub->enqueue_proxy_texture(ci, pts, jf.texture_lease,
-                                                     jf.width, jf.height,
-                                                     kFillProxyMaxDim);
-                        next_sample = pts + kFillSampleIntervalNs;
+                    if (pts >= in_ns && pts < out_ns) {
+                        if (scrub) {
+                            scrub->enqueue_proxy_texture(
+                                fill_ci, pts, jf.texture_lease,
+                                jf.width, jf.height, kFillProxyMaxDim);
+                        }
+                        ++enq_dense;   // reseed always lands at dense front
+                        cur_src_pts = pts;
+                        const int64_t interval = pick_interval(c, pts, w);
+                        next_sample = pts + (interval > 0 ? interval
+                                                          : kDefaultDenseIntervalNs);
+                    } else {
+                        AVF_WARN(TAG,
+                                 "[%s] fill: reseed pts=%.3fs outside clip "
+                                 "[%.3fs,%.3fs); falling back to stream",
+                                 name.c_str(), pts / 1e9,
+                                 in_ns / 1e9, out_ns / 1e9);
+                        // Seek landed outside the clip trim → bail to the
+                        // streaming path so we don't loop on a degenerate
+                        // get_frame_at. cur_src_pts stays unchanged so the
+                        // streaming branch sees the same state.
                     }
+                } else {
+                    AVF_WARN(TAG, "[%s] fill: reseed get_frame_at failed",
+                             name.c_str());
                 }
+                continue;   // re-snapshot in case center moved during seek
             }
 
-            while (!fill_stop) {
-                CachedFrame f;
-                bool eos = false;
-                auto rc = src->advance_next(f, eos);
-                if (!rc || eos) break;
-                const int64_t pts = f.pts.nanoseconds();
-                if (pts >= out_ns) break;          // past this clip's trim
-                if (pts < in_ns) continue;         // before the in-point
-                if (pts + 1 < next_sample) continue;  // not yet a sample point
-                if (!f.texture_lease) continue;
-                scrub->enqueue_proxy_texture(ci, pts, f.texture_lease, f.width,
-                                             f.height, kFillProxyMaxDim);
-                next_sample = pts + kFillSampleIntervalNs;
+            CachedFrame f;
+            bool eos = false;
+            auto rc = src->advance_next(f, eos);
+            if (!rc || eos || f.pts >= ClockTime{out_ns}) {
+                // End of this clip — drain pending downscales before close so
+                // no upload samples a just-deleted source texture (ADR-0014).
+                if (scrub) scrub->flush();
+                src->close();
+                src.reset();
+                fill_ci += 1;
+                if (fill_ci >= (int)clips.size()) break;   // sweep done
+                continue;   // loop top opens the next clip
             }
 
-            // Drain pending downscales BEFORE closing this source: GlFrameCache
-            // teardown deletes its textures unconditionally, so a still-pending
-            // downscale must finish sampling them first (ADR-0014).
+            const int64_t pts = f.pts.nanoseconds();
+            cur_src_pts = pts;
+            if (pts < in_ns) continue;
+            if (pts < next_sample) continue;
+            if (!f.texture_lease) continue;
+
+            if (scrub) {
+                scrub->enqueue_proxy_texture(fill_ci, pts, f.texture_lease,
+                                             f.width, f.height,
+                                             kFillProxyMaxDim);
+            }
+            const int64_t interval = pick_interval(c, pts, w);
+            if (interval == w.dense_int_ns) ++enq_dense;
+            else                             ++enq_coarse;
+            next_sample = pts + (interval > 0 ? interval : kDefaultDenseIntervalNs);
+        }
+
+        // Tear down the fill source before the worker parks. Critical for
+        // B-strict (ADR-0015): no codec instance lingers when fill_active is
+        // false.
+        if (src) {
             if (scrub) scrub->flush();
             src->close();
             src.reset();
         }
-        AVF_INFO(TAG, "[%s] fill: sweep done (%zu proxies resident)",
-                 name.c_str(), scrub ? scrub->count() : 0);
+        const auto sweep_dt_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - sweep_t0).count();
+        AVF_INFO(TAG,
+                 "[%s] fill: sweep done in %lldms (enq dense=%zu coarse=%zu "
+                 "reseeds=%zu) total=%zu proxies, %zu MB resident",
+                 name.c_str(), (long long)sweep_dt_ms,
+                 enq_dense, enq_coarse, reseeds,
+                 scrub ? scrub->count() : 0,
+                 scrub ? scrub->resident_bytes() / (1024 * 1024) : 0);
     }
 
     // Bounded activation: the streaming clip (active) + a prefetched neighbour.
@@ -290,7 +569,12 @@ Result<void> VideoTrack::open() {
                      impl_->name.c_str());
             impl_->scrub.reset();
         } else {
-            // Kick off the background GPU fill sweep (ADR-0014).
+            // Push the layout + initial window state to the cache so eviction
+            // (ADR-0015) is correctly distance-from-center from frame one.
+            impl_->push_clip_layout_to_cache();
+            impl_->scrub->set_byte_budget(impl_->scrub_byte_budget_);
+            impl_->scrub->set_eviction_center(impl_->scrub_center_tl_ns_);
+            // Kick off the background GPU fill sweep (ADR-0014/0015).
             impl_->start_fill();
         }
     }
@@ -453,15 +737,6 @@ ClockTime VideoTrack::duration() const noexcept {
     return impl_->clips.empty() ? kClockTimeNone : d;
 }
 
-void VideoTrack::enqueue_scrub_proxy(int clip_index, ClockTime source_time,
-                                     const uint8_t* rgba, int32_t width,
-                                     int32_t height) {
-    if (!impl_->scrub || !source_time.is_valid()) return;
-    if (clip_index < 0 || clip_index >= (int)impl_->clips.size()) return;
-    impl_->scrub->enqueue_proxy(clip_index, source_time.nanoseconds(), rgba,
-                                width, height);
-}
-
 bool VideoTrack::scrub_sample(ClockTime timeline_time, bool prefer_after,
                               CachedFrame& out) const {
     auto& I = *impl_;
@@ -480,6 +755,80 @@ bool VideoTrack::scrub_sample(ClockTime timeline_time, bool prefer_after,
 
 std::size_t VideoTrack::scrub_proxy_count() const {
     return impl_->scrub ? impl_->scrub->count() : 0;
+}
+
+// --- Scrub Window setters (ADR-0015) ---------------------------------------
+// All cheap and thread-safe. They mutate state under window_mu_, bump the
+// generation counter, and notify the fill thread which then re-evaluates
+// (parks → wakes → sweeps to the new center, etc.).
+
+void VideoTrack::set_scrub_center(ClockTime timeline_time) {
+    if (!timeline_time.is_valid()) return;
+    const int64_t ns = timeline_time.nanoseconds();
+    int64_t  prev = 0;
+    uint64_t seq  = 0;
+    bool     active = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        if (impl_->scrub_center_tl_ns_ == ns) return;
+        prev = impl_->scrub_center_tl_ns_;
+        impl_->scrub_center_tl_ns_ = ns;
+        impl_->window_seq_++;
+        seq = impl_->window_seq_;
+        active = impl_->fill_active_;
+    }
+    impl_->window_cv_.notify_all();
+    if (impl_->scrub) impl_->scrub->set_eviction_center(ns);
+    AVF_INFO(TAG, "[%s] set_scrub_center: %.3fs -> %.3fs (seq=%llu active=%d)",
+             impl_->name.c_str(), prev / 1e9, ns / 1e9,
+             (unsigned long long)seq, active ? 1 : 0);
+}
+
+void VideoTrack::set_scrub_geometry(int64_t dense_span_ns,
+                                    int64_t dense_interval_ns,
+                                    int64_t coarse_interval_ns) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        if (dense_span_ns > 0 && impl_->scrub_dense_span_ns_ != dense_span_ns) {
+            impl_->scrub_dense_span_ns_ = dense_span_ns; changed = true;
+        }
+        if (dense_interval_ns > 0 &&
+            impl_->scrub_dense_interval_ns_ != dense_interval_ns) {
+            impl_->scrub_dense_interval_ns_ = dense_interval_ns; changed = true;
+        }
+        if (coarse_interval_ns > 0 &&
+            impl_->scrub_coarse_interval_ns_ != coarse_interval_ns) {
+            impl_->scrub_coarse_interval_ns_ = coarse_interval_ns; changed = true;
+        }
+        if (changed) impl_->window_seq_++;
+    }
+    if (changed) impl_->window_cv_.notify_all();
+}
+
+void VideoTrack::set_scrub_byte_budget(std::size_t bytes) {
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        impl_->scrub_byte_budget_ = bytes;
+    }
+    if (impl_->scrub) impl_->scrub->set_byte_budget(bytes);
+}
+
+void VideoTrack::set_scrub_fill_active(bool active) {
+    uint64_t seq = 0;
+    int64_t  center_ns = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        if (impl_->fill_active_ == active) return;
+        impl_->fill_active_ = active;
+        impl_->window_seq_++;
+        seq = impl_->window_seq_;
+        center_ns = impl_->scrub_center_tl_ns_;
+    }
+    impl_->window_cv_.notify_all();
+    AVF_INFO(TAG, "[%s] set_scrub_fill_active: %d (seq=%llu center=%.3fs)",
+             impl_->name.c_str(), active ? 1 : 0,
+             (unsigned long long)seq, center_ns / 1e9);
 }
 
 }  // namespace android

@@ -56,26 +56,54 @@ public:
     // Total timeline length: the largest clip timeline-end.
     [[nodiscard]] ClockTime duration() const noexcept;
 
-    // --- Scrub Cache (ADR-0013, issue 0025) --------------------------------
+    // --- Scrub Cache (ADR-0013/0014/0015) ----------------------------------
     // The track owns a persistent Scrub Cache (one GL context + upload thread in
-    // the shared EGL group) that survives the active/next VideoTrackSource churn,
-    // so the background worker can pre-fill clips the playhead hasn't reached.
+    // the shared EGL group) that survives the active/next VideoTrackSource
+    // churn, so the background sweep can pre-fill clips the playhead hasn't
+    // reached. The fill itself is a dedicated VideoTrackSource on the track's
+    // own thread (ADR-0014); the Scrub Window controls below drive its
+    // density and lifecycle (ADR-0015).
     //
-    // enqueue_scrub_proxy copies one RGBA8888 proxy for (clip_index, source_time)
-    // — called by the platform fill worker via JNI. `clip_index` indexes the
-    // track's timeline-sorted clip list (the same order set_clips resolves).
-    //
-    // scrub_sample maps a TIMELINE time to its clip + source-time and returns the
-    // nearest resident proxy at/before it, stamped back into timeline-time (the
-    // same convention as get_frame_at). Returns false in a gap or on a miss. NOT
-    // yet wired into the render path (Slice 1).
+    // scrub_sample maps a TIMELINE time to its clip + source-time and returns
+    // the nearest resident proxy at/before it, stamped back into timeline-time
+    // (the same convention as get_frame_at). Returns false in a gap or on a
+    // miss.
     //
     // scrub_proxy_count reports total resident proxies (fill progress / tests).
-    void enqueue_scrub_proxy(int clip_index, ClockTime source_time,
-                             const uint8_t* rgba, int32_t width, int32_t height);
     bool scrub_sample(ClockTime timeline_time, bool prefer_after,
                       CachedFrame& out) const;
     [[nodiscard]] std::size_t scrub_proxy_count() const;
+
+    // --- Scrub Window setters (ADR-0015) -----------------------------------
+    // The Compositor owns the timeline-time Scrub Window state and fans out to
+    // each VideoTrack via these setters. The track translates timeline-time into
+    // its own Scrub Cache state (eviction center, byte budget) and adapts the
+    // background fill density per-frame. All cheap and thread-safe; safe before
+    // open() (cached and applied at open) or after.
+
+    // Move the Scrub Window's center to a timeline-time. High-frequency: every
+    // user seek and every playhead update during paused-seek convergence. Wakes
+    // the fill thread (it re-evaluates which clip to fill).
+    void set_scrub_center(ClockTime timeline_time);
+
+    // Replace the Scrub Window's geometry (low frequency: UI zoom level
+    // changes, default value re-resolution). dense_span_ns is the half-width of
+    // the dense region around center; dense_interval_ns is the proxy interval
+    // inside that region; coarse_interval_ns is the proxy interval everywhere
+    // else (including past EOT and before t=0). Pass <= 0 to keep a value
+    // unchanged. Wakes the fill thread.
+    void set_scrub_geometry(int64_t dense_span_ns, int64_t dense_interval_ns,
+                            int64_t coarse_interval_ns);
+
+    // Replace the Scrub Cache's byte budget. The cache evicts immediately if
+    // the new budget is lower than the resident size. Cheap; thread-safe.
+    void set_scrub_byte_budget(std::size_t bytes);
+
+    // Toggle the fill source's lifecycle gate (B-strict, ADR-0015). True on
+    // pause / track open while paused; false on play / track close. The fill
+    // thread opens its dedicated VideoTrackSource on true and closes it on
+    // false, so playback runs with zero fill codecs. Wakes the fill thread.
+    void set_scrub_fill_active(bool active);
 
 private:
     struct Impl;

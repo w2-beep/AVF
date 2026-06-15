@@ -293,27 +293,11 @@ class Editor {
     // builds the list is empty (preview is Android-only in P1).
     [[nodiscard]] std::vector<std::string> available_effects() const;
 
-    // --- Scrub Cache fill entry (ADR-0013, issue 0025) ---------------------
-    // Hand one decoded preview frame into the addressed track's persistent
-    // Scrub Cache. The platform-side fill worker (e.g. an Android Kotlin
-    // MediaMetadataRetriever loop) calls this with RGBA8888 pixels keyed by
-    // (track_id, clip_index, source_time):
-    //   - `track_id`: the timeline track the clip belongs to (empty maps to the
-    //     implicit "track-0", same convention as add_clip).
-    //   - `clip_index`: 0-based into that track's timeline-sorted clip list,
-    //     i.e. the order set_clips/VideoTrack uses (the same order the worker
-    //     itself walks).
-    //   - `source_time`: source-time within the clip's media (NOT timeline-time).
-    // Cheap and thread-safe; the actual GL upload happens on the Scrub Cache's
-    // own thread. NOT yet consulted by the render path (Slice 1) — call it,
-    // observe the count grows, but preview behaviour is unchanged.
-    // Android-only in P1; a no-op on other platforms.
-    Result<void> enqueue_scrub_proxy(const std::string& track_id, int clip_index,
-                                     ClockTime source_time, const std::uint8_t* rgba,
-                                     std::int32_t width, std::int32_t height);
-
-    // Total resident proxies summed over all tracks (debug / fill-progress
-    // reporting from tests + the Kotlin worker). Returns 0 if not prepared.
+    // --- Scrub Cache (ADR-0013/0014/0015) ----------------------------------
+    // Total resident proxies summed over all tracks (debug / fill progress).
+    // The fill itself is driven entirely by the C++ core (ADR-0014 GPU
+    // downscale + ADR-0015 sliding window), so the platform layer never has
+    // to push proxies in. Returns 0 if not prepared.
     [[nodiscard]] std::size_t scrub_proxy_count() const;
 
     using ProgressCallback = std::function<void(double normalized_progress)>;

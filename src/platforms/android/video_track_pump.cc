@@ -31,10 +31,7 @@ struct VideoTrackPump::Impl {
     std::string            name;
     std::thread            thread;
 
-    // Frame-ready notifier (issue 0026 R2). Fired AFTER push_frame, off all
-    // locks. Set by Compositor (forwarded from Editor) before start_pumps so
-    // the editor's timeline worker can converge a paused-seek picture from
-    // proxy to exact when the late decode lands.
+    // 帧准备好回调。
     std::function<void()> frame_ready_cb;
 
     // --- command state (guarded by cmd_mu) ---------------------------------
@@ -94,9 +91,7 @@ struct VideoTrackPump::Impl {
             ring.push_back(f);
             evict_locked();
         }
-        // R2 (ADR-0013): wake the timeline worker so a paused-seek picture
-        // can converge from proxy to exact in place. Run off all locks and
-        // out of the ring path so the consumer can call back into us safely.
+        // 唤醒时间线工作线程，以便一个暂停的seek图片可以从代理到精确地收敛。
         if (frame_ready_cb) frame_ready_cb();
     }
 
@@ -285,14 +280,6 @@ bool VideoTrackPump::sample(ClockTime t, CachedFrame& out) {
     return true;
 }
 
-void VideoTrackPump::enqueue_scrub_proxy(int clip_index, ClockTime source_time,
-                                         const uint8_t* rgba, int32_t width,
-                                         int32_t height) {
-    if (impl_->track)
-        impl_->track->enqueue_scrub_proxy(clip_index, source_time, rgba, width,
-                                          height);
-}
-
 bool VideoTrackPump::scrub_sample(ClockTime t, bool prefer_after,
                                   CachedFrame& out) const {
     return impl_->track ? impl_->track->scrub_sample(t, prefer_after, out) : false;
@@ -304,6 +291,26 @@ void VideoTrackPump::set_frame_ready_callback(std::function<void()> cb) {
 
 std::size_t VideoTrackPump::scrub_proxy_count() const {
     return impl_->track ? impl_->track->scrub_proxy_count() : 0;
+}
+
+void VideoTrackPump::set_scrub_center(ClockTime timeline_time) {
+    if (impl_->track) impl_->track->set_scrub_center(timeline_time);
+}
+
+void VideoTrackPump::set_scrub_geometry(int64_t dense_span_ns,
+                                        int64_t dense_interval_ns,
+                                        int64_t coarse_interval_ns) {
+    if (impl_->track)
+        impl_->track->set_scrub_geometry(dense_span_ns, dense_interval_ns,
+                                         coarse_interval_ns);
+}
+
+void VideoTrackPump::set_scrub_byte_budget(std::size_t bytes) {
+    if (impl_->track) impl_->track->set_scrub_byte_budget(bytes);
+}
+
+void VideoTrackPump::set_scrub_fill_active(bool active) {
+    if (impl_->track) impl_->track->set_scrub_fill_active(active);
 }
 
 bool VideoTrackPump::open_ok() const noexcept { return impl_->open_ok_; }

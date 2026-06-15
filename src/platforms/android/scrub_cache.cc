@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
-#include <cstring>
 #include <deque>
 #include <iterator>
 #include <map>
@@ -46,11 +45,13 @@ uniform sampler2D u_tex;
 void main() { frag = texture(u_tex, v_uv); }
 )";
 
-// Per-track cap on resident proxies across all clips. A coarse FIFO bound for
-// Slice 1; the global, memory-aware eviction budget is deferred (ADR-0013 open
-// questions). At full 1080p RGBA (~8.3MB/frame) 512 proxies is ~4.2GB worst
-// case, so callers fill sparsely (~1/s) and short timelines never approach it.
-constexpr size_t kDefaultProxyBudget = 512;
+// Per-cache byte budget (ADR-0015). 512 MB by default — fits the default Scrub
+// Window (±10s @ 100ms ≈ 200 frames at 540×960 RGBA ≈ 400 MB) plus a coarse
+// 1-fps layer over a multi-minute track. When the resident size exceeds the
+// budget the cache evicts entries whose timeline-pts are FARTHEST from the
+// eviction center (distance-from-center, ADR-0015), with insertion sequence
+// breaking ties. Set via set_byte_budget(); tweak per workload.
+constexpr size_t kDefaultByteBudget = static_cast<size_t>(512) * 1024 * 1024;
 
 // Bound on the not-yet-uploaded queue, so a stalled upload thread can't let the
 // producer pin unbounded pixel buffers in memory.
@@ -63,19 +64,25 @@ struct ScrubCache::Impl {
     // eviction (texture is only deleted once no CachedFrame still holds it).
     struct Entry {
         std::shared_ptr<TextureLease> lease;
-        int32_t width  = 0;
-        int32_t height = 0;
+        int32_t  width  = 0;
+        int32_t  height = 0;
+        // Insertion sequence — tiebreaker when two resident entries are
+        // equidistant from the eviction center. Older (smaller) seq evicts
+        // first under tie. Also disambiguates the "no layout set" case where
+        // every entry has distance 0 (falls back to FIFO order).
+        uint64_t seq    = 0;
+        // Cached byte cost (width*height*4). Tracked once at insert so eviction
+        // doesn't re-compute over every entry, and so the resident_bytes_ tally
+        // stays in lockstep when an entry is replaced.
+        size_t   bytes  = 0;
     };
 
+    // GPU fill (ADR-0014): downscale src_lease's full-res texture into a
+    // small proxy via the FBO program below. The legacy CPU/RGBA path was
+    // removed in ADR-0015's cleanup; the cache's only upload path is GPU now.
     struct Pending {
         int                  clip_index = 0;
         int64_t              pts_ns     = 0;
-        int32_t              width      = 0;
-        int32_t              height     = 0;
-        std::vector<uint8_t> rgba;        // legacy CPU path (enqueue_proxy)
-
-        // GPU path (enqueue_proxy_texture): downscale src_lease's texture into a
-        // proxy. Mutually exclusive with `rgba`.
         std::shared_ptr<TextureLease> src_lease;
         int32_t                       src_width  = 0;
         int32_t                       src_height = 0;
@@ -94,11 +101,12 @@ struct ScrubCache::Impl {
     std::condition_variable cmd_cv;
     std::condition_variable ready_cv;
     std::condition_variable drained_cv;   // queue fully processed (flush())
-    bool                    stop_       = false;
-    bool                    started_    = false;
-    bool                    init_done_  = false;
-    bool                    init_ok_    = false;
-    bool                    processing_ = false;   // an item is mid-upload
+    bool                    stop_           = false;
+    bool                    started_        = false;
+    bool                    init_done_      = false;
+    bool                    init_ok_        = false;
+    bool                    processing_     = false;   // an item is mid-upload
+    bool                    retired_dirty_  = false;   // wake upload to drain retired
     std::deque<Pending>     queue;
 
     // --- GPU downscale (ADR-0014), upload-thread context only --------------
@@ -113,18 +121,24 @@ struct ScrubCache::Impl {
     // clip_index -> (source-pts ascending -> Entry).
     mutable std::mutex                       map_mu;
     std::map<int, std::map<int64_t, Entry>>  proxies;
-    std::deque<Key>                          insert_order;
 
     // Textures kept alive past eviction until the last holder drops them.
     // Drained on the upload thread only.
     std::deque<std::shared_ptr<TextureLease>> retired;
 
-    size_t budget = kDefaultProxyBudget;
+    // ADR-0015: distance-from-timeline-center eviction state. The clip-index ↔
+    // timeline mapping is supplied once via set_clip_layout(); the eviction
+    // center moves with the user (set_eviction_center). When `clip_starts_` is
+    // empty, eviction falls back to FIFO via the `seq` tiebreaker.
+    size_t                budget_bytes    = kDefaultByteBudget;
+    size_t                resident_bytes_ = 0;
+    uint64_t              next_seq_       = 0;
+    std::vector<int64_t>  clip_starts_;       // timeline-pts of each clip, indexed by clip_index
+    std::vector<int64_t>  clip_source_ins_;   // source-pts of each clip's in-point
+    int64_t               eviction_center_ns_ = 0;
 
     void run() {
-        // "Init ok" now spans both the GL context and the downscale program/FBO,
-        // so signal init_done_ only once, after both, to avoid start() observing
-        // readiness before the downscale GL exists.
+        // 初始化GL上下文和下采样程序/FBO。
         bool ok = ctx.init(egl_display, egl_share);
         if (ok) ok = init_downscale_gl();
         {
@@ -140,19 +154,30 @@ struct ScrubCache::Impl {
 
         for (;;) {
             Pending item;
+            bool    have_item = false;
             {
                 std::unique_lock<std::mutex> lk(cmd_mu);
-                cmd_cv.wait(lk, [this] { return stop_ || !queue.empty(); });
+                cmd_cv.wait(lk, [this] {
+                    // Wake on stop, on a fresh enqueue, OR on a budget change /
+                    // explicit retire request: evict_locked() may have moved
+                    // proxy textures into `retired` while the queue was empty,
+                    // and only this thread can glDeleteTextures them.
+                    return stop_ || !queue.empty() || retired_dirty_;
+                });
                 if (stop_ && queue.empty()) break;
-                item        = std::move(queue.front());
-                queue.pop_front();
-                processing_ = true;
+                if (!queue.empty()) {
+                    item            = std::move(queue.front());
+                    queue.pop_front();
+                    processing_     = true;
+                    have_item       = true;
+                }
+                retired_dirty_ = false;
             }
-            upload(item);
+            if (have_item) upload_texture(item);
             cleanup_retired();
             {
                 std::lock_guard<std::mutex> lk(cmd_mu);
-                processing_ = false;
+                if (have_item) processing_ = false;
                 if (queue.empty()) drained_cv.notify_all();
             }
         }
@@ -176,38 +201,6 @@ struct ScrubCache::Impl {
         }
         glGenFramebuffers(1, &fbo_);
         return fbo_ != 0;
-    }
-
-    void upload(const Pending& item) {
-        if (item.src_lease) { upload_texture(item); return; }
-        upload_rgba(item);
-    }
-
-    // Legacy CPU path (ADR-0013): RGBA pixels -> GL_TEXTURE_2D.
-    void upload_rgba(const Pending& item) {
-        if (item.rgba.empty() || item.width <= 0 || item.height <= 0) return;
-
-        uint32_t tex = 0;
-        glGenTextures(1, &tex);
-        if (!tex) {
-            AVF_WARN(TAG, "ScrubCache: glGenTextures failed");
-            return;
-        }
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, item.width, item.height, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, item.rgba.data());
-        glBindTexture(GL_TEXTURE_2D, 0);
-        // Cross-context publish: the Compositor (a different context in the share
-        // group) must observe the completed upload before it samples the texture.
-        glFinish();
-
-        auto lease = std::make_shared<TextureLease>(tex, item.pts_ns);
-        store_proxy(item.clip_index, item.pts_ns, std::move(lease),
-                    item.width, item.height);
     }
 
     // GPU path (ADR-0014): FBO-downscale an already-decoded full-res 2D texture
@@ -249,8 +242,6 @@ struct ScrubCache::Impl {
         quad_.draw(a_pos_, a_uv_);
         glBindTexture(GL_TEXTURE_2D, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        // Cross-context publish AND finish sampling the source before its lease
-        // is dropped (the source's GlFrameCache may reuse/delete it afterwards).
         glFinish();
 
         auto lease = std::make_shared<TextureLease>(tex, item.pts_ns);
@@ -260,39 +251,94 @@ struct ScrubCache::Impl {
     // Insert (or replace) the proxy for (clip_index, pts_ns) and evict to budget.
     void store_proxy(int clip_index, int64_t pts_ns,
                      std::shared_ptr<TextureLease> lease, int32_t w, int32_t h) {
+        const size_t bytes = static_cast<size_t>(std::max(0, w)) *
+                             static_cast<size_t>(std::max(0, h)) * 4u;
         std::lock_guard<std::mutex> lk(map_mu);
         auto& by_pts = proxies[clip_index];
         auto  it     = by_pts.find(pts_ns);
         if (it != by_pts.end()) {
-            // Replace an existing proxy at this exact (clip, pts): retire the old
-            // texture rather than leaking it. Insert order is unchanged.
+            // 替换：旧纹理回收，旧字节计数扣掉，新字节计数加回去；seq 也刷新到最新
+            // 这样最新插入的副本不会立刻被距离同分的旧 entry 顶掉。
             retire_locked(std::move(it->second.lease));
-            it->second.lease  = lease;
+            resident_bytes_ -= it->second.bytes;
+            it->second.lease  = std::move(lease);
             it->second.width  = w;
             it->second.height = h;
+            it->second.bytes  = bytes;
+            it->second.seq    = next_seq_++;
+            resident_bytes_  += bytes;
         } else {
-            by_pts.emplace(pts_ns, Entry{lease, w, h});
-            insert_order.emplace_back(clip_index, pts_ns);
+            Entry e;
+            e.lease  = std::move(lease);
+            e.width  = w;
+            e.height = h;
+            e.bytes  = bytes;
+            e.seq    = next_seq_++;
+            by_pts.emplace(pts_ns, std::move(e));
+            resident_bytes_ += bytes;
         }
         evict_locked();
     }
 
-    [[nodiscard]] size_t resident_locked() const {
+    // map_mu held.
+    [[nodiscard]] size_t resident_count_locked() const {
         size_t n = 0;
         for (const auto& kv : proxies) n += kv.second.size();
         return n;
     }
 
-    // map_mu held.
+    // map_mu held. Maps (clip_index, src_pts) → timeline-pts using the registered
+    // clip layout. Returns INT64_MIN when layout is unknown for that clip — the
+    // caller treats those entries as distance 0 and they are evicted purely by
+    // insertion sequence (FIFO fallback).
+    [[nodiscard]] int64_t timeline_pts_locked(int clip_index, int64_t src_pts) const {
+        if (clip_index < 0 ||
+            static_cast<size_t>(clip_index) >= clip_starts_.size() ||
+            clip_starts_.size() != clip_source_ins_.size()) {
+            return INT64_MIN;
+        }
+        return clip_starts_[clip_index] + (src_pts - clip_source_ins_[clip_index]);
+    }
+
+    // map_mu held. Distance-from-eviction-center, in ns. Layout-less entries
+    // collapse to 0 so the seq tiebreaker (older first) gives FIFO behaviour.
+    [[nodiscard]] int64_t distance_locked(int clip_index, int64_t src_pts) const {
+        const int64_t tl = timeline_pts_locked(clip_index, src_pts);
+        if (tl == INT64_MIN) return 0;
+        return std::llabs(tl - eviction_center_ns_);
+    }
+
+    // map_mu held. ADR-0015: while over budget, drop the entry with the
+    // greatest |timeline_pts − center|; older insertion seq breaks ties.
+    // Sorts a snapshot of entries by (distance desc, seq asc) once per
+    // call — O(N log N) over a few hundred entries, only when actually
+    // over budget (the steady-state path is a single resident_bytes_ check).
     void evict_locked() {
-        while (resident_locked() > budget && !insert_order.empty()) {
-            const Key oldest = insert_order.front();
-            insert_order.pop_front();
-            auto cit = proxies.find(oldest.first);
+        if (resident_bytes_ <= budget_bytes) return;
+        struct Cand { int clip; int64_t pts; int64_t dist; uint64_t seq; };
+        std::vector<Cand> cands;
+        cands.reserve(resident_count_locked());
+        for (const auto& ckv : proxies) {
+            for (const auto& pkv : ckv.second) {
+                cands.push_back({ckv.first, pkv.first,
+                                 distance_locked(ckv.first, pkv.first),
+                                 pkv.second.seq});
+            }
+        }
+        // Worst eviction candidate first: largest distance, then smallest seq.
+        std::sort(cands.begin(), cands.end(),
+                  [](const Cand& a, const Cand& b) {
+                      if (a.dist != b.dist) return a.dist > b.dist;
+                      return a.seq < b.seq;
+                  });
+        for (const auto& c : cands) {
+            if (resident_bytes_ <= budget_bytes) break;
+            auto cit = proxies.find(c.clip);
             if (cit == proxies.end()) continue;
-            auto pit = cit->second.find(oldest.second);
+            auto pit = cit->second.find(c.pts);
             if (pit == cit->second.end()) continue;
             retire_locked(std::move(pit->second.lease));
+            resident_bytes_ -= pit->second.bytes;
             cit->second.erase(pit);
             if (cit->second.empty()) proxies.erase(cit);
         }
@@ -335,7 +381,7 @@ struct ScrubCache::Impl {
                 for (auto& pkv : ckv.second)
                     if (pkv.second.lease) all.push_back(std::move(pkv.second.lease));
             proxies.clear();
-            insert_order.clear();
+            resident_bytes_ = 0;
             for (auto& lease : retired)
                 if (lease) all.push_back(std::move(lease));
             retired.clear();
@@ -391,26 +437,6 @@ void ScrubCache::stop() {
     impl_->drained_cv.notify_all();   // release any flush() waiter
     impl_->thread.join();
     impl_->started_ = false;
-}
-
-void ScrubCache::enqueue_proxy(int clip_index, int64_t src_pts_ns,
-                               const uint8_t* rgba, int32_t width,
-                               int32_t height) {
-    if (!rgba || width <= 0 || height <= 0) return;
-    Impl::Pending p;
-    p.clip_index = clip_index;
-    p.pts_ns     = src_pts_ns;
-    p.width      = width;
-    p.height     = height;
-    p.rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
-    std::memcpy(p.rgba.data(), rgba, p.rgba.size());
-    {
-        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
-        if (impl_->stop_) return;
-        while (impl_->queue.size() >= kMaxPendingUploads) impl_->queue.pop_front();
-        impl_->queue.push_back(std::move(p));
-    }
-    impl_->cmd_cv.notify_all();
 }
 
 void ScrubCache::enqueue_proxy_texture(int clip_index, int64_t src_pts_ns,
@@ -480,7 +506,52 @@ bool ScrubCache::lookup_at_or_before(int clip_index, int64_t src_pts_ns,
 
 size_t ScrubCache::count() const {
     std::lock_guard<std::mutex> lk(impl_->map_mu);
-    return impl_->resident_locked();
+    return impl_->resident_count_locked();
+}
+
+void ScrubCache::set_clip_layout(const int64_t* timeline_starts_ns,
+                                 const int64_t* source_ins_ns,
+                                 int32_t num_clips) {
+    std::lock_guard<std::mutex> lk(impl_->map_mu);
+    if (!timeline_starts_ns || !source_ins_ns || num_clips <= 0) {
+        impl_->clip_starts_.clear();
+        impl_->clip_source_ins_.clear();
+        return;
+    }
+    impl_->clip_starts_.assign(timeline_starts_ns, timeline_starts_ns + num_clips);
+    impl_->clip_source_ins_.assign(source_ins_ns, source_ins_ns + num_clips);
+}
+
+void ScrubCache::set_eviction_center(int64_t center_ns) {
+    std::lock_guard<std::mutex> lk(impl_->map_mu);
+    impl_->eviction_center_ns_ = center_ns;
+    // 不立刻 evict：center 移动很高频，触发 evict 由 store 驱动；当 budget 足够时
+    // 一次也不会触发，符合 ADR-0015 的“无淘汰即零拷贝”默认。
+}
+
+void ScrubCache::set_byte_budget(std::size_t bytes) {
+    bool retired_added = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->map_mu);
+        impl_->budget_bytes = bytes;
+        const size_t before = impl_->retired.size();
+        impl_->evict_locked();
+        retired_added = impl_->retired.size() > before;
+    }
+    if (retired_added) {
+        // Wake the upload thread so it can glDeleteTextures the retired
+        // proxies. Without this nudge, eviction during an idle period (no
+        // pending uploads) would defer texture deletion until the next
+        // enqueue — fine for correctness, wasteful for memory.
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->retired_dirty_ = true;
+        impl_->cmd_cv.notify_all();
+    }
+}
+
+std::size_t ScrubCache::resident_bytes() const {
+    std::lock_guard<std::mutex> lk(impl_->map_mu);
+    return impl_->resident_bytes_;
 }
 
 }  // namespace android

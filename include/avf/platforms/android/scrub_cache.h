@@ -21,8 +21,14 @@
 // (enqueue_proxy, RGBA from Android MediaMetadataRetriever) remains for the JNI
 // surface but is no longer the fill mechanism.
 //
-// This is Slice 1 of ADR-0013: the cache fills but is not yet consulted by the
-// render path. See docs/issues/0025-scrub-cache-background-fill.md.
+// Eviction (ADR-0015): per-track byte budget, distance-from-timeline-center.
+// VideoTrack tells the cache its clip layout once (set_clip_layout) so the cache
+// can map (clip_index, src_pts) → timeline-pts and compute |tl_pts − center| as
+// the eviction metric. Entries farthest from center retire first; insert order
+// is the tiebreaker. The default budget (512MB) is chosen so the default Scrub
+// Window (±10s @ 100ms ≈ 400MB at 540×960 RGBA) fits with headroom for the
+// coarse layer; short-clip workloads from ADR-0014 fit comfortably and never
+// trigger eviction (behaviour-preserving default).
 #pragma once
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
@@ -50,17 +56,6 @@ public:
 
     // Stop the upload thread and delete all proxy textures. Idempotent.
     void stop();
-
-    // Copy one RGBA8888 frame into the upload queue, keyed by (clip_index,
-    // source-time). Cheap and thread-safe; the actual GL upload happens on the
-    // upload thread. Under back-pressure the oldest still-pending item is dropped.
-    //
-    // Legacy CPU path (ADR-0013). Superseded by enqueue_proxy_texture (ADR-0014):
-    // the GPU fill source produces proxies without ever touching the CPU. Kept
-    // only for the Editor::enqueue_scrub_proxy JNI surface; no longer the
-    // primary fill path.
-    void enqueue_proxy(int clip_index, int64_t src_pts_ns, const uint8_t* rgba,
-                       int32_t width, int32_t height);
 
     // Register one already-decoded full-resolution frame (a GL_TEXTURE_2D in the
     // shared EGL group) as the source for a proxy at (clip_index, src_pts_ns).
@@ -101,6 +96,35 @@ public:
 
     // Total proxies currently resident across all clips (debug / fill progress).
     [[nodiscard]] size_t count() const;
+
+    // --- ADR-0015 sliding window: clip layout, eviction center, byte budget ---
+    // Tell the cache how each clip_index maps onto the timeline so it can
+    // compute timeline-pts for any (clip_index, src_pts) and rank entries by
+    // |timeline_pts − eviction_center| during eviction. Must be called once
+    // after start_pumps() (the VideoTrack knows its clip list by then) and
+    // re-issued whenever the clip layout changes. The two vectors are indexed
+    // by clip_index; lengths must match. Lengths of 0 disable the layout
+    // mapping and entries are evicted purely by insert order (legacy).
+    // timeline_starts_ns[i] = clip i's start on the timeline (gaps included).
+    // source_ins_ns[i]      = clip i's in-point in source-time.
+    void set_clip_layout(const int64_t* timeline_starts_ns,
+                         const int64_t* source_ins_ns,
+                         int32_t num_clips);
+
+    // Move the eviction center to a timeline-time. The next eviction pass will
+    // evict entries whose |timeline_pts − center_ns| is largest first. Cheap;
+    // call freely (every seek / playhead update). Has no immediate effect on
+    // resident entries — eviction only runs when the byte budget is exceeded.
+    void set_eviction_center(int64_t center_ns);
+
+    // Replace the byte budget. If the new budget is below the current resident
+    // size an eviction pass runs immediately, retiring farthest-from-center
+    // entries until the budget holds. Default budget: 512 MB per cache.
+    void set_byte_budget(std::size_t bytes);
+
+    // Approximate bytes resident across all clips (4 bytes per pixel × proxy
+    // w×h, summed). Debug / budget telemetry.
+    [[nodiscard]] std::size_t resident_bytes() const;
 
 private:
     struct Impl;

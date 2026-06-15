@@ -153,6 +153,15 @@ struct Editor::Impl {
     // sitting idle waiting for a seek target. Guarded by tl_mu.
     bool                                  tl_playing = false;
 
+    // One-shot transition flag for the playing→paused edge, paired with
+    // tl_playing (which only wakes the worker when set to true). Set by
+    // Editor::pause(); the worker consumes it, falls through with playing=false
+    // and commits tl_comp->pause() on the same iteration. Without this the
+    // worker would re-park on the wait predicate after pause flipped tl_playing
+    // false, so Compositor::pause() (and the Scrub-Window fill_active=true edge)
+    // would never fire — see ADR-0015. Guarded by tl_mu.
+    bool                                  tl_pause_pending = false;
+
     // Frame-step accumulator (issue 0007). Signed net displacement requested by
     // step(±n) while paused: +ve forward, -ve backward. The worker consumes one
     // frame per loop (decrementing toward 0) so rapid taps coalesce to the net
@@ -567,7 +576,8 @@ void Editor::Impl::timeline_loop() {
             std::unique_lock<std::mutex> lk(tl_mu);
             tl_cv.wait(lk, [this] {
                 return tl_stop || tl_has_target || tl_playing
-                    || tl_step_pending != 0 || tl_repaint_request;
+                    || tl_step_pending != 0 || tl_repaint_request
+                    || tl_pause_pending;
             });
             if (tl_stop) break;
             if (tl_has_target) {
@@ -582,15 +592,13 @@ void Editor::Impl::timeline_loop() {
                 tl_step_pending -= step_dir;
                 tl_repaint_request = false;       // step 自身就会 present
             } else if (tl_repaint_request && !tl_playing) {
-                // R2 (ADR-0013): a pump landed a fresh frame for the latest
-                // seek; re-present at the current tick so the on-screen proxy
-                // is upgraded to exact in place. Skipped while playing — the
-                // play loop already redraws every tick.
+                // 请求重新呈现，但不是播放中，所以是交互式seek。
                 tl_repaint_request = false;
                 repaint_only       = true;
             } else {
                 tl_repaint_request = false;       // 播放中,清掉无关的 repaint
-                playing            = tl_playing;
+                playing            = tl_playing;  // false here is the pause edge
+                tl_pause_pending   = false;       // consumed: worker commits below
             }
         }
 
@@ -601,21 +609,11 @@ void Editor::Impl::timeline_loop() {
             // 将目标时间量化到绝对合成网格。
             const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
             tl_comp->seek(ClockTime(g));
-            // R2 (ADR-0013): interactive (dragging) seeks present immediately —
-            // sample_composite falls back to the nearest Proxy Frame when the
-            // pump's ring isn't yet close to t, and the frame-ready callback
-            // wakes us for re-present (`repaint_only`) when the late decode
-            // lands. A committed/discrete landing (tap, drag release) instead
-            // briefly waits for the exact decode and presents THAT, so the
-            // picture doesn't visibly jump from a coarse-grid proxy to the exact
-            // frame on settle (same policy as step()).
+            // 如果 seek 是交互式的，则不等待泵准备好。
             if (!seek_interactive) {
-                // Wait long enough for a BACKWARD exact decode (keyframe seek +
-                // forward decode, often 300-500ms) to land before presenting, so
-                // a committed landing shows the exact frame directly instead of a
-                // coarse proxy that then visibly converges. wait_pumps_ready
-                // returns early the moment the target frame is ready, so forward
-                // / cached landings stay snappy.
+                // 等待足够长的时间，以便一个向后精确解码（关键帧seek + 向前解码，通常300-500ms）能够到达，
+                // 以便在呈现之前显示精确帧，所以一个提交的landing直接显示精确帧而不是一个粗略的代理，这个代理随后会明显收敛。
+                // wait_pumps_ready 返回早于目标帧准备好，所以向前/缓存的landing保持快速。
                 tl_comp->wait_pumps_ready(/*timeout_ms=*/600);
             }
             tick_pts_ns = g;
@@ -633,16 +631,14 @@ void Editor::Impl::timeline_loop() {
         }
 
         if (step_dir != 0) {
-            // 按project-fps网格步进一个合成帧（所以一个步进移动到相邻的export帧，精确地；ADR-0011）。
+            // 按project-fps网格步进一个合成帧（所以一个步进移动到相邻的export帧，精确地匹配帧率）。
             const int64_t base = snap_grid((tick_pts_ns >= 0)
                 ? tick_pts_ns
                 : (tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0));
             int64_t nt = base + step_dir * frame_dur_ns;
             if (nt < 0) nt = 0;
             tl_comp->seek(ClockTime(nt));
-            // step() is paused-only and exact — keep the synchronous wait so
-            // the present after this loop iteration draws the precise neighbour
-            // frame, not a proxy approximation.
+            // 步进时等待泵准备好。
             tl_comp->wait_pumps_ready(/*timeout_ms=*/300);
             tick_pts_ns = nt;
             present_at(ClockTime(nt));
@@ -943,8 +939,7 @@ Result<void> Editor::prepare() {
         tc.timeline_start = c.timeline_start.is_valid() ? c.timeline_start : ClockTime(0);
         tc.gain           = c.gain;
         tc.opacity        = c.opacity;
-        // dst_rect (issue 0024). The Compositor will clamp + sanity-check at
-        // composite time; here we just forward.
+
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;
         tc.dst_w          = c.dst_rect.w;
@@ -1035,10 +1030,8 @@ Result<void> Editor::prepare() {
                                            impl_->vsink->egl_context(),
                                            impl_->vsink->egl_config());
 
-    // R2 (ADR-0013): wake the timeline worker whenever any pump publishes a
-    // frame, so a paused interactive seek converges from the proxy fallback
-    // to the exact decoded frame in place. Set BEFORE start_pumps so the
-    // very first preview frame after start_pumps also triggers a re-present.
+
+    // 设置帧准备好回调，以便时间线工作线程在每个泵发布新帧时重新呈现。
     {
         Impl* impl = impl_.get();
         impl_->tl_comp->set_frame_ready_callback([impl] {
@@ -1075,6 +1068,7 @@ Result<void> Editor::prepare() {
         impl_->pace_pts_base_ns    = -1;
         impl_->tl_active           = true;
     }
+    // 启动时间线工作线程。
     impl_->tl_thread = std::thread([impl = impl_.get()] { impl->timeline_loop(); });
 
     // Block until open() resolves so callers see open errors synchronously.
@@ -1198,7 +1192,8 @@ Result<void> Editor::pause() {
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         if (!impl_->tl_playing) return ok();  // idempotent
-        impl_->tl_playing = false;
+        impl_->tl_playing       = false;
+        impl_->tl_pause_pending = true;       // worker commits tl_comp->pause()
     }
     impl_->tl_cv.notify_all();  // wake a pace_until() wait promptly
 
@@ -1262,31 +1257,6 @@ Result<void> Editor::start_export(ExportConfig, ProgressCallback, DoneCallback) 
     return fail(ErrorCode::NotSupported, "export not implemented in P1");
 }
 
-Result<void> Editor::enqueue_scrub_proxy(const std::string& track_id,
-                                         int clip_index, ClockTime source_time,
-                                         const std::uint8_t* rgba,
-                                         std::int32_t width, std::int32_t height) {
-    if (!impl_->prepared_tl || !impl_->tl_comp) {
-        return fail(ErrorCode::InvalidState,
-                    "Editor: enqueue_scrub_proxy requires prepare()");
-    }
-    if (!rgba || width <= 0 || height <= 0) {
-        return fail(ErrorCode::InvalidArgument,
-                    "Editor: enqueue_scrub_proxy: empty pixel buffer");
-    }
-    if (!source_time.is_valid()) {
-        return fail(ErrorCode::InvalidArgument,
-                    "Editor: enqueue_scrub_proxy: invalid source_time");
-    }
-    if (clip_index < 0) {
-        return fail(ErrorCode::InvalidArgument,
-                    "Editor: enqueue_scrub_proxy: negative clip_index");
-    }
-    impl_->tl_comp->enqueue_scrub_proxy(track_id, clip_index, source_time, rgba,
-                                        width, height);
-    return ok();
-}
-
 std::size_t Editor::scrub_proxy_count() const {
     if (!impl_->prepared_tl || !impl_->tl_comp) return 0;
     return impl_->tl_comp->scrub_proxy_count();
@@ -1316,12 +1286,6 @@ ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }
 ClockTime Editor::position() const { return ClockTime{kClockTimeNone}; }
 Result<void> Editor::start_export(ExportConfig, ProgressCallback, DoneCallback) {
     return fail(ErrorCode::NotSupported, "Editor export requires Android backend");
-}
-Result<void> Editor::enqueue_scrub_proxy(const std::string&, int, ClockTime,
-                                         const std::uint8_t*, std::int32_t,
-                                         std::int32_t) {
-    return fail(ErrorCode::NotSupported,
-                "Editor scrub cache requires Android backend");
 }
 std::size_t Editor::scrub_proxy_count() const { return 0; }
 

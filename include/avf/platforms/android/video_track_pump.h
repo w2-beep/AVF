@@ -108,16 +108,23 @@ public:
     // the callback is installed are silently dropped (no signal).
     void set_frame_ready_callback(std::function<void()> cb);
 
-    // --- Scrub Cache pass-through (ADR-0013, issue 0025) -------------------
-    // Forward to the wrapped VideoTrack's persistent Scrub Cache. These are a
-    // DELIBERATE exception to the "only the pump thread touches the track" rule:
-    // the Scrub Cache is an independently synchronized object (its own mutex +
-    // upload thread + GL context), so the background fill worker calls these
-    // directly without hopping onto the pump thread. Safe once start() has
-    // opened the track. See VideoTrack::enqueue_scrub_proxy / scrub_proxy_count.
-    void enqueue_scrub_proxy(int clip_index, ClockTime source_time,
-                             const uint8_t* rgba, int32_t width, int32_t height);
+    // --- Scrub Cache pass-through (ADR-0013/0014/0015) ---------------------
+    // The wrapped VideoTrack's persistent Scrub Cache. The fill itself runs
+    // INSIDE the C++ core (a per-track sweep on its own thread, ADR-0014/0015)
+    // and never touches the pump's preview GL context — these helpers exist so
+    // the editor can read back the resident count and drive the Scrub Window
+    // setters without hopping onto the pump thread.
     [[nodiscard]] std::size_t scrub_proxy_count() const;
+
+    // Same threading exception applies to the Scrub Window setters: the
+    // underlying VideoTrack synchronizes them (own mutex + CV), so the
+    // Compositor / editor can call them directly. No-op until start() has
+    // opened the track.
+    void set_scrub_center(ClockTime timeline_time);
+    void set_scrub_geometry(int64_t dense_span_ns, int64_t dense_interval_ns,
+                            int64_t coarse_interval_ns);
+    void set_scrub_byte_budget(std::size_t bytes);
+    void set_scrub_fill_active(bool active);
 
     // True once start() opened the VideoTrack successfully.
     [[nodiscard]] bool open_ok() const noexcept;

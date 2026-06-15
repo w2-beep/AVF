@@ -352,6 +352,26 @@ struct Compositor::Impl {
     // exact in place during paused interactive seek.
     std::function<void()>           frame_ready_cb;
 
+    // Scrub Window state (ADR-0015). The Compositor is the single owner of
+    // the timeline-time window state and fans it out to each VideoTrack on
+    // start_pumps and on every setter. Defaults match VideoTrack's so a
+    // pre-start_pumps configuration does not regress when the pumps come up.
+    int64_t  scrub_center_tl_ns      = 0;
+    int64_t  scrub_dense_span_ns     = 10'000'000'000LL;
+    int64_t  scrub_dense_interval_ns = 100'000'000LL;
+    int64_t  scrub_coarse_interval_ns = 1'000'000'000LL;
+    std::size_t scrub_byte_budget     = static_cast<std::size_t>(512) * 1024 * 1024;
+    // Fill activity gate (B-strict, ADR-0015): true = paused/track-just-opened
+    // (run the sweep), false = playing (close fill source). Pumps start
+    // PAUSED, so default true matches the post-start_pumps state.
+    bool     scrub_fill_active        = true;
+    // Latest playhead reported by set_playhead, in timeline-ns. Tracked here
+    // (and not just forwarded to the pumps) so pause() can snap the Scrub
+    // Window center onto the live playhead — otherwise a play 0s → 60s →
+    // pause sequence would cache around the last seek (0s) rather than
+    // around where the user actually stopped (60s).
+    int64_t  playhead_tl_ns           = 0;
+
     // Global Effect Track spans (issue 0017). Applied to the composited frame
     // while timeline-time is inside a span.
     std::vector<EffectSpan>         effect_spans;
@@ -858,6 +878,16 @@ Result<void> Compositor::start_pumps() {
             }
             return rc;
         }
+        // Replay the cached Scrub Window state to the freshly-started pump
+        // (ADR-0015). Idempotent — VideoTrack::open() already pushed the
+        // defaults, this updates them if the editor configured anything
+        // before start_pumps.
+        pt.pump->set_scrub_byte_budget(impl_->scrub_byte_budget);
+        pt.pump->set_scrub_geometry(impl_->scrub_dense_span_ns,
+                                    impl_->scrub_dense_interval_ns,
+                                    impl_->scrub_coarse_interval_ns);
+        pt.pump->set_scrub_center(ClockTime{impl_->scrub_center_tl_ns});
+        pt.pump->set_scrub_fill_active(impl_->scrub_fill_active);
     }
     AVF_INFO(TAG, "[%s] pumps started: %zu", impl_->name.c_str(),
              impl_->tracks.size());
@@ -870,32 +900,9 @@ bool Compositor::pumps_active() const noexcept {
 
 void Compositor::set_frame_ready_callback(std::function<void()> cb) {
     impl_->frame_ready_cb = cb;
-    // Pumps may already exist (post start_pumps); rewire them in place. Pumps
-    // started later in start_pumps pick this up directly from the stored cb.
     for (auto& t : impl_->tracks) {
         if (t.pump) t.pump->set_frame_ready_callback(cb);
     }
-}
-
-void Compositor::enqueue_scrub_proxy(const std::string& track_id, int clip_index,
-                                     ClockTime source_time, const uint8_t* rgba,
-                                     int32_t width, int32_t height) {
-    const std::string id = track_id.empty() ? std::string("track-0") : track_id;
-    for (auto& t : impl_->tracks) {
-        if (t.id != id) continue;
-        // The pump-owned track and the pre-pump-open track expose the same
-        // forwarding API; route through whichever is live.
-        if (t.pump) {
-            t.pump->enqueue_scrub_proxy(clip_index, source_time, rgba, width,
-                                        height);
-        } else if (t.track) {
-            t.track->enqueue_scrub_proxy(clip_index, source_time, rgba, width,
-                                         height);
-        }
-        return;
-    }
-    AVF_WARN(TAG, "[%s] enqueue_scrub_proxy: unknown track_id '%s'",
-             impl_->name.c_str(), id.c_str());
 }
 
 std::size_t Compositor::scrub_proxy_count() const noexcept {
@@ -908,25 +915,93 @@ std::size_t Compositor::scrub_proxy_count() const noexcept {
 }
 
 void Compositor::play() {
+    AVF_INFO(TAG, "play(): scrub_fill_active=false (close fill sources)");
+    // B-strict (ADR-0015): playing closes every fill source so playback uses
+    // zero fill codecs. Pause re-opens them. Done before pump->play() so the
+    // fill thread has a chance to flush before the preview decoders compete
+    // for the codec budget.
+    impl_->scrub_fill_active = false;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_scrub_fill_active(false);
+    }
     for (auto& t : impl_->tracks) if (t.pump) t.pump->play();
 }
 
 void Compositor::pause() {
+    AVF_INFO(TAG,
+             "pause(): snap scrub_center=%.3fs (playhead) -> fill_active=true",
+             impl_->playhead_tl_ns / 1e9);
     for (auto& t : impl_->tracks) if (t.pump) t.pump->pause();
+    // Snap the Scrub Window center onto the live playhead BEFORE flipping
+    // fill_active true. Without this, "play 0s → 60s → pause" would densify
+    // around 0s (the last seek) instead of 60s (where the user stopped):
+    // set_playhead is called every tick during playback, but we only commit
+    // its value into scrub_center on pause so playback itself doesn't churn
+    // window_seq. Order matters — center first, then activate, so the fill
+    // thread's wake-up snapshot already sees the new center.
+    impl_->scrub_center_tl_ns = impl_->playhead_tl_ns;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_scrub_center(ClockTime{impl_->playhead_tl_ns});
+    }
+    impl_->scrub_fill_active = true;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_scrub_fill_active(true);
+    }
 }
 
 void Compositor::seek(ClockTime t) {
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+    AVF_INFO(TAG, "seek(): %.3fs (scrub_center follows)", tn / 1e9);
     if (impl_->scrub_last_seek_ns != INT64_MIN && tn != impl_->scrub_last_seek_ns) {
         impl_->scrub_prefer_after = tn < impl_->scrub_last_seek_ns;
     }
     impl_->scrub_last_seek_ns = tn;
+    // Move the Scrub Window center alongside the playhead (ADR-0015): the
+    // fill priority and eviction direction follow the user's gesture.
+    impl_->scrub_center_tl_ns = tn;
     for (auto& pt : impl_->tracks) {
         if (!pt.pump) continue;
         pt.pump->set_playhead(t);
         pt.pump->seek(t);
+        pt.pump->set_scrub_center(t);
         // Invalidate hold-last so a stale frame from before the seek can't show.
         pt.has_last = false;
+    }
+}
+
+// --- Scrub Window setters (ADR-0015): cache + fan out to every pump --------
+
+void Compositor::set_scrub_center(ClockTime timeline_time) noexcept {
+    impl_->scrub_center_tl_ns = timeline_time.is_valid() ? timeline_time.nanoseconds() : 0;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_scrub_center(timeline_time);
+    }
+}
+
+void Compositor::set_scrub_geometry(int64_t dense_span_ns,
+                                    int64_t dense_interval_ns,
+                                    int64_t coarse_interval_ns) noexcept {
+    if (dense_span_ns      > 0) impl_->scrub_dense_span_ns      = dense_span_ns;
+    if (dense_interval_ns  > 0) impl_->scrub_dense_interval_ns  = dense_interval_ns;
+    if (coarse_interval_ns > 0) impl_->scrub_coarse_interval_ns = coarse_interval_ns;
+    for (auto& t : impl_->tracks) {
+        if (t.pump)
+            t.pump->set_scrub_geometry(dense_span_ns, dense_interval_ns,
+                                        coarse_interval_ns);
+    }
+}
+
+void Compositor::set_scrub_byte_budget(std::size_t bytes) noexcept {
+    impl_->scrub_byte_budget = bytes;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_scrub_byte_budget(bytes);
+    }
+}
+
+void Compositor::set_scrub_fill_active(bool active) noexcept {
+    impl_->scrub_fill_active = active;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_scrub_fill_active(active);
     }
 }
 
@@ -948,6 +1023,7 @@ bool Compositor::wait_pumps_ready(int timeout_ms) {
 }
 
 void Compositor::set_playhead(ClockTime t) {
+    if (t.is_valid()) impl_->playhead_tl_ns = t.nanoseconds();
     for (auto& pt : impl_->tracks) if (pt.pump) pt.pump->set_playhead(t);
 }
 

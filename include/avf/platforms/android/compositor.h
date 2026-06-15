@@ -129,19 +129,39 @@ public:
     Result<void> sample_composite(ClockTime t, CachedFrame& out, bool& all_eos);
     [[nodiscard]] bool pumps_active() const noexcept;
 
-    // --- Scrub Cache fill entry point (ADR-0013, issue 0025) ---------------
-    // Forward one filled Proxy Frame into the persistent Scrub Cache of the
-    // VideoTrack named by `track_id` (normalised the same way as set_clips: an
-    // empty id maps to "track-0"). `clip_index` is into that track's
-    // timeline-sorted clip list (the order set_clips/VideoTrack uses, which is
-    // the same order the platform fill worker walks). Safe to call before or
-    // after start_pumps(); a no-op if the track is unknown or open() failed.
-    void enqueue_scrub_proxy(const std::string& track_id, int clip_index,
-                             ClockTime source_time, const uint8_t* rgba,
-                             int32_t width, int32_t height);
-
+    // --- Scrub Cache (ADR-0013/0014/0015) ----------------------------------
     // Total resident proxies summed over all tracks (debug / fill progress).
+    // The fill itself is driven by each VideoTrack's GPU sweep (ADR-0014/0015);
+    // the Compositor doesn't push proxies in.
     [[nodiscard]] std::size_t scrub_proxy_count() const noexcept;
+
+    // --- Scrub Window controls (ADR-0015) ----------------------------------
+    // The Compositor owns the timeline-time Scrub Window state and fans these
+    // out to every VideoTrack (which converts to its own Scrub Cache state).
+    // All cheap and thread-safe; safe before or after open() / start_pumps()
+    // (cached and applied as tracks come online).
+
+    // Move the Scrub Window center to a timeline-time. High-frequency: every
+    // user seek and every paused-seek convergence step. Drives both fill
+    // priority and eviction direction.
+    void set_scrub_center(ClockTime timeline_time) noexcept;
+
+    // Replace the Scrub Window geometry. Pass <= 0 for any field to keep its
+    // current value. Low-frequency: UI zoom changes, default re-resolution.
+    //   dense_span_ns      half-width of the dense region around center
+    //   dense_interval_ns  proxy interval inside the dense region
+    //   coarse_interval_ns proxy interval everywhere else
+    void set_scrub_geometry(int64_t dense_span_ns, int64_t dense_interval_ns,
+                            int64_t coarse_interval_ns) noexcept;
+
+    // Replace the Scrub Cache byte budget on every track. Default 512 MB.
+    void set_scrub_byte_budget(std::size_t bytes) noexcept;
+
+    // Toggle the per-track fill source lifecycle (B-strict, ADR-0015).
+    // True = paused (open the fill source, run the sweep); false = playing /
+    // closed (close the fill source, park). Wired into Compositor::play /
+    // pause; can be flipped manually for tests.
+    void set_scrub_fill_active(bool active) noexcept;
 
     [[nodiscard]] ClockTime duration() const noexcept;
 

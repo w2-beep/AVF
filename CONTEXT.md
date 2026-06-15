@@ -121,6 +121,15 @@ from the exact decoded-frame path: the Scrub Cache trades resolution and tempora
 density for instant, finger-tracking feedback. _Avoid_: frame cache (ambiguous —
 say Scrub Cache for proxies, decode-ahead ring for the exact playback frames).
 
+**Scrub Window**:
+The timeline-time region the Scrub Cache is currently asked to keep dense, plus
+the sampling interval inside it: `[center - span/2, center + span/2]` at one
+Proxy Frame every `interval`. The Scrub Window is the policy that drives both
+fill (where new Proxy Frames are decoded) and eviction (Proxy Frames outside the
+window are dropped first). It moves with the user's seek/playhead; its span and
+interval are budget knobs (e.g. tighter span + denser interval when the timeline
+is zoomed in). _Avoid_: fill range, ROI, viewport (overloaded with rendering).
+
 **Composition Rate**:
 The timeline's own fixed output frame rate (project fps), independent of any
 source's frame rate. Preview produces exactly one composite per composition tick
