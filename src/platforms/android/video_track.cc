@@ -305,17 +305,34 @@ struct VideoTrack::Impl {
             // the dense region from triggering thrash seeks.
             const int64_t center_src = in_ns +
                                        (w.center_tl_ns - c.timeline_start.nanoseconds());
+            // Raw (unclamped) dense window edges in this clip's source-time.
+            // Used to decide whether the dense window actually overlaps the
+            // clip at all — the clamped front below would otherwise pin to the
+            // clip tail and falsely look "inside" the clip.
+            const int64_t raw_dense_front = center_src - w.dense_span_ns;
+            const int64_t raw_dense_back  = center_src + w.dense_span_ns;
             // First frame of the current dense window in source-time, clamped
             // to the clip's source trim.
             const int64_t dense_front_src = std::max(
                 in_ns,
-                std::min(out_ns - 1, center_src - w.dense_span_ns));
+                std::min(out_ns - 1, raw_dense_front));
             // For the reseed-distance check, treat a freshly-opened source as
             // sitting at source_in (its first advance_next will land there).
             const int64_t cur_for_check = (cur_src_pts == INT64_MIN) ? in_ns
                                                                      : cur_src_pts;
             const int64_t reseed_threshold = 2 * w.dense_span_ns;
+            // Only reseed when the dense window genuinely intersects THIS clip.
+            // When the scrub center sits in another clip (multi-clip track),
+            // center_src is an out-of-range extrapolation and the clamped
+            // dense_front_src pins to the clip tail; without this guard the
+            // distance check stays true forever and the sweep spins on a
+            // cache-HIT reseed (observed: 29k reseeds in ~1s). A clip the
+            // center has moved away from is filled by the coarse streaming
+            // path instead.
+            const bool dense_overlaps_clip =
+                raw_dense_front < out_ns && raw_dense_back > in_ns;
             const bool need_reseed =
+                dense_overlaps_clip &&
                 std::llabs(center_src - cur_for_check) > reseed_threshold &&
                 dense_front_src > in_ns;
             if (need_reseed) {
@@ -365,6 +382,12 @@ struct VideoTrack::Impl {
             if (!rc || eos || f.pts >= ClockTime{out_ns}) {
                 // End of this clip — drain pending downscales before close so
                 // no upload samples a just-deleted source texture (ADR-0014).
+                // Drop our own reference to the overshoot frame first: when we
+                // exit via f.pts >= out_ns, `f` still holds a texture_lease into
+                // this source's GL pool that we never enqueued. Leaving it alive
+                // across close() makes GlFrameCache::teardown() see use_count>1
+                // and leak the texture (the "teardown leaked 1 pool" warnings).
+                f.texture_lease.reset();
                 if (scrub) scrub->flush();
                 src->close();
                 src.reset();
