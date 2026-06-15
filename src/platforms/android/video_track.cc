@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -417,6 +418,28 @@ struct VideoTrack::Impl {
     int       gap_next_ci = -1; // deferred: after a gap, the clip to resume at
     ClockTime cursor_tl{0};     // timeline pts of the last returned frame
 
+    // Sources whose preview clip has ended but whose GL textures may still be
+    // referenced by the downstream pump ring (preview last-frame). Destroying
+    // a source eagerly here would invoke GlFrameCache::teardown(), which calls
+    // glDeleteTextures unconditionally on every pool entry — invalidating the
+    // GL ID that the ring's CachedFrame.texture still references. The next
+    // glGenTextures (e.g. clip+1's first capture_current_lease) then resurrects
+    // that same ID with new content, so the ring frame visually mutates into
+    // whatever the new clip's decoder is latching. On a multi-clip play this
+    // showed up as a ~170ms "black flash" at every clip boundary because the
+    // new clip's decoder was draining its first GOP (source pts 0..in_point)
+    // through the same texture object. Park retired sources here and let GC
+    // (ring-cycle detector) destroy them once their pool is no longer
+    // externally referenced.
+    std::deque<std::unique_ptr<VideoTrackSource>> retired_sources_;
+
+    // Async pre-decode of the next clip's in-point. Avoids the synchronous
+    // 170ms get_frame_at(source_in) hit inside first_frame() at clip boundary
+    // crossings during play. Single one-shot thread per prefetch; activate()
+    // joins it before move(next_src) to guarantee no in-flight decode sees a
+    // dangling source pointer.
+    std::thread prefetch_th_;
+
     // --- helpers -----------------------------------------------------------
     ClockTime remap_to_timeline(ClockTime src_pts, int ci) const {
         const auto& c = clips[ci];
@@ -451,29 +474,102 @@ struct VideoTrack::Impl {
         return s;
     }
 
+    // Block until any in-flight prefetch pre-decode finishes. MUST be called
+    // before mutating next_src (the prefetch thread holds a raw pointer into it).
+    void wait_prefetch_() {
+        if (prefetch_th_.joinable()) prefetch_th_.join();
+    }
+
+    // GC retired sources whose pool no longer has any externally-held lease:
+    // safe to destroy now without yanking the rug out from under a ring frame.
+    // Called on every activate() — bounded by the number of clips, so cheap.
+    void gc_retired_() {
+        size_t freed = 0;
+        auto it = retired_sources_.begin();
+        while (it != retired_sources_.end()) {
+            if (!*it || (*it)->pool_leases_unique()) {
+                it = retired_sources_.erase(it);
+                ++freed;
+            } else {
+                ++it;
+            }
+        }
+        if (freed) {
+            AVF_INFO(TAG, "[%s] gc_retired: freed %zu source(s) (still %zu held)",
+                     name.c_str(), freed, retired_sources_.size());
+        }
+    }
+
+    void retire_(std::unique_ptr<VideoTrackSource> s) {
+        if (!s) return;
+        AVF_INFO(TAG, "[%s] retire source (queued for GC; %zu in flight)",
+                 name.c_str(), retired_sources_.size() + 1);
+        retired_sources_.push_back(std::move(s));
+    }
+
     // Make active_src serve clip `ci`, reusing the prefetched next_src if it
-    // matches, then prefetch ci+1. Keeps at most two VideoTrackSources open.
+    // matches, then prefetch ci+1. Keeps at most two VideoTrackSources open
+    // (plus retired ones that are still GC-pending). Joins any in-flight
+    // prefetch thread before mutating next_src so the worker never reads a
+    // dangling pointer.
     Result<void> activate(int ci) {
         if (active_ci == ci && active_src) { prefetch(ci + 1); return ok(); }
+
+        wait_prefetch_();   // safe to mutate next_src now
+
         if (next_ci == ci && next_src) {
+            retire_(std::move(active_src));
             active_src = std::move(next_src);
             next_ci = -1;
         } else {
+            retire_(std::move(active_src));
+            // Stale prefetch (next_src points at the wrong clip): drop it.
+            next_src.reset(); next_ci = -1;
             auto s = make_source(ci);
             if (!s) return fail(ErrorCode::IoFailed, "VideoTrack: clip open failed");
             active_src = std::move(s);
         }
         active_ci = ci;
+        gc_retired_();
         prefetch(ci + 1);
         return ok();
     }
 
+    // Open the next clip in advance AND kick off an asynchronous get_frame_at()
+    // on the in-point so first_frame(ci) hits cache and returns immediately
+    // instead of stalling 170ms on a seek+drain inside the pump worker. The
+    // worker thread is joinable, owned by Impl, and joined by activate() before
+    // it touches next_src — guaranteeing the raw pointer the worker captures
+    // never dangles.
     void prefetch(int ci) {
-        if (ci < 0 || ci >= (int)clips.size()) { next_src.reset(); next_ci = -1; return; }
-        if (next_ci == ci && next_src) return;
-        auto s = make_source(ci);  // best-effort; a failed prefetch retries on activate
+        if (ci < 0 || ci >= (int)clips.size()) {
+            wait_prefetch_();
+            next_src.reset(); next_ci = -1;
+            return;
+        }
+        if (next_ci == ci && next_src) return;   // already armed for this clip
+
+        wait_prefetch_();   // any prior worker is done with the old next_src
+        auto s = make_source(ci);
+        if (!s) { next_src.reset(); next_ci = -1; return; }
         next_src = std::move(s);
-        next_ci  = next_src ? ci : -1;
+        next_ci  = ci;
+
+        // Fire-and-forget pre-decode. activate() / wait_prefetch_() will join
+        // before the next mutation. Capture by raw ptr to avoid aliasing the
+        // unique_ptr; the calling-thread invariant above prevents UAF.
+        VideoTrackSource* raw = next_src.get();
+        const ClockTime in   = clips[ci].source_in;
+        const std::string nm = name + ".prefetch[" + std::to_string(ci) + "]";
+        prefetch_th_ = std::thread([raw, in, nm] {
+            AVF_INFO(TAG, "[%s] pre-decode in_point=%lldus starting",
+                     nm.c_str(), (long long)(in.nanoseconds() / 1000));
+            CachedFrame f;
+            auto rc = raw->get_frame_at(in, f);
+            AVF_INFO(TAG, "[%s] pre-decode in_point=%lldus done ok=%d",
+                     nm.c_str(), (long long)(in.nanoseconds() / 1000),
+                     rc.has_value() ? 1 : 0);
+        });
     }
 
     void fill_from(CachedFrame& out, const CachedFrame& f, int ci) {
@@ -589,10 +685,17 @@ void VideoTrack::close() {
     // Stop the cache (joins its upload thread + tears down its context),
     // independent of the decode sources.
     impl_->scrub.reset();
+    impl_->wait_prefetch_();   // join any in-flight pre-decode worker
     if (impl_->active_src) impl_->active_src->close();
     if (impl_->next_src)   impl_->next_src->close();
     impl_->active_src.reset();
     impl_->next_src.reset();
+    // Retired sources that are still alive at close() time: the pump ring is
+    // expected to be torn down before this point (Compositor stops pumps before
+    // closing tracks), so any leftover lease references are stale. Drop them;
+    // teardown's defensive retire path keeps still-referenced textures alive
+    // via lease-owned cleanup if anything slipped through.
+    impl_->retired_sources_.clear();
     impl_->active_ci = impl_->next_ci = impl_->gap_next_ci = -1;
     impl_->opened = false;
 }

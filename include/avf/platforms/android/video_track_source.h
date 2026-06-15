@@ -122,6 +122,15 @@ public:
     [[nodiscard]] ClockTime duration() const noexcept;
     [[nodiscard]] const std::string& name() const noexcept;
 
+    // Returns true iff every cached lease in this source's GL pool has
+    // use_count <= 1, i.e. nothing OUTSIDE this source still references one
+    // of its textures. VideoTrack uses this as a GC predicate to decide
+    // when a retired source is safe to destroy without invalidating a
+    // frame still sitting in a downstream pump ring (issue: clip-boundary
+    // black flash, ADR-0015 follow-up). Lock-free read; the caller must
+    // accept that the answer is a snapshot.
+    [[nodiscard]] bool pool_leases_unique() const noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

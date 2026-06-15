@@ -173,7 +173,18 @@ struct ScrubCache::Impl {
                 }
                 retired_dirty_ = false;
             }
-            if (have_item) upload_texture(item);
+            if (have_item) {
+                upload_texture(item);
+                // Drop the source-side lease IMMEDIATELY after the FBO blit so
+                // the fill source's GlFrameCache pool can reclaim that texture.
+                // The local `item` would otherwise keep the lease alive across
+                // the next cmd_cv.wait, defeating flush()'s drain guarantee:
+                // when a fill thread close()s its source right after flush(),
+                // teardown() would see use_count>1 and leak the GL ID. (It's
+                // also why the post-fix multi-clip play log still showed
+                // "teardown leaked 1 pool" warnings.)
+                item.src_lease.reset();
+            }
             cleanup_retired();
             {
                 std::lock_guard<std::mutex> lk(cmd_mu);

@@ -243,6 +243,20 @@ public:
         return false;
     }
 
+    // True iff every lease in pool_ AND retired_ has use_count <= 1 — meaning
+    // nothing outside this cache still references any of those textures.
+    // Used by VideoTrack to decide when a retired source is safe to destroy
+    // without invalidating an in-flight preview frame held by the pump ring.
+    [[nodiscard]] bool all_leases_unique() const noexcept {
+        for (const auto& e : pool_) {
+            if (e.lease && e.lease.use_count() > 1) return false;
+        }
+        for (const auto& e : retired_) {
+            if (e.lease && e.lease.use_count() > 1) return false;
+        }
+        return true;
+    }
+
     void cleanup_retired() {
         auto it = retired_.begin();
         while (it != retired_.end()) {
@@ -344,20 +358,46 @@ public:
     void teardown() {
         if (!ctx_.ready()) return;
         ctx_.make_current();
+        // Defensive: only delete textures whose lease is purely owned by this
+        // cache (use_count <= 1). Anything still referenced externally — e.g.
+        // a CachedFrame sitting in a downstream pump ring — must NOT have its
+        // GL ID released, because glGenTextures would then immediately recycle
+        // the same ID and any subsequent capture would visually mutate the
+        // ring frame. (This is exactly the clip-boundary "black flash" we hit
+        // in ADR-0015 multi-clip play.) Externally-referenced textures leak
+        // here; in practice VideoTrack's retired_sources_ GC keeps the cache
+        // alive until those leases drop, so this branch is a belt-and-braces
+        // safety net rather than a hot path.
+        size_t in_use_pool = 0;
         for (auto& e : pool_) {
             if (e.lease && e.lease->tex) {
-                const uint32_t tex = e.lease->tex;
-                glDeleteTextures(1, &tex);
+                if (e.lease.use_count() <= 1) {
+                    const uint32_t tex = e.lease->tex;
+                    glDeleteTextures(1, &tex);
+                } else {
+                    ++in_use_pool;
+                }
             }
         }
         pool_.clear();
+        size_t in_use_retired = 0;
         for (auto& e : retired_) {
             if (e.lease && e.lease->tex) {
-                const uint32_t tex = e.lease->tex;
-                glDeleteTextures(1, &tex);
+                if (e.lease.use_count() <= 1) {
+                    const uint32_t tex = e.lease->tex;
+                    glDeleteTextures(1, &tex);
+                } else {
+                    ++in_use_retired;
+                }
             }
         }
         retired_.clear();
+        if (in_use_pool || in_use_retired) {
+            AVF_WARN(TAG,
+                     "GlFrameCache: teardown leaked %zu pool + %zu retired textures "
+                     "(still referenced externally)",
+                     in_use_pool, in_use_retired);
+        }
         if (fbo_)       glDeleteFramebuffers(1, &fbo_);
         quad_.teardown();
         if (program_)   glDeleteProgram(program_);
@@ -1129,6 +1169,11 @@ Result<void> VideoTrackSource::step_backward(CachedFrame& out) {
 ClockTime VideoTrackSource::duration() const noexcept { return impl_->duration; }
 
 const std::string& VideoTrackSource::name() const noexcept { return impl_->name; }
+
+bool VideoTrackSource::pool_leases_unique() const noexcept {
+    if (!impl_ || !impl_->gl) return true;
+    return impl_->gl->all_leases_unique();
+}
 
 }  // namespace android
 }  // namespace avf
