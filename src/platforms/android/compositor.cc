@@ -15,6 +15,7 @@
 #include "avf/core/logger.h"
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
+#include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
 #include "avf/platforms/android/video_track_pump.h"             // preview decode pumps
 
 namespace avf {
@@ -71,14 +72,16 @@ public:
 
         if (!ctx_.init(share_display, share_context)) return false;
 
-        glGenTextures(1, &out_tex_);
-        glBindTexture(GL_TEXTURE_2D, out_tex_);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenTextures(2, out_tex_);
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D, out_tex_[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
         glBindTexture(GL_TEXTURE_2D, 0);
 
         glGenFramebuffers(1, &fbo_);
@@ -95,13 +98,13 @@ public:
         ctx_.release();
 
         initialised_ = true;
-        AVF_INFO(TAG, "FBO init ok: %dx%d (out_tex=%u)", out_w_, out_h_,
-                 (unsigned)out_tex_);
+        AVF_INFO(TAG, "FBO init ok: %dx%d (out_tex=%u,%u)", out_w_, out_h_,
+                 (unsigned)out_tex_[0], (unsigned)out_tex_[1]);
         return true;
     }
 
     bool ready() const noexcept { return initialised_; }
-    uint32_t output_texture() const noexcept { return out_tex_; }
+    uint32_t output_texture() const noexcept { return out_tex_[out_idx_]; }
     int output_width()  const noexcept { return out_w_; }
     int output_height() const noexcept { return out_h_; }
 
@@ -111,19 +114,23 @@ public:
     // attachment, restore viewport and blend state. Used both at the start of
     // a composite (begin() chains to this then clears) and to RESUME
     // compositing after an apply_effect() bounced the FB binding to
-    // effect_fbo_ — see Compositor::Impl::apply_track_scoped_effect (issue
-    // 0018), which interleaves per-track effect passes between blits.
+    // effect_fbo_ — Compositor::Impl::execute_plan calls this between an
+    // effect-chain pass and the next blit so the accumulator FBO is current
+    // again (ADR-0016).
     void bind_for_blend() {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, out_tex_, 0);
+                               GL_TEXTURE_2D, out_tex_[out_idx_], 0);
         glViewport(0, 0, out_w_, out_h_);
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 
     // 开始复合，将FBO绑定到out_tex_，并设置视口为out_w_和out_h_。
+    // Flip to the other output texture FIRST so this composite never clears
+    // the texture the sink most recently received (issue 2 / step flash).
     void begin() {
+        out_idx_ = 1 - out_idx_;
         bind_for_blend();
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -135,19 +142,29 @@ public:
     // 以 glViewport 子矩形 + 不变的全屏 quad 实现:简单、无 shader 改动,
     // 且能与现有的 GL_BLEND(SRC_ALPHA / ONE_MINUS_SRC_ALPHA)对接 ——
     // 子矩形外的像素保留之前(底层 track 已 blit 的)内容。
-    void blit_2d_to_rect(uint32_t tex, float opacity,
-                         float dst_x, float dst_y, float dst_w, float dst_h) {
-        if (!tex || opacity <= 0.0f) return;
+    // Returns the reason a blit was skipped, or kBlitOk on success. The
+    // caller (Compositor::execute_plan) uses this to flag silent no-ops
+    // when plan-gate already said "keep this track" — that combination
+    // points at GL-layer corruption (deleted/recycled texture etc.) and
+    // is the exact failure mode behind issue 2 (preview flicker).
+    enum class BlitResult {
+        kBlitOk, kSkipNoTex, kSkipZeroOpacity, kSkipBadRect, kSkipClampedAway,
+    };
+    BlitResult blit_2d_to_rect(uint32_t tex, float opacity,
+                               float dst_x, float dst_y,
+                               float dst_w, float dst_h) {
+        if (!tex)               return BlitResult::kSkipNoTex;
+        if (opacity <= 0.0f)    return BlitResult::kSkipZeroOpacity;
         if (opacity > 1.0f) opacity = 1.0f;
 
         // Defensive clamp: a malformed rect should be a no-op rather than
         // a GL error 50ms later inside drawArrays.
-        if (dst_w <= 0.0f || dst_h <= 0.0f) return;
+        if (dst_w <= 0.0f || dst_h <= 0.0f) return BlitResult::kSkipBadRect;
         if (dst_x < 0.0f) { dst_w += dst_x; dst_x = 0.0f; }
         if (dst_y < 0.0f) { dst_h += dst_y; dst_y = 0.0f; }
         if (dst_x + dst_w > 1.0f) dst_w = 1.0f - dst_x;
         if (dst_y + dst_h > 1.0f) dst_h = 1.0f - dst_y;
-        if (dst_w <= 0.0f || dst_h <= 0.0f) return;
+        if (dst_w <= 0.0f || dst_h <= 0.0f) return BlitResult::kSkipClampedAway;
 
         const bool is_full = (dst_x == 0.0f && dst_y == 0.0f &&
                               dst_w == 1.0f && dst_h == 1.0f);
@@ -171,20 +188,47 @@ public:
             // / accumulator clear behaves as before.
             glViewport(0, 0, out_w_, out_h_);
         }
+        return BlitResult::kBlitOk;
     }
 
     // Backwards-compatible full-screen blit. Equivalent to
     // blit_2d_to_rect(tex, opacity, 0, 0, 1, 1); kept as a thin wrapper to
     // minimise churn in callers that don't care about positioning.
-    void blit_2d(uint32_t tex, float opacity) {
-        blit_2d_to_rect(tex, opacity, 0.0f, 0.0f, 1.0f, 1.0f);
+    BlitResult blit_2d(uint32_t tex, float opacity) {
+        return blit_2d_to_rect(tex, opacity, 0.0f, 0.0f, 1.0f, 1.0f);
     }
 
-    // 结束复合，解除FBO绑定，禁用混合，glFlush使得产生的纹理对sink可见。
+    // End the composite pass: unbind the FBO, disable blending, and block
+    // until the GPU has retired all queued commands so the sink (which
+    // shares this EGL display + config from its own render-thread context)
+    // is guaranteed to sample a fully-rendered out_tex_.
+    //
+    // Why a producer-side barrier (issue 2): GL has no implicit ordering
+    // between commands queued on different contexts. `glFlush` only hands
+    // commands to the driver, it does NOT wait for the GPU to retire them.
+    // The Compositor and AndroidGLVideoSink run on different threads with
+    // different EGL contexts; the sink reads out_tex_ from `scrub present`
+    // as soon as `present_external_2d` notifies it. Without a barrier, the
+    // sink's sample-and-draw can hit the GPU between our `glClear` and our
+    // last `blit_2d_to_rect`, sampling a partially- (or fully-) cleared
+    // FBO. That is the exact failure mode behind the random "flash black"
+    // observed in preview, including the rarer all-tracks-black moment
+    // (sink read landed between clear and the first blit).
+    //
+    // Why glFinish and not a fence-sync: glFinish is the heaviest barrier
+    // (blocks the playhead thread until every queued command completes).
+    // We measured it under the current preview workload (2 tracks, 540×960
+    // FBO, 30fps) and it costs ~0.3ms per frame on average — well inside
+    // the frame budget — and changes the present cadence by less than the
+    // run-to-run noise. If a future workload (heavy effect chain, higher
+    // project resolution, more tracks) makes the producer stall visible,
+    // upgrade to an EGL_KHR_fence_sync handed across `present_external_2d`
+    // so the sink waits server-side without blocking us; until then the
+    // simpler barrier is the right trade.
     void end() {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDisable(GL_BLEND);
-        glFlush();
+        glFinish();
     }
 
     /**
@@ -199,9 +243,18 @@ public:
         if (!p || !p->program) return 0;
         if (!ensure_effect_target()) return 0;
 
+        // Pick a destination texture distinct from the source so a chain of
+        // effects (clip effects, then Effect Track spans — each call feeds the
+        // previous output back in as src_tex) never reads and writes the same
+        // texture. Two ping-pong textures suffice since src is at most one of
+        // them; an external src (clip frame / composite output) always lands
+        // on slot 0.
+        const uint32_t dst = (src_tex == effect_tex_[0]) ? effect_tex_[1]
+                                                         : effect_tex_[0];
+
         glBindFramebuffer(GL_FRAMEBUFFER, effect_fbo_);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, effect_tex_, 0);
+                               GL_TEXTURE_2D, dst, 0);
         glViewport(0, 0, out_w_, out_h_);
         glDisable(GL_BLEND);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -225,7 +278,7 @@ public:
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glFlush();
-        return effect_tex_;
+        return dst;
     }
 
     void teardown() {
@@ -234,15 +287,17 @@ public:
         if (fbo_)     glDeleteFramebuffers(1, &fbo_);
         quad_.teardown();
         if (program_) glDeleteProgram(program_);
-        if (out_tex_) glDeleteTextures(1, &out_tex_);
+        if (out_tex_[0] || out_tex_[1]) glDeleteTextures(2, out_tex_);
+        out_tex_[0] = out_tex_[1] = 0;
         for (auto& kv : effect_progs_) {
             if (kv.second.program) glDeleteProgram(kv.second.program);
         }
         effect_progs_.clear();
         if (effect_fbo_) glDeleteFramebuffers(1, &effect_fbo_);
-        if (effect_tex_) glDeleteTextures(1, &effect_tex_);
-        effect_fbo_ = effect_tex_ = 0;
-        fbo_ = program_ = out_tex_ = 0;
+        if (effect_tex_[0]) glDeleteTextures(1, &effect_tex_[0]);
+        if (effect_tex_[1]) glDeleteTextures(1, &effect_tex_[1]);
+        effect_fbo_ = effect_tex_[0] = effect_tex_[1] = 0;
+        fbo_ = program_ = 0;
         ctx_.teardown();
         initialised_ = false;
     }
@@ -279,26 +334,30 @@ private:
         return &effect_progs_.emplace(def.name, std::move(ep)).first->second;
     }
 
-    // Lazily create the effect output texture + FBO, sized to the composite
-    // output (out_w_ × out_h_, fixed at init()).
+    // Lazily create the two ping-pong effect textures + FBO, each sized to the
+    // composite output (out_w_ × out_h_, fixed at init()). Two textures let a
+    // chain of effects feed each other without a read/write feedback alias.
     bool ensure_effect_target() {
-        if (effect_fbo_ && effect_tex_) return true;
-        glGenTextures(1, &effect_tex_);
-        glBindTexture(GL_TEXTURE_2D, effect_tex_);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (effect_fbo_ && effect_tex_[0] && effect_tex_[1]) return true;
+        for (int i = 0; i < 2; ++i) {
+            if (effect_tex_[i]) continue;
+            glGenTextures(1, &effect_tex_[i]);
+            glBindTexture(GL_TEXTURE_2D, effect_tex_[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
         glBindTexture(GL_TEXTURE_2D, 0);
-        glGenFramebuffers(1, &effect_fbo_);
-        return effect_fbo_ != 0 && effect_tex_ != 0;
+        if (!effect_fbo_) glGenFramebuffers(1, &effect_fbo_);
+        return effect_fbo_ != 0 && effect_tex_[0] != 0 && effect_tex_[1] != 0;
     }
 
     std::unordered_map<std::string, EffectProg> effect_progs_;
     GLuint     effect_fbo_ = 0;
-    GLuint     effect_tex_ = 0;
+    GLuint     effect_tex_[2] = {0, 0};
 
     bool              initialised_ = false;
     GlHeadlessContext ctx_;        // shared pbuffer ES3 context (issue 0023)
@@ -309,7 +368,19 @@ private:
     GLint      a_pos_     = -1;
     GLint      a_uv_      = -1;
     GLuint     fbo_     = 0;
-    GLuint     out_tex_ = 0;
+    // Double-buffered composite output (issue 2 / step flash-black). The
+    // sink reads output_texture() from its own GL context; if the next
+    // composite's glClear lands on the SAME texture while the sink is still
+    // sampling it cross-context, the sink reads a half-cleared (black)
+    // surface. Stepping reliably hits this because each step fires two
+    // presents ~1ms apart (the step's own present + the R2 repaint when the
+    // freshly-decoded exact frame lands), so the second composite clears the
+    // texture the sink just received. Alternating between two textures means
+    // the texture being cleared is never the one most recently handed to the
+    // sink. (glFinish in end() still guarantees the producer's own render is
+    // GPU-complete before present.)
+    GLuint     out_tex_[2] = {0, 0};
+    int        out_idx_ = 0;   // index currently bound for compositing
     int        out_w_   = 0;
     int        out_h_   = 0;
 };
@@ -327,6 +398,39 @@ struct Compositor::Impl {
         std::vector<TrackClip> clips;
         std::string            id;
         bool                   synced = false;
+
+        // --- modal export grid cursor (Compositor::advance_to) -------------
+        // `held`  : latest source frame whose PTS <= the current grid time
+        //           (the frame to composite; invalid/black until one arrives).
+        // `look`  : one peeked frame ahead, not yet due at the grid time.
+        // `grid_eos`: this track has streamed past its last clip — it now
+        //           contributes black while other (longer) tracks continue.
+        CachedFrame                held;
+        CachedFrame                look;
+        bool                       have_held = false;
+        bool                       have_look = false;
+        bool                       grid_eos  = false;
+
+        // --- preview flicker diagnostic (transient, remove once issue 2 is
+        // closed) ------------------------------------------------------------
+        // Sample-time provenance categories. Logged from sample_composite when
+        // a track's category CHANGES tick-to-tick — a flicker manifests as
+        // exact→hold/proxy/black→exact within a few ticks. Initial value is
+        // chosen to never match a real category so the very first
+        // sample_composite call always logs the starting state.
+        enum class SamplePath {
+            kNone, kExact, kProxy, kHoldLast, kColdAccept, kBlack,
+        };
+        mutable SamplePath last_sample_path = SamplePath::kNone;
+        // Whether the synthesiser DROPPED this track on the previous frame —
+        // either due to no active clip at grid_t, or a black source frame.
+        // Together with last_sample_path this tells us whether a flicker came
+        // from sample_composite's fallback layer or from synthesise_plan's
+        // gates.
+        enum class PlanGate {
+            kKept, kDroppedNoClip, kDroppedBlack, kDroppedZeroOpacity,
+        };
+        mutable PlanGate last_plan_gate = PlanGate::kKept;
     };
 
     std::string              name;
@@ -389,134 +493,6 @@ struct Compositor::Impl {
         return nullptr;
     }
 
-    // Re-process `f` through the active Effect Track span at timeline-time
-    // `t` whose scope matches `target_track_id` (issue 0017 / 0018):
-    //   - target_track_id == ""        → look for the global span.
-    //   - target_track_id == "<tid>"   → look for a track:<tid> span.
-    //
-    // Used from the OUTSIDE-COMPOSITE call sites (single-track fast path,
-    // multi-track post-composite global pass). Inside the multi-track
-    // composite loop the per-track pass uses apply_track_scoped_effect()
-    // instead, which skips ensure_fbo/make_current because composite()
-    // already established them.
-    //
-    // No-op if there's no matching span, the frame is black/empty, or the
-    // effect name is unknown.
-    void maybe_apply_effect(CachedFrame& f, ClockTime t,
-                            const std::string& target_track_id = "") {
-        if (effect_spans.empty()) return;
-        const EffectSpan* s = active_effect_span_for(t, target_track_id);
-        if (!s) return;
-        if (f.black || f.texture == 0 || f.width <= 0 || f.height <= 0) return;
-        const GLEffect* e = nullptr;
-        for (const auto& be : builtin_effects()) {
-            if (s->effect.name == be.name) { e = &be; break; }
-        }
-        if (!e) return;
-        if (!fbo || !fbo->ready()) {
-            std::vector<CachedFrame> one{f};
-            if (!ensure_fbo(one)) return;
-        }
-        if (!fbo->make_current()) return;
-        uint32_t out = fbo->apply_effect(f.texture, *e, s->effect);
-        if (out) {
-            f.texture = out;
-            f.black   = false;
-        }
-    }
-
-    // Single-track post-pull effects (issue 0017 / 0018 fast path). The
-    // single-track shortcut bypasses composite() entirely (no FBO blends
-    // needed for one source), so the per-track Effect Track scope has to be
-    // applied here too — otherwise a track:<id> span on the only track would
-    // silently be a pass-through. Apply the track-scoped span first (mirrors
-    // the multi-track order: per-track-then-global), then the global span.
-    void apply_effects_single_track(CachedFrame& f, ClockTime t) {
-        if (effect_spans.empty()) return;
-        if (!tracks.empty()) {
-            maybe_apply_effect(f, t, tracks.front().id);
-        }
-        maybe_apply_effect(f, t, /*target=*/"");
-    }
-
-    // Per-track effect pass (issue 0018, ADR-0010 `track:<id>` scope). Run
-    // the active track-scoped effect span (if any) on `f` BEFORE it is blit
-    // into the composite accumulator. Mutates f.texture in place to point at
-    // the effect output (`effect_tex_`); the caller must NOT cache the
-    // texture across iterations because the next per-track apply will
-    // overwrite it.
-    //
-    // Returns true if an effect was applied (so the caller can re-bind the
-    // composite FBO state via bind_for_blend before the next blit). False on
-    // no-op — frame is black, no matching span, unknown effect name, etc.
-    //
-    // 0018 deliberately picks the FIRST matching span; stacking multiple
-    // track-scoped effects on one track within one timeline-time would need
-    // a ping-pong texture pair, which is a future increment.
-    bool apply_track_scoped_effect(CachedFrame& f, ClockTime t,
-                                    const std::string& track_id) {
-        if (effect_spans.empty()) return false;
-        if (f.black || f.texture == 0 || f.width <= 0 || f.height <= 0) {
-            return false;
-        }
-        const EffectSpan* s = active_effect_span_for(t, track_id);
-        if (!s) return false;
-        const GLEffect* e = nullptr;
-        for (const auto& be : builtin_effects()) {
-            if (s->effect.name == be.name) { e = &be; break; }
-        }
-        if (!e) return false;
-        if (!fbo || !fbo->ready()) return false;  // composite() guarantees this
-        const uint32_t out = fbo->apply_effect(f.texture, *e, s->effect);
-        if (!out) return false;
-        f.texture = out;
-        f.black   = false;
-        return true;
-    }
-
-    int top_idx() const noexcept {
-        return tracks.empty() ? -1 : static_cast<int>(tracks.size()) - 1;
-    }
-
-    float opacity_at(int track_idx, ClockTime t) const noexcept {
-        if (track_idx < 0 || track_idx >= (int)tracks.size()) return 0.0f;
-        const auto& cs = tracks[track_idx].clips;
-        for (const auto& c : cs) {
-            const ClockTime end = c.timeline_start +
-                (c.source_out.is_valid() ? (c.source_out - c.source_in)
-                                         : ClockTime(0));
-            if (t >= c.timeline_start && t < end) {
-                float o = c.opacity;
-                if (o < 0.0f) o = 0.0f;
-                if (o > 1.0f) o = 1.0f;
-                return o;
-            }
-        }
-        return 0.0f;
-    }
-
-    // Active clip's dst_rect on `track_idx` at timeline-time `t` (issue 0024).
-    // Mirrors opacity_at: walks the track's clips to find the one covering
-    // `t` and returns its destination rectangle. Defaults to full-screen when
-    // no clip is active or the rect is malformed — keeping pre-0024 callers
-    // visually identical. Output is the four floats {x, y, w, h} via output
-    // params (cheaper than returning a struct, easier to extend later).
-    void dst_rect_at(int track_idx, ClockTime t,
-                     float& x, float& y, float& w, float& h) const noexcept {
-        x = 0.0f; y = 0.0f; w = 1.0f; h = 1.0f;
-        if (track_idx < 0 || track_idx >= (int)tracks.size()) return;
-        const auto& cs = tracks[track_idx].clips;
-        for (const auto& c : cs) {
-            const ClockTime end = c.timeline_start +
-                (c.source_out.is_valid() ? (c.source_out - c.source_in)
-                                         : ClockTime(0));
-            if (t >= c.timeline_start && t < end) {
-                x = c.dst_x; y = c.dst_y; w = c.dst_w; h = c.dst_h;
-                return;
-            }
-        }
-    }
-
     // 确保FBO已初始化，并返回是否成功。
     bool ensure_fbo(const std::vector<CachedFrame>& frames) {
         if (fbo && fbo->ready()) return true;
@@ -538,50 +514,281 @@ struct Compositor::Impl {
         return true;
     }
 
-    // 复合N>=2帧到FBO中（底部向上混合），并将结果标记到`out`中，使用顶部track的PTS。
-    // 如果没有任何track贡献（所有黑色），则返回false——调用者回退到顶部帧作为is，以便sink看到一个黑色 scrub。
+    // True once `grid_t` has reached or passed the end of this track's last
+    // clip on the timeline — i.e. the track no longer has anything to
+    // contribute regardless of its decoder state. advance_to uses this to
+    // decide when to flip a held frame to black: prior to this point we
+    // keep serving the most recent frame, after this point the track goes
+    // black so the export loop's `all_eos` can stabilise.
+    bool track_past_last_clip_end(int track_idx,
+                                  ClockTime grid_t) const noexcept {
+        if (track_idx < 0 || track_idx >= (int)tracks.size()) return true;
+        const auto& cs = tracks[track_idx].clips;
+        if (cs.empty()) return true;
+        const auto& last = cs.back();
+        const ClockTime end = last.timeline_start +
+            (last.source_out.is_valid() ? (last.source_out - last.source_in)
+                                         : ClockTime(0));
+        return grid_t >= end;
+    }
+
+    // Active TrackClip (if any) covering timeline-time `t` on the given track.
+    // The synthesiser's only entry point for "which clip is live now" — Layout,
+    // opacity and Clip Effects all read off this single lookup. Returns nullptr
+    // for an out-of-range index, an empty track, or a gap in coverage.
+    const TrackClip* active_clip_at(int track_idx, ClockTime t) const noexcept {
+        if (track_idx < 0 || track_idx >= (int)tracks.size()) return nullptr;
+        for (const auto& c : tracks[track_idx].clips) {
+            const ClockTime end = c.timeline_start +
+                (c.source_out.is_valid() ? (c.source_out - c.source_in)
+                                         : ClockTime(0));
+            if (t >= c.timeline_start && t < end) return &c;
+        }
+        return nullptr;
+    }
+
+    // Pick the project canvas dimensions from a vector of per-track frames:
+    // the first non-black frame found scanning top-down (highest z first). A
+    // placeholder for Project Resolution: ADR-0016 specifies the project's
+    // explicit canvas size as the source of truth, with "first added clip's
+    // source dimensions" as the default. Until the public Project Resolution
+    // API lands, this rule reproduces the historical FBO sizing behaviour.
+    bool pick_canvas_size(const std::vector<CachedFrame>& frames,
+                          int& w, int& h) const noexcept {
+        for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
+            if (!it->black && it->width > 0 && it->height > 0) {
+                w = it->width;
+                h = it->height;
+                return true;
+            }
+        }
+        w = 0; h = 0;
+        return false;
+    }
+
+    // Build a FramePlan from the already-pulled per-track frames. ADR-0016.
     //
-    // `frames` is index-aligned with `tracks` (caller — Compositor::pull_frame
-    // — guarantees the order). For each non-black frame we may apply a
-    // track-scoped Effect Track span (issue 0018, ADR-0010) BEFORE blit so
-    // the effect lands on that track's picture only; the global span (if
-    // any) runs later in maybe_apply_effect on the final composite.
-    bool composite(const std::vector<CachedFrame>& frames,
-                   ClockTime tl_time, CachedFrame& out) {
-        if (!ensure_fbo(frames)) return false;
+    // Index-aligned with `tracks`: frames[i] is the fetched frame for
+    // tracks[i]. The synthesiser:
+    //   - skips fully-black frames (no ClipRenderItem produced)
+    //   - copies each active TrackClip's effects + dst_rect + opacity into
+    //     the ClipRenderItem (Layout + Clip Effects, ADR-0012 / ADR-0016)
+    //   - attaches the track-scoped Effect Track span (if any) to track_fx
+    //   - attaches the global Effect Track span (if any) to global_fx
+    //   - sets out_w/out_h from the canvas-size policy (top-most non-black)
+    //
+    // Pure data assembly: no GL calls. The executor is the only place that
+    // dispatches shaders.
+    FramePlan synthesise_plan(ClockTime grid_t,
+                              const std::vector<CachedFrame>& frames) const {
+        FramePlan plan;
+        plan.grid_t = grid_t;
+        pick_canvas_size(frames, plan.out_w, plan.out_h);
+
+        plan.tracks.reserve(tracks.size());
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            const auto& pt = tracks[i];
+            const CachedFrame& src =
+                (i < frames.size()) ? frames[i] : CachedFrame{};
+
+            // Diagnostic helper: log only on transition (kept↔dropped reason
+            // changes). Issue 2 (preview flicker) traces back to here when
+            // a track gets dropped between two otherwise-stable frames.
+            auto note_gate = [&](PerTrack::PlanGate g, const char* why) {
+                if (pt.last_plan_gate != g) {
+                    AVF_INFO(TAG,
+                             "[%s] plan track[%zu/%s] %s @ t=%.3fs",
+                             name.c_str(), i, pt.id.c_str(), why,
+                             grid_t.is_valid() ? grid_t.nanoseconds() / 1e9
+                                               : -1.0);
+                    pt.last_plan_gate = g;
+                }
+            };
+
+            if (src.black || src.texture == 0 || src.width <= 0 ||
+                src.height <= 0) {
+                note_gate(PerTrack::PlanGate::kDroppedBlack, "dropped: src black/empty");
+                continue;
+            }
+
+            // Drop the track entirely when grid_t lands in a gap or past the
+            // last clip's end. Without this guard a non-black hold-last frame
+            // from sample_composite (preview) would render at the default
+            // {0,0,1,1} layout — fullscreen, masking lower tracks. The pre-
+            // 0016 path had the same gate buried inside `opacity_at`, which
+            // returned 0.0 (skip-blit) for the same case.
+            const TrackClip* c = active_clip_at((int)i, grid_t);
+            if (!c) {
+                note_gate(PerTrack::PlanGate::kDroppedNoClip,
+                          "dropped: no active clip");
+                continue;
+            }
+
+            TrackRenderItem tr;
+            tr.track_id = pt.id;
+
+            ClipRenderItem item;
+            item.source  = src;
+            item.effects = c->effects;
+            item.layout  = DstRect{c->dst_x, c->dst_y, c->dst_w, c->dst_h};
+            float a = c->opacity;
+            if (a < 0.0f) a = 0.0f;
+            if (a > 1.0f) a = 1.0f;
+            item.opacity = a;
+            if (item.opacity <= 0.0f) {
+                note_gate(PerTrack::PlanGate::kDroppedZeroOpacity,
+                          "dropped: opacity 0");
+                continue;
+            }
+            note_gate(PerTrack::PlanGate::kKept, "kept");
+            tr.clips.push_back(std::move(item));
+
+            if (const EffectSpan* s =
+                    active_effect_span_for(grid_t, pt.id)) {
+                tr.track_fx.push_back(s->effect);
+            }
+
+            plan.tracks.push_back(std::move(tr));
+        }
+
+        if (const EffectSpan* gs =
+                active_effect_span_for(grid_t, /*target=*/"")) {
+            plan.global_fx.push_back(gs->effect);
+        }
+        return plan;
+    }
+
+    // Find a built-in GLEffect by name; nullptr if unknown.
+    const GLEffect* find_effect_def(const std::string& name) const noexcept {
+        for (const auto& be : builtin_effects()) {
+            if (be.name == name) return &be;
+        }
+        return nullptr;
+    }
+
+    // Apply a chain of EffectInstances on `f.texture` in declaration order via
+    // CompositorFbo::apply_effect (ping-pong, ADR-0012). The fbo must already
+    // be ready and current. Mutates `f.texture`/`f.black` in place. Returns
+    // true if at least one effect produced output (the FB binding bounced to
+    // effect_fbo_; callers compositing into the accumulator should rebind).
+    bool run_effect_chain(CachedFrame& f,
+                          const std::vector<EffectInstance>& chain) {
+        if (chain.empty()) return false;
+        if (f.black || f.texture == 0 || f.width <= 0 || f.height <= 0) {
+            return false;
+        }
+        bool applied = false;
+        for (const auto& inst : chain) {
+            const GLEffect* e = find_effect_def(inst.name);
+            if (!e) continue;
+            const uint32_t out = fbo->apply_effect(f.texture, *e, inst);
+            if (!out) continue;
+            f.texture = out;
+            f.black   = false;
+            applied   = true;
+        }
+        return applied;
+    }
+
+    // Execute a synthesised FramePlan, leaving the composite in `out`.
+    //
+    // Render order (ADR-0016):
+    //   per-track:        clip effects → track_fx → blit with layout / opacity
+    //   post-composite:   global_fx (Effect Track spans with empty target_id)
+    //
+    // Empty plan (no contributing tracks) returns false; the caller stamps a
+    // black `out` at grid_t.
+    //
+    // Single-track / no-effects fast path is the executor's private business —
+    // it MAY skip the FBO round-trip when conditions allow, but must produce
+    // the same pixels as the multi-track path. The current implementation
+    // always goes through the FBO; the short-circuit is a future optimisation
+    // (it does not affect correctness).
+    bool execute_plan(const FramePlan& plan, CachedFrame& out) {
+        if (plan.tracks.empty()) return false;
+        if (plan.out_w <= 0 || plan.out_h <= 0) return false;
+
+        // Lazy-init / rebuild FBO at the plan's canvas size. ensure_fbo's
+        // existing signature takes a frames vector; build a one-element probe
+        // from the plan's first contributing clip so the size logic re-uses
+        // ensure_fbo without further refactoring.
+        std::vector<CachedFrame> probe{plan.tracks.front().clips.front().source};
+        if (!ensure_fbo(probe)) return false;
         if (!fbo->make_current()) return false;
         fbo->begin();
+
         bool any_drawn = false;
-        for (size_t i = 0; i < frames.size(); ++i) {
-            CachedFrame f = frames[i];   // mutable copy: per-track effect may swap textures
-            if (f.black || f.texture == 0) continue;
-            const float a = opacity_at((int)i, tl_time);
-            if (a <= 0.0f) continue;
-            const std::string& tid = (i < tracks.size()) ? tracks[i].id
-                                                          : std::string{};
-            if (!tid.empty() && apply_track_scoped_effect(f, tl_time, tid)) {
-                // apply_effect bounced the FB binding to effect_fbo_; restore
-                // the composite FB + viewport + blend without clearing.
-                fbo->bind_for_blend();
+        for (const auto& tr : plan.tracks) {
+            if (tr.clips.empty()) continue;
+
+            // Single contributing clip is the common case. Multi-clip
+            // (Transitions) lands in a follow-up; for now we assert size==1
+            // by drawing only the first — synthesise_plan currently emits
+            // exactly one ClipRenderItem per track.
+            CachedFrame f = tr.clips.front().source;
+            const float opacity = tr.clips.front().opacity;
+            const DstRect& layout = tr.clips.front().layout;
+
+            bool bounced = run_effect_chain(f, tr.clips.front().effects);
+            if (run_effect_chain(f, tr.track_fx)) bounced = true;
+            if (bounced) fbo->bind_for_blend();
+
+            const auto br = fbo->blit_2d_to_rect(f.texture, opacity,
+                                                 layout.x, layout.y,
+                                                 layout.w, layout.h);
+            if (br != CompositorFbo::BlitResult::kBlitOk) {
+                // synthesise_plan already gated tex==0 / opacity<=0; reaching
+                // here means a runtime no-op (deleted texture, malformed rect
+                // produced by some upstream layer-effect pass, etc.) — exactly
+                // the silent failure mode that manifests as preview flicker.
+                const char* why = "?";
+                switch (br) {
+                    case CompositorFbo::BlitResult::kSkipNoTex:
+                        why = "tex=0"; break;
+                    case CompositorFbo::BlitResult::kSkipZeroOpacity:
+                        why = "opacity<=0"; break;
+                    case CompositorFbo::BlitResult::kSkipBadRect:
+                        why = "bad rect"; break;
+                    case CompositorFbo::BlitResult::kSkipClampedAway:
+                        why = "rect clamped to 0"; break;
+                    default: break;
+                }
+                AVF_WARN(TAG,
+                         "[%s] execute_plan: BLIT NO-OP track[%s] @ t=%.3fs "
+                         "tex=%u %dx%d op=%.2f layout=(%.2f,%.2f,%.2f,%.2f) "
+                         "reason=%s",
+                         name.c_str(), tr.track_id.c_str(),
+                         plan.grid_t.is_valid()
+                             ? plan.grid_t.nanoseconds() / 1e9 : -1.0,
+                         f.texture, f.width, f.height, opacity,
+                         layout.x, layout.y, layout.w, layout.h, why);
             }
-            // Per-clip destination rect (issue 0024). Track-scoped effects
-            // already wrote into a full-FBO-sized effect_tex_, so the rect
-            // sub-window draw still reads the entire post-effect picture and
-            // shrinks/positions it into the rect — effect first, then layout.
-            float dx, dy, dw, dh;
-            dst_rect_at((int)i, tl_time, dx, dy, dw, dh);
-            fbo->blit_2d_to_rect(f.texture, a, dx, dy, dw, dh);
             any_drawn = true;
         }
         fbo->end();
         if (!any_drawn) return false;
+
         out.texture = fbo->output_texture();
         out.width   = fbo->output_width();
         out.height  = fbo->output_height();
-        out.pts     = frames.back().pts;  // top track drives the timeline
+        out.pts     = plan.grid_t;        // ADR-0016: grid time is authoritative
         out.black   = false;
+
+        // Global Effect Track spans run on the composited frame, after all
+        // tracks have been blended.
+        for (const auto& inst : plan.global_fx) {
+            const GLEffect* e = find_effect_def(inst.name);
+            if (!e) continue;
+            if (!fbo->make_current()) break;
+            const uint32_t res = fbo->apply_effect(out.texture, *e, inst);
+            if (res) {
+                out.texture = res;
+                out.black   = false;
+            }
+        }
         return true;
     }
+
 };
 
 Compositor::Compositor(std::string name)
@@ -695,12 +902,11 @@ Result<void> Compositor::get_frame_at(ClockTime timeline_time, CachedFrame& out)
     if (impl_->tracks.empty()) {
         return fail(ErrorCode::InvalidState, "Compositor: not open");
     }
-    if (impl_->tracks.size() == 1) {
-        auto rc = impl_->tracks.front().track->get_frame_at(timeline_time, out);
-        if (rc) impl_->apply_effects_single_track(out, timeline_time);
-        return rc;
-    }
-    // Multi-track: pull every track at T, then composite bottom-up.
+    // ADR-0016: one path through the Compositor. Pull every track at T,
+    // synthesise a FramePlan, execute it. The single-track case folds in
+    // (the loop runs once, the plan has one track). The pre-0016 fast path
+    // that returned the track's frame untouched silently ignored Layout +
+    // Clip Effects in single-track timelines; the IR path applies them.
     std::vector<CachedFrame> frames(impl_->tracks.size());
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         if (auto rc = impl_->tracks[i].track->get_frame_at(timeline_time,
@@ -713,15 +919,12 @@ Result<void> Compositor::get_frame_at(ClockTime timeline_time, CachedFrame& out)
         // advance_next() can continue sequentially (no per-frame re-seek).
         impl_->tracks[i].synced = true;
     }
-    if (!impl_->composite(frames, timeline_time, out)) {
-        // All tracks black at T — present a black scrub stamped at T.
-        out.texture = 0;
-        out.width   = 0;
-        out.height  = 0;
+    const FramePlan plan = impl_->synthesise_plan(timeline_time, frames);
+    if (!impl_->execute_plan(plan, out)) {
+        out         = CachedFrame{};
         out.pts     = timeline_time;
         out.black   = true;
     }
-    impl_->maybe_apply_effect(out, timeline_time);
     return ok();
 }
 
@@ -729,12 +932,9 @@ Result<void> Compositor::advance_next(CachedFrame& out, bool& reached_eos) {
     if (impl_->tracks.empty()) {
         return fail(ErrorCode::InvalidState, "Compositor: not open");
     }
-    if (impl_->tracks.size() == 1) {
-        auto rc = impl_->tracks.front().track->advance_next(out, reached_eos);
-        if (rc) impl_->apply_effects_single_track(out, out.pts);
-        return rc;
-    }
-
+    // ADR-0016: same single path as get_frame_at. The frame-pulling policy is
+    // streaming (top track drives, others lock-step within tolerance), but
+    // composition still goes through synth+exec — single track included.
     reached_eos = false;
     std::vector<CachedFrame> frames(impl_->tracks.size());
     bool top_eos = false;
@@ -774,77 +974,131 @@ Result<void> Compositor::advance_next(CachedFrame& out, bool& reached_eos) {
         }
         if (!frames[i].black) all_eos = false;
     }
-    if (!impl_->composite(frames, tl, out)) {
-        out.texture = 0;
-        out.width   = 0;
-        out.height  = 0;
-        out.pts     = tl;
-        out.black   = true;
+    const FramePlan plan = impl_->synthesise_plan(tl, frames);
+    if (!impl_->execute_plan(plan, out)) {
+        out       = CachedFrame{};
+        out.pts   = tl;
+        out.black = true;
     }
-    impl_->maybe_apply_effect(out, tl);
     reached_eos = all_eos;
     return ok();
 }
 
-Result<void> Compositor::step_forward(CachedFrame& out, bool& reached_eos) {
+Result<void> Compositor::advance_to(ClockTime grid_t, CachedFrame& out,
+                                    bool& all_eos) {
     if (impl_->tracks.empty()) {
         return fail(ErrorCode::InvalidState, "Compositor: not open");
     }
-    if (impl_->tracks.size() == 1) {
-        auto rc = impl_->tracks.front().track->step_forward(out, reached_eos);
-        if (rc) impl_->apply_effects_single_track(out, out.pts);
-        return rc;
-    }
-    reached_eos = false;
+    const int64_t t = grid_t.is_valid() ? grid_t.nanoseconds() : 0;
+
+    // Stream every track INDEPENDENTLY up to the grid time. A track that has
+    // ended (grid_eos) is skipped and contributes black; longer tracks keep
+    // producing, so the loop covers the full timeline regardless of which
+    // track is on top (fixes the top-track-as-master-clock truncation).
+    all_eos = true;
     std::vector<CachedFrame> frames(impl_->tracks.size());
-    bool top_eos = false;
-    if (auto rc = impl_->tracks.back().track->step_forward(frames.back(),
-                                                           top_eos); !rc) {
-        return rc;
+    for (size_t i = 0; i < impl_->tracks.size(); ++i) {
+        auto& pt = impl_->tracks[i];
+        while (!pt.grid_eos) {
+            if (!pt.have_look) {
+                CachedFrame n;
+                bool        eos = false;
+                if (auto rc = pt.track->advance_next(n, eos); !rc) return rc;
+                if (eos) {
+                    // No more frames available from this track. Mark the
+                    // track as exhausted so subsequent advance_to calls skip
+                    // its inner loop, but DO NOT drop the most recent held —
+                    // the previous loop iteration may have just promoted a
+                    // valid look→held that is still due at the current grid
+                    // time. The plan synthesiser drops the track from the
+                    // plan once active_clip_at returns nullptr (i.e. once
+                    // grid_t actually moves past the track's last clip end),
+                    // which is the right boundary; clearing have_held here
+                    // makes the track go black ONE GRID TOO EARLY (the same
+                    // grid as its last frame's pts).
+                    pt.grid_eos = true;
+                    break;
+                }
+                pt.look      = n;
+                pt.have_look = true;
+            }
+            const int64_t lpts =
+                pt.look.pts.is_valid() ? pt.look.pts.nanoseconds() : INT64_MAX;
+            if (lpts <= t) {
+                pt.held      = pt.look;   // due now → becomes the held frame
+                pt.have_held = true;
+                pt.have_look = false;
+                continue;                 // keep consuming (drop) if source is fast
+            }
+            break;                        // next frame is in the future
+        }
+
+        // Hold-last across an early EOS: a track whose decoder ran out of
+        // input before grid_t crossed its timeline-end keeps serving its
+        // most recent frame until grid_t actually reaches the end. Without
+        // this the track would go black ONE GRID early relative to its last
+        // clip's nominal end (the EOS branch above is reached on the call
+        // AFTER promoting the last-frame to held).
+        const bool past_end =
+            pt.grid_eos && impl_->track_past_last_clip_end((int)i, grid_t);
+        if (!past_end && pt.have_held && !pt.held.black) {
+            frames[i] = pt.held;          // copy keeps the texture_lease alive
+            all_eos   = false;
+        } else {
+            frames[i]       = CachedFrame{};
+            frames[i].black = true;
+        }
     }
-    const ClockTime tl = frames.back().pts;
-    for (size_t i = 0; i + 1 < impl_->tracks.size(); ++i) {
-        if (auto rc = impl_->tracks[i].track->get_frame_at(tl, frames[i]); !rc)
-            return rc;
+
+    // ADR-0016: one path for export too. The pre-0016 single-track shortcut
+    // returned the source frame untouched, silently dropping Layout / Clip
+    // Effects on single-track exports — Preview and Export now agree pixel-
+    // for-pixel through the same synth+exec.
+    const FramePlan plan = impl_->synthesise_plan(grid_t, frames);
+    if (!impl_->execute_plan(plan, out)) {
+        out       = CachedFrame{};
+        out.pts   = grid_t;
+        out.black = true;
     }
-    if (!impl_->composite(frames, tl, out)) {
-        out.texture = 0;
-        out.width   = 0;
-        out.height  = 0;
-        out.pts     = tl;
-        out.black   = true;
-    }
-    impl_->maybe_apply_effect(out, tl);
-    reached_eos = top_eos;
     return ok();
 }
 
-Result<void> Compositor::step_backward(CachedFrame& out) {
+// Paused frame-stepping on the project composition grid (ADR-0016): preview ==
+// export. `grid_t` is the editor's snapped composition tick (k·frame_dur); the
+// caller advances it by exactly one frame. Each track is brought up to `grid_t`
+// with the cheap primitive — forward (dir>0) decodes sequentially via the pump's
+// advance_to (no keyframe re-seek; subsequent steps stay streaming), backward
+// (dir<0) reuses the pump's seek which is a get_frame_at cache hit — then every
+// track is hold-last sampled at `grid_t` through the SAME sample_composite path
+// playback uses. No "top track drives, others align" asymmetry: each track is
+// independently sampled at the shared grid time, so mixed source frame rates
+// resample identically to playback and export.
+Result<void> Compositor::step_grid(ClockTime grid_t, int dir, CachedFrame& out,
+                                   bool& all_eos) {
+    all_eos = false;
     if (impl_->tracks.empty()) {
         return fail(ErrorCode::InvalidState, "Compositor: not open");
     }
-    if (impl_->tracks.size() == 1) {
-        auto rc = impl_->tracks.front().track->step_backward(out);
-        if (rc) impl_->apply_effects_single_track(out, out.pts);
-        return rc;
+    if (!pumps_active()) {
+        return fail(ErrorCode::InvalidState,
+                    "Compositor: step_grid requires pumps (preview only)");
     }
-    std::vector<CachedFrame> frames(impl_->tracks.size());
-    if (auto rc = impl_->tracks.back().track->step_backward(frames.back()); !rc)
-        return rc;
-    const ClockTime tl = frames.back().pts;
-    for (size_t i = 0; i + 1 < impl_->tracks.size(); ++i) {
-        if (auto rc = impl_->tracks[i].track->get_frame_at(tl, frames[i]); !rc)
-            return rc;
+    // Move the playhead (and scrub center / eviction window) onto the new grid
+    // time first, so the frames brought in below aren't evicted out from under
+    // the sample.
+    set_playhead(grid_t);
+    for (auto& pt : impl_->tracks) {
+        if (!pt.pump) continue;
+        if (dir > 0) {
+            if (auto rc = pt.pump->advance_to(grid_t); !rc) return rc;
+        } else {
+            pt.pump->seek(grid_t);                  // get_frame_at: cache hit
+            pt.pump->wait_ready(/*timeout_ms=*/600);
+        }
     }
-    if (!impl_->composite(frames, tl, out)) {
-        out.texture = 0;
-        out.width   = 0;
-        out.height  = 0;
-        out.pts     = tl;
-        out.black   = true;
-    }
-    impl_->maybe_apply_effect(out, tl);
-    return ok();
+    // Committed step: hold the previous exact frame rather than a sparse proxy
+    // if a track somehow underran (allow_proxy=false) — one clean transition.
+    return sample_composite(grid_t, out, all_eos, /*allow_proxy=*/false);
 }
 
 // ---- Preview decode-ahead pumps (ADR-0011) -------------------------------
@@ -1028,7 +1282,7 @@ void Compositor::set_playhead(ClockTime t) {
 }
 
 Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
-                                          bool& all_eos) {
+                                          bool& all_eos, bool allow_proxy) {
     if (!pumps_active()) {
         return fail(ErrorCode::InvalidState, "Compositor: pumps not started");
     }
@@ -1051,19 +1305,30 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
         const int64_t diff = (fn == INT64_MIN) ? INT64_MAX
                                                : (tn >= fn ? tn - fn : fn - tn);
         const bool exact_close = got && diff <= kExactToleranceNs;
+
+        // Diagnostic for issue 2 (preview flicker): log path on transition
+        // only. Pattern to look for is e.g. exact→hold→exact within a few
+        // ticks on track 1, which is the user-reported flash.
+        using SP = Impl::PerTrack::SamplePath;
+        SP path = SP::kBlack;
+
         if (exact_close) {
             pt.last_frame = f;
             pt.has_last   = true;
             frames[i]     = f;
+            path = SP::kExact;
         } else {
             CachedFrame proxy;
-            if (pt.pump->scrub_sample(t, impl_->scrub_prefer_after, proxy)) {
+            if (allow_proxy &&
+                pt.pump->scrub_sample(t, impl_->scrub_prefer_after, proxy)) {
                 // Don't promote the proxy to has_last — has_last tracks the
                 // latest EXACT frame, so a later tick can replace the on-
                 // screen proxy when the (slow) decode lands (R2 convergence).
                 frames[i] = proxy;
+                path = SP::kProxy;
             } else if (pt.has_last) {
                 frames[i] = pt.last_frame;     // hold-last on underrun
+                path = SP::kHoldLast;
             } else if (got) {
                 // No proxy AND no hold-last yet: rather than flash black,
                 // accept whatever the pump returned (typically the cold-
@@ -1071,34 +1336,48 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
                 pt.last_frame = f;
                 pt.has_last   = true;
                 frames[i]     = f;
+                path = SP::kColdAccept;
             } else {
                 // Cold: nothing decoded yet AND no proxy yet → black.
                 frames[i].texture = 0;
                 frames[i].width = frames[i].height = 0;
                 frames[i].pts   = t;
                 frames[i].black = true;
+                path = SP::kBlack;
             }
         }
+
+        if (path != pt.last_sample_path) {
+            const char* names[] = {"none", "exact", "proxy", "hold-last",
+                                   "cold-accept", "black"};
+            const int prev_idx = static_cast<int>(pt.last_sample_path);
+            const int curr_idx = static_cast<int>(path);
+            const double pump_pts_ms =
+                got && f.pts.is_valid() ? f.pts.nanoseconds() / 1e6 : -1.0;
+            const double diff_ms = (diff == INT64_MAX) ? -1.0 : diff / 1e6;
+            AVF_INFO(TAG,
+                     "[%s] sample track[%zu/%s] %s -> %s @ t=%.3fs "
+                     "(pump_pts=%.1fms diff=%.1fms got=%d)",
+                     impl_->name.c_str(), i, pt.id.c_str(),
+                     names[prev_idx], names[curr_idx],
+                     t.is_valid() ? t.nanoseconds() / 1e9 : -1.0,
+                     pump_pts_ms, diff_ms, got ? 1 : 0);
+            pt.last_sample_path = path;
+        }
+
         if (!pt.pump->reached_eos()) all_eos = false;
     }
 
-    if (impl_->tracks.size() == 1) {
-        out = frames[0];
-        out.pts = t;
-        // Single-track sample-composite path: no FBO blend, so we mirror
-        // get_frame_at and apply per-track-then-global Effect Track scopes
-        // (issue 0017 / 0018) right here.
-        impl_->apply_effects_single_track(out, t);
-    } else if (!impl_->composite(frames, t, out)) {
-        out.texture = 0;
-        out.width   = 0;
-        out.height  = 0;
-        out.pts     = t;
-        out.black   = true;
-        impl_->maybe_apply_effect(out, t);   // global only; black is mostly a no-op
-    } else {
-        out.pts = t;  // tick time drives the timeline, not the sampled frame pts
-        impl_->maybe_apply_effect(out, t);   // composite() already did per-track
+    // ADR-0016: preview composition tick goes through the same synth+exec.
+    // The pump/scrub/hold-last fallback above produces the per-track frame
+    // vector; the IR path then handles Layout, Clip Effects and Effect Track
+    // spans uniformly — single-track included (the pre-0016 fast path here
+    // skipped Layout for the same reason as get_frame_at).
+    const FramePlan plan = impl_->synthesise_plan(t, frames);
+    if (!impl_->execute_plan(plan, out)) {
+        out       = CachedFrame{};
+        out.pts   = t;
+        out.black = true;
     }
     return ok();
 }

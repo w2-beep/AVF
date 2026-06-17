@@ -88,7 +88,12 @@ public:
     // Synchronous, blocking. Returns the frame whose presentation interval
     // covers source_time (i.e. the last frame with pts <= source_time). On a
     // cache hit it returns immediately; on a miss it seeks + decodes the GOP.
-    Result<void> get_frame_at(ClockTime source_time, CachedFrame& out);
+    // force_decode skips the cache-hit fast path and always seeks+decodes the
+    // exact frame at source_time — used to recover from a gappy cache where the
+    // cached floor frame is not the true neighbour of source_time (the cache has
+    // a hole spanning source_time), which would otherwise serve a stale frame.
+    Result<void> get_frame_at(ClockTime source_time, CachedFrame& out,
+                              bool force_decode = false);
 
     // --- streaming forward playback (ADR-0004) -----------------------------
     // Return the NEXT frame in presentation order, decoding continuously

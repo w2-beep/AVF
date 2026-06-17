@@ -1,0 +1,95 @@
+// RenderPlan — the Compositor's per-frame intermediate representation
+// (ADR-0016 / CONTEXT.md "Render Plan").
+//
+// A FramePlan describes how to draw ONE frame at a given timeline-time on the
+// project canvas. It is synthesised from current timeline state by
+// Compositor::Impl::synthesise_plan, then handed to
+// Compositor::Impl::execute_plan which dispatches GL passes.
+//
+// Pure data: no GL handles to allocate, no threads. The CachedFrames embedded
+// in ClipRenderItem hold their own texture_lease, so the plan keeps every
+// referenced GL texture alive for as long as it lives.
+//
+// This is Compositor-internal and never crosses into AVF's push-based Pipeline
+// framework — see ADR-0016 "Stays inside the Compositor".
+#pragma once
+
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+
+#include <string>
+#include <vector>
+
+#include "avf/api/editor.h"  // EffectInstance
+#include "avf/core/clock_time.h"
+#include "avf/platforms/android/video_track_source.h"  // CachedFrame
+
+namespace avf {
+namespace android {
+
+// A clip's destination rectangle on the project canvas, normalised to [0..1]
+// with UI top-left origin (y-down). See CONTEXT.md "Layout".
+//
+// {0,0,1,1} (the default) means "fill the whole canvas". The synthesiser
+// pulls these from TrackClip::dst_{x,y,w,h}; the executor consumes them as
+// glViewport sub-rectangles.
+struct DstRect {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 1.0f;
+    float h = 1.0f;
+};
+
+// One contributing clip in a TrackRenderItem.
+//
+// During a Transition a track has 2+ ClipRenderItems on the same frame;
+// otherwise (the common case) exactly 1. A clip in a gap or on a paused
+// inactive track produces NO ClipRenderItem — the synthesiser simply omits
+// it from the plan, rather than emitting a "black ClipRenderItem".
+//
+// Decoded source frames are pulled at synthesise time; the executor only
+// runs GL passes against `source.texture`.
+struct ClipRenderItem {
+    CachedFrame                  source;       // already-decoded frame at T
+    std::vector<EffectInstance>  effects;      // Clip Effects, run BEFORE layout
+    DstRect                      layout;       // normalised to project resolution
+    float                        opacity = 1.0f;
+};
+
+// One Track's contribution to a FramePlan.
+//
+// `clips` is normally size 1. ≥2 reserved for Transitions: the executor
+// renders each clip into a track-scoped FBO, blends them per the transition
+// rule (future), then runs `track_fx` on the unified track output.
+//
+// `track_fx` are Effect Track spans with `target_track_id == this->track_id`,
+// applied to the track's UNIFIED output (after all clips are rendered),
+// BEFORE the track is composited with other tracks. See ADR-0010.
+struct TrackRenderItem {
+    std::string                  track_id;
+    std::vector<ClipRenderItem>  clips;
+    std::vector<EffectInstance>  track_fx;
+};
+
+// The per-frame IR. Bottom-up: synthesise → execute.
+//
+// `out_w` / `out_h` are the project resolution (CONTEXT.md "Project
+// Resolution"). Both Preview and Export render at these dimensions; Export's
+// encoder may then resample to a different file size, but every Layout and
+// Effect geometry inside this plan is evaluated at out_w × out_h, so Preview
+// and Export are pixel-identical.
+//
+// `tracks` is in z-order (index 0 = bottom-most, back() = top-most).
+// `global_fx` are Effect Track spans with `target_track_id == ""`, applied to
+// the composited frame AFTER all tracks have been blended.
+struct FramePlan {
+    int                          out_w   = 0;
+    int                          out_h   = 0;
+    ClockTime                    grid_t{};
+    std::vector<TrackRenderItem> tracks;
+    std::vector<EffectInstance>  global_fx;
+};
+
+}  // namespace android
+}  // namespace avf
+
+#endif  // __ANDROID__

@@ -1,0 +1,17 @@
+---
+description: Source code is ground truth; explore instead of asking
+alwaysApply: true
+---
+
+# 源码即真相，能查就查，别问
+
+**凡是能通过读源代码回答的问题，直接去读，不要先征求用户同意。**
+
+- 不要说"要我现在去查 xxx 吗？"然后停下来等确认——直接查，拿结论回来。
+- 不要凭记忆或假设描述代码"应该"怎么工作；以仓库当前源码为准。
+- 设计/方案讨论时，关于"现状如何"的分支一律用代码事实回答，而不是推测。
+- 只有真正需要用户拍板的取舍（范围、不可逆决策、破坏性操作）才停下来提问。
+
+This applies in all modes including planning / grilling sessions: when a
+branch of a discussion is a question of fact about the existing code, resolve it
+by reading the code, not by asking the user.

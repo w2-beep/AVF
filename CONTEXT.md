@@ -23,9 +23,48 @@ trim (source-time) and a position on a track (timeline-time).
 _Avoid_: segment (means a GStreamer playback range elsewhere in the codebase).
 
 **Compositor**:
-The element that combines one frame from each active video track into a single
-output frame at a given timeline-time. The audio equivalent is the Mixer.
+The Pull-side renderer that, given a timeline-time, synthesises a Render Plan
+from the current Tracks and executes it on its own GL context, yielding a single
+composited frame at the Project Resolution. Both Preview and Export consume the
+Compositor's output — they differ in cadence (real-time vs lockstep), not in
+pixels. The audio equivalent is the Mixer.
 _Avoid_: mixer (reserve for audio), blender.
+
+**Render Plan**:
+The Compositor's per-frame intermediate representation of how to draw one frame
+at a given timeline-time: the contributing tracks, their active Clip render
+items, Layouts, opacities, Clip Effects, track-scoped and global Effect Track
+spans, and the Project Resolution. Synthesised from the current timeline state
+each frame and then executed; never crosses into the push-based Pipeline.
+_Avoid_: render graph (overloaded with Pipeline-style element graphs), frame
+description.
+
+**Render Node**:
+A typed unit of work inside a Render Plan: a Source, an Effect pass, a
+Layout-blit, a Composite, etc. Each Node consumes texture inputs and produces
+one output texture; the Compositor's executor dispatches them. Distinct from a
+Pipeline Element — Render Nodes are Compositor-internal data, never wired into
+the push-based Pipeline.
+_Avoid_: pipeline element, render pass (overloaded with Vulkan render pass).
+
+**Layout**:
+A clip's destination rectangle on the Project Resolution canvas: position + size
+in normalised coordinates [0..1], top-left origin (UI convention, y-down).
+Applied per-clip at composite time alongside Opacity, BEFORE track-scoped and
+global Effect Track spans. The future axis for keyframable transforms (scale /
+rotate / translate / anchor).
+_Avoid_: dst_rect (implementation name), position (overloaded — timeline-time
+is also a "position"), frame, bounding box.
+
+**Project Resolution**:
+The fixed pixel dimensions of the timeline's output canvas, independent of any
+source's dimensions. Both Preview and Export render to this size; Export's
+encoder may then resample to a different file resolution, but Layouts and Effect
+geometry are always evaluated at Project Resolution — so Preview and Export are
+frame-identical regardless of encoder resolution. Defaults to the first added
+clip's source dimensions when not set explicitly.
+_Avoid_: project size, output size (ambiguous — say Project Resolution for the
+canvas, encoder resolution for the export file size), canvas size.
 
 **VideoTrack**:
 A video track's clip sequencer: it serves the timeline-time video pull tree for

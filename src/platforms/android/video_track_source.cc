@@ -874,7 +874,8 @@ void VideoTrackSource::close() {
     AVF_INFO(TAG, "[%s] close", impl_->name.c_str());
 }
 
-Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& out) {
+Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& out,
+                                            bool force_decode) {
     std::lock_guard<std::mutex> guard(impl_->get_mu);
 
     if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
@@ -890,8 +891,10 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         target_ns = impl_->duration.nanoseconds() - 1;
     }
 
-    // 快速路径：缓存命中，直接返回，无需解码。
-    {
+    // 快速路径：缓存命中，直接返回，无需解码。force_decode 跳过此路径：调用者
+    // 已知缓存在 target 附近有空洞（lookup 命中的 floor 帧并非紧邻 target 的真实
+    // 帧，has_after 只是匹配到远处一个缓存帧），必须真正 seek+解码出精确帧。
+    if (!force_decode) {
         int64_t hit_pts = 0;
         if (uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
             tex && impl_->gl->has_after(target_ns)) {

@@ -3,6 +3,7 @@
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
 #include "avf/platforms/android/android_audio_decoder.h"
+#include "avf/platforms/android/android_audio_encoder.h"
 #include "avf/platforms/android/android_audio_sink.h"
 #include "avf/platforms/android/android_audio_src.h"
 #include "avf/platforms/android/android_camera_src.h"
@@ -43,6 +44,9 @@ Result<void> register_all_factories() {
     try_register("android.videoencoder", "Codec/Encoder/Video",
                  "Hardware video encoder via MediaCodec",
                  make_factory<AndroidVideoEncoder>());
+    try_register("android.audioencoder", "Codec/Encoder/Audio",
+                 "Hardware audio encoder via MediaCodec (AAC)",
+                 make_factory<AndroidAudioEncoder>());
     try_register("android.videosink",    "Sink/Video",
                  "Surface-output video sink",
                  make_factory<AndroidVideoSink>());

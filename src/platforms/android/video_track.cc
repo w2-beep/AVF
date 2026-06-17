@@ -723,7 +723,8 @@ void VideoTrack::close() {
     impl_->opened = false;
 }
 
-Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out) {
+Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out,
+                                      bool force_decode) {
     auto& I = *impl_;
     const int ci = I.find_clip_at(timeline_time);
     if (ci < 0) {
@@ -737,7 +738,8 @@ Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out)
     }
     if (auto rc = I.activate(ci); !rc) return rc;
     CachedFrame f;
-    if (auto rc = I.active_src->get_frame_at(I.source_time_for(ci, timeline_time), f); !rc)
+    if (auto rc = I.active_src->get_frame_at(I.source_time_for(ci, timeline_time),
+                                             f, force_decode); !rc)
         return rc;
     I.fill_from(out, f, ci);
     I.cursor_tl   = out.pts;

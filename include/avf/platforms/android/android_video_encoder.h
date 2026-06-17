@@ -58,6 +58,13 @@ public:
     // window reference and is responsible for releasing it.
     [[nodiscard]] NativeWindowHandle input_surface() const noexcept { return input_surface_; }
 
+    // Public end-of-input signal for Surface-mode producers (e.g. the export
+    // lockstep loop). Tells MediaCodec no more frames will arrive on the input
+    // Surface; the codec drains its queued frames and emits an EOS-flagged
+    // output, which propagates downstream as an EOS event. Safe to call once
+    // after the last frame has been rendered onto the input Surface.
+    void signal_eos() { signal_end_of_stream(); }
+
 protected:
     Result<void> set_format(const CapsPtr& caps)               override;
     FlowReturn   handle_frame(const BufferPtr& raw_frame)      override;

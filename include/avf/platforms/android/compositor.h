@@ -91,13 +91,22 @@ public:
     // pumps drive). These forward to the Tracks directly. The returned
     // CachedFrame is the frame to present (its GL 2D texture), or a black marker
     // for a timeline gap. Semantics match VideoTrackSource/VideoTrack: get_frame_at jumps,
-    // advance_next streams forward, step_forward / step_backward move by exact
-    // neighbour frames. NOT to be used after start_pumps() (the pumps then own
-    // the VideoTracks).
+    // advance_next streams forward. NOT to be used after start_pumps() (the
+    // pumps then own the VideoTracks). Paused frame-stepping over pumps goes
+    // through step_grid() below.
     Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out);
     Result<void> advance_next(CachedFrame& out, bool& reached_eos);
-    Result<void> step_forward(CachedFrame& out, bool& reached_eos);
-    Result<void> step_backward(CachedFrame& out);
+
+    // Output-grid pull for modal export (ADR-0009). Streams every track to the
+    // requested timeline time INDEPENDENTLY (each track keeps its own forward
+    // cursor + EOS), holding the latest source frame whose PTS <= grid_t and
+    // peeking one ahead, then composites the held frames. Unlike advance_next —
+    // which slaves all tracks to the top track's clock and stops the instant
+    // that track ends — a track that has ended simply contributes black while
+    // longer tracks keep producing, so the export runs for the full timeline
+    // duration (= longest track). `all_eos` is true once every track has ended.
+    // Call grid_t monotonically non-decreasing. NOT to be used after start_pumps().
+    Result<void> advance_to(ClockTime grid_t, CachedFrame& out, bool& all_eos);
 
     // --- preview playback: per-track decode-ahead pumps (ADR-0011) ----------
     // Move each opened VideoTrack into a background VideoTrackPump (own decode thread +
@@ -126,7 +135,28 @@ public:
     // composite bottom-up. `out.pts` is stamped at t. all_eos is true only when
     // every pump has decoded through EOS. No decode here — a ring read + GL
     // composite only.
-    Result<void> sample_composite(ClockTime t, CachedFrame& out, bool& all_eos);
+    //
+    // allow_proxy (default true): when a pump's exact ring frame isn't ready,
+    // fall back to the nearest Scrub Cache proxy. This is right for scrubbing
+    // (show *something* immediately) but wrong for a committed single-frame
+    // step, where a sparse proxy at a different timeline position produces a
+    // visible "advance-then-retreat" jitter as the exact frame lands a moment
+    // later. Pass false for stepping so the previous exact frame is held until
+    // the exact target frame is ready — one clean transition instead of two.
+    Result<void> sample_composite(ClockTime t, CachedFrame& out, bool& all_eos,
+                                  bool allow_proxy = true);
+
+    // Paused frame-stepping on the project composition grid (preview only;
+    // requires start_pumps). `grid_t` is the snapped composition tick the editor
+    // wants to land on (k·frame_dur); dir>0 brings each pump up to grid_t via a
+    // cheap sequential advance (no keyframe re-seek), dir<0 via a get_frame_at
+    // cache hit, then hold-last samples every track at grid_t — the same
+    // composite path playback uses, so a stepped frame matches the exported
+    // frame at that grid time. allow_proxy is forced false (a committed step
+    // must land on the exact frame).
+    Result<void> step_grid(ClockTime grid_t, int dir, CachedFrame& out,
+                           bool& all_eos);
+
     [[nodiscard]] bool pumps_active() const noexcept;
 
     // --- Scrub Cache (ADR-0013/0014/0015) ----------------------------------

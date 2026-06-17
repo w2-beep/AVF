@@ -48,7 +48,8 @@ public:
 
     // By-time pull tree, all in TIMELINE time (ADR-0003). See VideoTrackSource for
     // the per-clip semantics; here a gap yields out.black = true at `pts`.
-    Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out);
+    Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out,
+                              bool force_decode = false);
     Result<void> advance_next(CachedFrame& out, bool& reached_eos);
     Result<void> step_forward(CachedFrame& out, bool& reached_eos);
     Result<void> step_backward(CachedFrame& out);

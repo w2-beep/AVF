@@ -10,6 +10,7 @@ endif()
 
 set(AVF_FFMPEG_SOURCES
     ffmpeg_demux.cc
+    ffmpeg_mux_sink.cc
     plugin.cc)
 
 list(TRANSFORM AVF_FFMPEG_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")

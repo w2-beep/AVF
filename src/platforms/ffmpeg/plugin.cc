@@ -1,6 +1,7 @@
 #include "avf/platforms/ffmpeg/plugin.h"
 
 #include "avf/platforms/ffmpeg/ffmpeg_demux.h"
+#include "avf/platforms/ffmpeg/ffmpeg_mux_sink.h"
 #include "avf/system/registry.h"
 
 namespace avf {
@@ -24,6 +25,13 @@ Result<void> register_all_factories() {
         "Universal container demuxer (libavformat)",
         make_factory<FfmpegDemux>()};
     (void)Registry::instance().register_element_factory(std::move(demux));
+
+    ElementFactoryEntry mux{
+        "ffmpeg.muxsink",
+        "Sink/Muxer",
+        "Multi-pad mp4 muxer (libavformat)",
+        make_factory<FfmpegMuxSink>()};
+    (void)Registry::instance().register_element_factory(std::move(mux));
     return ok();
 }
 

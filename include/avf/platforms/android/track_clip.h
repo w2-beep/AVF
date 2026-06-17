@@ -4,7 +4,9 @@
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
 #include <string>
+#include <vector>
 
+#include "avf/api/editor.h"  // EffectInstance
 #include "avf/core/clock_time.h"
 
 namespace avf {
@@ -46,6 +48,14 @@ struct TrackClip {
     float dst_y = 0.0f;
     float dst_w = 1.0f;
     float dst_h = 1.0f;
+
+    // Per-clip effect chain (Clip Effect, ADR-0012). Applied by the Compositor
+    // to THIS clip's picture while it is the active clip, in declaration order,
+    // BEFORE any Effect Track span. Carrying it on the clip (alongside opacity /
+    // dst_rect) is what lets effects switch per clip and stay identical between
+    // preview and export — both pull the composited, effect-applied frame from
+    // the Compositor rather than relying on a single sink-level chain.
+    std::vector<EffectInstance> effects;
 };
 
 }  // namespace android

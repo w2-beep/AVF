@@ -75,6 +75,17 @@ public:
     // true if the preview frame is ready.
     bool wait_ready(int timeout_ms);
 
+    // SYNCHRONOUS forward advance on the pump thread (paused frame-stepping on
+    // the project composition grid). Decodes forward via the track's sequential
+    // primitive (advance_next — the cheap "next frame in presentation order",
+    // NOT a random-access seek) until the ring holds a frame at/after `grid_t`,
+    // or the track ends. Pair with sample() at `grid_t` (hold-last) to read the
+    // composited picture, exactly like playback. Usually decodes one frame.
+    // Backward stepping uses seek() instead (a get_frame_at cache hit). Must
+    // only be called while the pump is paused (the editor steps only when not
+    // playing).
+    Result<void> advance_to(ClockTime grid_t);
+
     // --- consumer side (read-only, no decode) ------------------------------
     // The playhead the consumer is at. Drives the pump's decode-ahead bound and
     // ring eviction. Cheap; call every composition tick.

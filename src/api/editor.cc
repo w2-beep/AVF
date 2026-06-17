@@ -24,6 +24,7 @@
 #include "avf/platforms/android/android_audio_sink.h"
 #include "avf/platforms/android/android_gl_video_sink.h"
 #include "avf/platforms/android/compositor.h"
+#include "avf/platforms/android/export_session.h"
 #include "avf/platforms/android/mixer.h"
 #endif
 
@@ -115,6 +116,19 @@ struct Editor::Impl {
     // canonical f32 mix to S16 and fills the asink ring (paced by ring free
     // space); the Oboe callback stays drain-only as the master clock.
     std::unique_ptr<android::Mixer>       tl_mixer;
+
+    // Modal export driver (ADR-0009). Built on start_export after the preview
+    // timeline is torn down; owns the export-side encoder/muxer/Compositor and
+    // a worker thread. Kept here so it outlives start_export and is joined at
+    // teardown.
+    std::unique_ptr<android::ExportSession> export_session;
+
+    // Build the flattened, validated timeline inputs (track_clips + z-order)
+    // shared by preview prepare() and modal export. Mirrors prepare()'s
+    // placement validation so export refuses the same malformed timelines.
+    Result<void> build_timeline_inputs(std::vector<android::TrackClip>& out_clips,
+                                       std::vector<std::string>& out_z) const;
+
     std::thread                           audio_thread;
     std::mutex                            audio_mu;
     std::condition_variable               audio_cv;
@@ -201,7 +215,7 @@ struct Editor::Impl {
     // only (no push video branch) + audio sink brought to PAUSED for the master
     // clock (the asink ring is fed by the audio_loop pulling tl_mixer; ADR-0007
     // / issue 0014). The legacy push audio branch (demux→adec→asink) is retired.
-    Result<void> build_preview_graph(const ClipDescriptor& clip);
+    Result<void> build_preview_graph();
     void         timeline_loop();
     void         teardown_timeline();
     // Current audio master playback position in source-ns, or -1 if the audio
@@ -435,7 +449,7 @@ Result<void> Editor::set_preview_surface(void* native_surface) {
  * 视频sink（EGL + present only; pull tree feeds it）。
  * 音频sink（pull-fed by audio_loop; master clock provider）。
  */
-Result<void> Editor::Impl::build_preview_graph(const ClipDescriptor& clip) {
+Result<void> Editor::Impl::build_preview_graph() {
     if (!preview_surface) {
         return fail(ErrorCode::InvalidArgument, "preview surface not set");
     }
@@ -445,7 +459,11 @@ Result<void> Editor::Impl::build_preview_graph(const ClipDescriptor& clip) {
     auto vsink_ptr = std::make_shared<android::AndroidGLVideoSink>("vsink");
     vsink_ptr->set_display_surface(
         static_cast<android::NativeWindowHandle>(preview_surface));
-    vsink_ptr->set_effects(clip.effects);
+    // Per-clip effects are now applied by the Compositor per active clip (so
+    // they switch correctly across clips, and preview == export). The sink is
+    // a pure presenter for the timeline path — no sink-level effect chain, or
+    // it would double-apply the first clip's effects onto every clip.
+    vsink_ptr->set_effects({});
     vsink = vsink_ptr.get();
     if (auto rc = pipeline->add(vsink_ptr); !rc) return rc;
 
@@ -536,10 +554,16 @@ void Editor::Impl::timeline_loop() {
     };
 
     // 按timeline-time t采样复合，并呈现它（一个单帧——泵已经重新定位并等待）。用于seek/step。
-    auto present_at = [&](ClockTime t) {
+    // allow_proxy=false for stepping: a committed single-frame step must land
+    // on the exact frame, not a sparse proxy at a nearby position (which
+    // produces an advance-then-retreat jitter when the exact frame arrives a
+    // moment later). Holding the previous exact frame until the target decodes
+    // gives one clean transition.
+    auto present_at = [&](ClockTime t, bool allow_proxy = true) {
         android::CachedFrame f;
         bool all_eos = false;
-        if (auto rc = tl_comp->sample_composite(t, f, all_eos); !rc) {
+        if (auto rc = tl_comp->sample_composite(t, f, all_eos, allow_proxy);
+            !rc) {
             AVF_WARN(TAG, "timeline: sample_composite failed: %s",
                      rc.error().message().c_str());
             return;
@@ -631,17 +655,26 @@ void Editor::Impl::timeline_loop() {
         }
 
         if (step_dir != 0) {
-            // 按project-fps网格步进一个合成帧（所以一个步进移动到相邻的export帧，精确地匹配帧率）。
+            // 步进踩工程合成网格（ADR-0016，预览==导出）：网格挪一个 frame_dur，
+            // 每条轨各自用廉价原语推进到覆盖 grid_t——前进 = pump 顺序解码
+            // (advance_to，不重 seek，连续前进保持流式)，后退 = pump seek
+            // (get_frame_at 命中缓存)——再像播放一样按 grid_t hold-last 取样合成。
+            // 不再"顶轨驱动 + 其它对齐顶轨"，混合源帧率与播放/导出一致重采样。
             const int64_t base = snap_grid((tick_pts_ns >= 0)
                 ? tick_pts_ns
                 : (tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0));
-            int64_t nt = base + step_dir * frame_dur_ns;
-            if (nt < 0) nt = 0;
-            tl_comp->seek(ClockTime(nt));
-            // 步进时等待泵准备好。
-            tl_comp->wait_pumps_ready(/*timeout_ms=*/300);
-            tick_pts_ns = nt;
-            present_at(ClockTime(nt));
+            int64_t gt = base + step_dir * frame_dur_ns;
+            if (gt < 0) gt = 0;
+            android::CachedFrame f;
+            bool all_eos = false;
+            if (auto rc = tl_comp->step_grid(ClockTime(gt), step_dir, f, all_eos);
+                !rc) {
+                AVF_WARN(TAG, "timeline: step_grid failed: %s",
+                         rc.error().message().c_str());
+                continue;
+            }
+            tick_pts_ns = gt;
+            present_frame(f);
             continue;
         }
 
@@ -918,19 +951,16 @@ void Editor::Impl::teardown_timeline() {
     pace_pts_base_ns  = -1;
 }
 
-Result<void> Editor::prepare() {
-    if (impl_->prepared_tl) return ok();  // idempotent
-    if (impl_->clips.empty()) {
+Result<void> Editor::Impl::build_timeline_inputs(
+    std::vector<android::TrackClip>& out_clips,
+    std::vector<std::string>&        out_z) const {
+    if (clips.empty()) {
         return fail(ErrorCode::InvalidState, "no clip added; call add_clip first");
     }
 
-    /**
-     * 构建时间线的扁平剪辑列表并验证放置（issues 0012 / 0014）：每个剪辑需要一个显式的source_out（在pull Mixer上统一音频，时间线的范围必须在开始时知道，以便计划间隙/总和）。
-     * 同一track的剪辑不能重叠；不同track的剪辑可以重叠（Mixer总和它们，Compositor将在0013中z-order复合它们）。空track_id是隐式的"track-0"。
-     */
-    std::vector<android::TrackClip> track_clips;
-    track_clips.reserve(impl_->clips.size());
-    for (const auto& c : impl_->clips) {
+    out_clips.clear();
+    out_clips.reserve(clips.size());
+    for (const auto& c : clips) {
         android::TrackClip tc;
         tc.track_id       = c.track_id;
         tc.source_uri     = c.source_uri;
@@ -939,40 +969,67 @@ Result<void> Editor::prepare() {
         tc.timeline_start = c.timeline_start.is_valid() ? c.timeline_start : ClockTime(0);
         tc.gain           = c.gain;
         tc.opacity        = c.opacity;
-
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;
         tc.dst_w          = c.dst_rect.w;
         tc.dst_h          = c.dst_rect.h;
-        track_clips.push_back(std::move(tc));
+        tc.effects        = c.effects;   // Clip Effect chain (applied by Compositor)
+        out_clips.push_back(std::move(tc));
     }
 
-    std::sort(track_clips.begin(), track_clips.end(),
+    std::sort(out_clips.begin(), out_clips.end(),
               [](const android::TrackClip& a, const android::TrackClip& b) {
                   if (a.track_id != b.track_id) return a.track_id < b.track_id;
                   return a.timeline_start < b.timeline_start;
               });
     {
-        // Count clips per track to know which tracks are "single-clip".
         std::map<std::string, size_t> per_track_count;
-        for (const auto& tc : track_clips) ++per_track_count[tc.track_id];
-        for (const auto& tc : track_clips) {
+        for (const auto& tc : out_clips) ++per_track_count[tc.track_id];
+        for (const auto& tc : out_clips) {
             if (!tc.source_out.is_valid() && per_track_count[tc.track_id] > 1) {
                 return fail(ErrorCode::InvalidArgument,
                             "multi-clip track requires explicit source_out on every clip");
             }
         }
     }
-    // Per-track non-overlap: walk runs of identical track_id.
-    for (size_t i = 0; i + 1 < track_clips.size(); ++i) {
-        if (track_clips[i].track_id != track_clips[i + 1].track_id) continue;
-        if (!track_clips[i].source_out.is_valid()) continue;  // tail clip; harmless
-        const ClockTime end_i = track_clips[i].timeline_start +
-            (track_clips[i].source_out - track_clips[i].source_in);
-        if (end_i > track_clips[i + 1].timeline_start) {
+    for (size_t i = 0; i + 1 < out_clips.size(); ++i) {
+        if (out_clips[i].track_id != out_clips[i + 1].track_id) continue;
+        if (!out_clips[i].source_out.is_valid()) continue;  // tail clip; harmless
+        const ClockTime end_i = out_clips[i].timeline_start +
+            (out_clips[i].source_out - out_clips[i].source_in);
+        if (end_i > out_clips[i + 1].timeline_start) {
             return fail(ErrorCode::InvalidArgument,
                         "clips on one track must not overlap");
         }
+    }
+
+    out_z.clear();
+    auto push_unique = [&](const std::string& id) {
+        if (std::find(out_z.begin(), out_z.end(), id) == out_z.end()) {
+            out_z.push_back(id);
+        }
+    };
+    for (const auto& t : tracks) {
+        if (t.kind == TrackKind::Effect) continue;
+        push_unique(t.id);
+    }
+    for (const auto& c : clips) {
+        push_unique(Impl::norm_track_id(c.track_id));
+    }
+    return ok();
+}
+
+Result<void> Editor::prepare() {
+    if (impl_->prepared_tl) return ok();  // idempotent
+    if (impl_->clips.empty()) {
+        return fail(ErrorCode::InvalidState, "no clip added; call add_clip first");
+    }
+
+    // Flatten + validate the timeline (shared with modal export).
+    std::vector<android::TrackClip> track_clips;
+    std::vector<std::string>        z_order;
+    if (auto rc = impl_->build_timeline_inputs(track_clips, z_order); !rc) {
+        return rc;
     }
 
     const ClipDescriptor* first = &impl_->clips.front();
@@ -980,7 +1037,7 @@ Result<void> Editor::prepare() {
         if (c.timeline_start < first->timeline_start) first = &c;
     }
 
-    if (auto rc = impl_->build_preview_graph(*first); !rc) {
+    if (auto rc = impl_->build_preview_graph(); !rc) {
         impl_->teardown_timeline();
         return rc;
     }
@@ -988,20 +1045,6 @@ Result<void> Editor::prepare() {
     if (!impl_->vsink || !impl_->vsink->egl_display() || !impl_->vsink->egl_context()) {
         impl_->teardown_timeline();
         return fail(ErrorCode::InvalidState, "prepare: sink EGL not ready");
-    }
-
-    std::vector<std::string> z_order;
-    auto push_unique = [&](const std::string& id) {
-        if (std::find(z_order.begin(), z_order.end(), id) == z_order.end()) {
-            z_order.push_back(id);
-        }
-    };
-    for (const auto& t : impl_->tracks) {
-        if (t.kind == TrackKind::Effect) continue;
-        push_unique(t.id);
-    }
-    for (const auto& c : impl_->clips) {
-        push_unique(Impl::norm_track_id(c.track_id));
     }
 
     // Compositor (pull-tree root) over the track, sharing the sink's GL context.
@@ -1253,8 +1296,47 @@ ClockTime Editor::position() const {
     return ClockTime{kClockTimeNone};
 }
 
-Result<void> Editor::start_export(ExportConfig, ProgressCallback, DoneCallback) {
-    return fail(ErrorCode::NotSupported, "export not implemented in P1");
+Result<void> Editor::start_export(ExportConfig config,
+                                  ProgressCallback progress_cb,
+                                  DoneCallback     done_cb) {
+    if (config.output_url.empty()) {
+        return fail(ErrorCode::InvalidArgument, "export: empty output_url");
+    }
+    if (impl_->export_session && impl_->export_session->running()) {
+        return fail(ErrorCode::InvalidState, "export already running");
+    }
+
+    // Flatten + validate the timeline before tearing anything down.
+    std::vector<android::TrackClip> track_clips;
+    std::vector<std::string>        z_order;
+    if (auto rc = impl_->build_timeline_inputs(track_clips, z_order); !rc) {
+        return rc;
+    }
+
+    // 销毁时间线，以便导出会话可以拥有它。
+    if (impl_->prepared_tl || impl_->tl_active) impl_->teardown_timeline();
+
+    auto session = std::make_unique<android::ExportSession>(
+        std::move(config), std::move(track_clips), std::move(z_order));
+
+    // Dispatch user callbacks on the notify thread so handlers can call back
+    // into the Editor without re-entering the export worker.
+    Impl* impl = impl_.get();
+    if (progress_cb) {
+        session->set_progress_callback([impl, progress_cb](double p) {
+            impl->post_to_notify([progress_cb, p] { progress_cb(p); });
+        });
+    }
+    session->set_done_callback([impl, done_cb](bool ok_done,
+                                               const std::string& msg) {
+        if (done_cb) impl->post_to_notify([done_cb, ok_done, msg] {
+            done_cb(ok_done, msg);
+        });
+    });
+
+    if (auto rc = session->start(); !rc) return rc;
+    impl_->export_session = std::move(session);
+    return ok();
 }
 
 std::size_t Editor::scrub_proxy_count() const {

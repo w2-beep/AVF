@@ -45,6 +45,23 @@ struct VideoTrackPump::Impl {
     uint64_t  seek_seq_     = 0;   // bumped on each seek()
     uint64_t  ready_seq_    = 0;   // last seek whose preview frame is in the ring
 
+    // --- synchronous forward advance (paused frame-stepping, project grid) --
+    // advance_to() posts a command here and blocks on adv_cv_ until the pump
+    // thread runs do_advance(): decode forward via advance_next until the ring
+    // covers the requested grid time (a frame with pts >= target), or EOS. The
+    // consumer then hold-last samples the ring at the grid time, exactly like
+    // playback. Backward stepping reuses seek() (a get_frame_at cache hit).
+    bool                    adv_pending_ = false;
+    ClockTime               adv_target_{0};
+    bool                    adv_done_    = false;
+    bool                    adv_ok_      = false;
+    std::condition_variable adv_cv_;
+    // Floor pts (ring frame <= target) the previous forward advance landed on.
+    // If a forward advance fails to move it (a gappy cache made advance_next
+    // skip past the intermediate frames, so every grid tick maps to the same
+    // stale floor), do_advance forces an exact decode to break the freeze.
+    int64_t                 last_adv_floor_ns = INT64_MIN;
+
     // open() handshake
     bool      open_done_ = false;
     bool      open_ok_   = false;
@@ -117,6 +134,10 @@ struct VideoTrackPump::Impl {
             std::lock_guard<std::mutex> lk(ring_mu);
             ring.clear();
         }
+        // A seek repositions the cursor: the next forward advance starts fresh,
+        // so forget the previous step's floor (else it could false-trigger the
+        // freeze guard on the first advance after a backward step / scrub).
+        last_adv_floor_ns = INT64_MIN;
         eos.store(false, std::memory_order_relaxed);
 
         // Run the (blocking) decode to completion before checking liveness:
@@ -150,6 +171,113 @@ struct VideoTrackPump::Impl {
         ready_cv.notify_all();
     }
 
+    // Synchronous forward advance to a grid time: decode forward sequentially
+    // (advance_next — the cheap presentation-order successor, continues the
+    // decode without a keyframe re-seek) until the ring holds a frame at/after
+    // `grid_t`, or the track ends. The ring is NOT cleared — earlier frames are
+    // trimmed by eviction, and the floor frame (<= grid_t) stays resident so a
+    // hold-last sample at grid_t lands on it. Usually decodes 1 frame per step.
+    void do_advance(ClockTime grid_t) {
+        const int64_t target = grid_t.is_valid() ? grid_t.nanoseconds() : 0;
+        bool          ok_    = true;
+        auto covered = [&]() -> bool {
+            std::lock_guard<std::mutex> lk(ring_mu);
+            for (const auto& e : ring) {
+                if (e.pts.is_valid() && e.pts.nanoseconds() >= target) return true;
+            }
+            return false;
+        };
+        const bool covered_on_entry = covered();
+        int        decoded          = 0;
+        int        budget = 480;   // safety cap on frames decoded in one step
+        while (!covered() && budget-- > 0) {
+            CachedFrame f;
+            bool        src_eos = false;
+            auto rc = track->advance_next(f, src_eos);
+            if (!rc) {
+                AVF_WARN(TAG, "[%s] advance_to(%lldms) advance_next failed: %s",
+                         name.c_str(), (long long)(target / 1'000'000),
+                         rc.error().message().c_str());
+                ok_ = false;
+                break;
+            }
+            if (src_eos) {
+                // Ran off the end before reaching grid_t: latch EOS and let the
+                // ring's last frame hold. Not an error.
+                eos.store(true, std::memory_order_relaxed);
+                break;
+            }
+            push_frame(f);   // evicts stale frames + fires frame_ready_cb
+            ++decoded;
+        }
+
+        auto ring_floor = [&]() -> int64_t {
+            std::lock_guard<std::mutex> lk(ring_mu);
+            int64_t fl = INT64_MIN;
+            for (const auto& e : ring) {
+                if (!e.pts.is_valid()) continue;
+                const int64_t p = e.pts.nanoseconds();
+                if (p <= target && p > fl) fl = p;
+            }
+            return fl;
+        };
+        int64_t floor_ns = ring_floor();
+
+        // Freeze guard: a forward advance that did NOT move the floor frame
+        // (advance_next skipped across a cache hole, so the ring's only frame
+        // <= target is the same stale one as last tick) — or has no frame at/
+        // below target at all — forces an exact decode at the grid time so the
+        // step always advances. Costs one keyframe seek to refill the cache
+        // contiguously; subsequent steps go back to cheap sequential decode.
+        // Skipped at EOS (the floor legitimately stops moving past the end).
+        const bool stuck = !eos.load(std::memory_order_relaxed) &&
+                           (floor_ns == INT64_MIN || floor_ns == last_adv_floor_ns);
+        bool forced = false;
+        if (stuck) {
+            CachedFrame f;
+            if (auto rc = track->get_frame_at(grid_t, f, /*force_decode=*/true);
+                rc && f.texture != 0) {
+                std::lock_guard<std::mutex> lk(ring_mu);
+                ring.clear();
+                ring.push_back(f);
+                forced = true;
+            } else if (!rc) {
+                AVF_WARN(TAG, "[%s] advance_to(%lldms) forced get_frame_at failed: %s",
+                         name.c_str(), (long long)(target / 1'000'000),
+                         rc.error().message().c_str());
+            }
+            floor_ns = ring_floor();
+        }
+        last_adv_floor_ns = floor_ns;
+
+        // --- step diagnostic (transient): floor should advance every tick. ----
+        {
+            std::lock_guard<std::mutex> lk(ring_mu);
+            int64_t max_ns = INT64_MIN, min_ns = INT64_MAX;
+            for (const auto& e : ring) {
+                if (!e.pts.is_valid()) continue;
+                const int64_t p = e.pts.nanoseconds();
+                if (p > max_ns) max_ns = p;
+                if (p < min_ns) min_ns = p;
+            }
+            AVF_INFO(TAG,
+                     "[%s] advance_to(%lldms): covered_entry=%d decoded=%d "
+                     "forced=%d ring=%zu floor=%lldms min=%lldms max=%lldms eos=%d",
+                     name.c_str(), (long long)(target / 1'000'000),
+                     covered_on_entry ? 1 : 0, decoded, forced ? 1 : 0, ring.size(),
+                     floor_ns == INT64_MIN ? -1 : (long long)(floor_ns / 1'000'000),
+                     min_ns == INT64_MAX ? -1 : (long long)(min_ns / 1'000'000),
+                     max_ns == INT64_MIN ? -1 : (long long)(max_ns / 1'000'000),
+                     eos.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+        {
+            std::lock_guard<std::mutex> lk(cmd_mu);
+            adv_ok_   = ok_;
+            adv_done_ = true;
+        }
+        adv_cv_.notify_all();
+    }
+
     void loop() {
         auto rc = track->open();
         {
@@ -167,24 +295,36 @@ struct VideoTrackPump::Impl {
 
         for (;;) {
             bool      do_seek_now = false;
+            bool      do_adv_now  = false;
             ClockTime seek_t{0};
+            ClockTime adv_t{0};
             uint64_t  seek_s = 0;
             {
                 std::unique_lock<std::mutex> lk(cmd_mu);
                 cmd_cv.wait(lk, [this] {
-                    return stop_ || seek_pending_ ||
+                    return stop_ || seek_pending_ || adv_pending_ ||
                            (playing_ && decode_wanted());
                 });
                 if (stop_) break;
+                // Seek (random reposition) takes precedence over a queued
+                // forward advance.
                 if (seek_pending_) {
                     do_seek_now  = true;
                     seek_t       = seek_target_;
                     seek_s       = seek_seq_;
                     seek_pending_ = false;
+                } else if (adv_pending_) {
+                    do_adv_now   = true;
+                    adv_t        = adv_target_;
+                    adv_pending_ = false;
                 }
             }
             if (do_seek_now) {
                 do_seek(seek_t, seek_s);
+                continue;
+            }
+            if (do_adv_now) {
+                do_advance(adv_t);
                 continue;
             }
             do_decode_one();
@@ -217,6 +357,7 @@ void VideoTrackPump::stop() {
     }
     impl_->cmd_cv.notify_all();
     impl_->ready_cv.notify_all();
+    impl_->adv_cv_.notify_all();
     impl_->thread.join();
 }
 
@@ -250,6 +391,27 @@ bool VideoTrackPump::wait_ready(int timeout_ms) {
         lk, std::chrono::milliseconds(timeout_ms),
         [this, want] { return impl_->stop_ || impl_->ready_seq_ >= want; }) &&
            !impl_->stop_;
+}
+
+Result<void> VideoTrackPump::advance_to(ClockTime grid_t) {
+    {
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->adv_pending_ = true;
+        impl_->adv_target_  = grid_t;
+        impl_->adv_done_    = false;
+    }
+    impl_->cmd_cv.notify_all();
+
+    std::unique_lock<std::mutex> lk(impl_->cmd_mu);
+    impl_->adv_cv_.wait(lk, [this] {
+        return impl_->stop_ || impl_->adv_done_;
+    });
+    if (impl_->stop_) {
+        return fail(ErrorCode::Cancelled, "VideoTrackPump: stopped during advance");
+    }
+    return impl_->adv_ok_
+               ? ok()
+               : fail(ErrorCode::Internal, "VideoTrackPump: advance decode failed");
 }
 
 void VideoTrackPump::set_playhead(ClockTime t) noexcept {
