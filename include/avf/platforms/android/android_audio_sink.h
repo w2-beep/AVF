@@ -63,6 +63,11 @@ public:
     size_t write_external(const void* data, size_t bytes) noexcept;
     void   flush_external() noexcept;
 
+    // Free space (bytes) currently available in the ring. Lets the pull producer
+    // pre-stage ("prime") PCM up to ring-full while paused without spinning on a
+    // full ring. Safe to call from the single producer thread.
+    [[nodiscard]] size_t writable_external() const noexcept;
+
 protected:
     // Element state hooks.
     StateChangeReturn change_state_null_to_ready()     override;
@@ -109,6 +114,19 @@ private:
     // Set on FlushStop, cleared by the first successful render() that pushes AsyncDone(this, seqnum).
     std::atomic<bool>      pending_async_done_{false};
     std::atomic<uint32_t>  last_flush_seqnum_{0};
+
+    // Anti-click fade envelope (declick). requestPause()/requestStart() park /
+    // resume the DAC mid-waveform at an arbitrary amplitude, so a hard stop/start
+    // snaps the speaker cone and produces an audible "pop". The Oboe callback
+    // multiplies its output by a gain that ramps toward `fade_target_` (1.0 =
+    // playing, 0.0 = silent) over kFadeFrames, so pause fades OUT before the
+    // hardware pause and resume fades IN from silence; a seek (FlushStart) also
+    // re-arms the fade-in. `fade_gain_` mirrors the callback's current gain so
+    // the pause transition can wait for the fade-out to finish before pausing.
+    std::atomic<float> fade_target_{0.0f};  // 1.0 playing, 0.0 paused/pre-start
+    std::atomic<float> fade_gain_{0.0f};    // callback-current gain (for the wait)
+    std::atomic<float> fade_step_{0.0f};    // per-frame increment, set in open_stream
+    std::atomic<bool>  fade_reset_{false};  // snap gain to 0 on next callback (fade-in)
 };
 
 }  // namespace android

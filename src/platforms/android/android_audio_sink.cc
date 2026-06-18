@@ -5,7 +5,10 @@
 #include <android/log.h>
 #include <oboe/Oboe.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <thread>
 
@@ -21,6 +24,12 @@ namespace android {
 
 const char* const TAG = "avf::android::AndroidAudioSink";
 
+// Declick ramp length. ~8 ms is inaudible as a fade yet long enough to kill the
+// pause/resume cone-snap "pop". At 48 kHz that's ~384 frames.
+constexpr float kFadeMs        = 8.0f;
+// Below this gain the fade-out is treated as "silent enough" to pause.
+constexpr float kFadeSilentEps = 1.0f / 32768.0f;
+
 class AndroidAudioSink::OboeBridge final : public oboe::AudioStreamCallback {
 public:
     explicit OboeBridge(AndroidAudioSink* owner) : owner_(owner) {}
@@ -35,6 +44,28 @@ public:
         const int32_t bytes_per_frame = stream->getBytesPerFrame();
         const size_t  need            = static_cast<size_t>(num_frames) *
                                         static_cast<size_t>(bytes_per_frame);
+
+        // While paused the stream is deliberately kept Started (see
+        // change_state_playing_to_paused) so the device frame counter — hence the
+        // master clock — keeps advancing. But we must NOT drain the ring here:
+        // the buffered PCM belongs to the post-resume timeline and the producer
+        // (audio_loop) is parked while paused, so anything we consume now is
+        // played as silence and lost. That made every pause skip the audio
+        // forward by ~one pause-duration, desyncing and eventually running the
+        // mixer off the end of the timeline (audio went silent after a few
+        // pause/resume cycles). Once fully faded out, emit silence and leave the
+        // ring untouched so resume continues seamlessly from the playhead.
+        const float fade_target = owner_->fade_target_.load(std::memory_order_acquire);
+        const bool  faded_out =
+            owner_->fade_gain_.load(std::memory_order_acquire) <= kFadeSilentEps;
+        if (fade_target <= 0.0f && faded_out) {
+            // Paused (and the ring may have been freshly primed/flushed for an
+            // upcoming resume — see editor.cc audio_loop prime path). Output
+            // silence and leave the ring untouched; a pending fade_reset stays
+            // armed so the eventual resume still fades in from 0.
+            std::memset(audio_data, 0, need);
+            return oboe::DataCallbackResult::Continue;
+        }
 
         auto* ring = owner_->ring_.get();
         size_t got = 0;
@@ -66,7 +97,42 @@ public:
             // Underrun: pad the remainder with silence.
             std::memset(static_cast<uint8_t*>(audio_data) + got, 0, need - got);
         }
+        apply_fade(static_cast<int16_t*>(audio_data), num_frames, bytes_per_frame);
         return oboe::DataCallbackResult::Continue;
+    }
+
+    // Ramp the S16 output toward owner_->fade_target_ to declick pause/resume
+    // (and post-seek) discontinuities. Runs only on the audio callback thread,
+    // so `gain_` needs no synchronisation; we publish it to the atomic mirror so
+    // the pause transition can wait for the fade-out to complete.
+    void apply_fade(int16_t* samples, int32_t num_frames, int32_t bytes_per_frame) {
+        if (owner_->fade_reset_.exchange(false, std::memory_order_acq_rel)) {
+            gain_ = 0.0f;
+        }
+        const float target = owner_->fade_target_.load(std::memory_order_acquire);
+        const float step   = owner_->fade_step_.load(std::memory_order_acquire);
+
+        // Fast path: fully open and staying open — nothing to ramp.
+        if (gain_ >= 1.0f && target >= 1.0f) {
+            owner_->fade_gain_.store(1.0f, std::memory_order_release);
+            return;
+        }
+
+        const int32_t ch = bytes_per_frame > 0
+                               ? bytes_per_frame / static_cast<int32_t>(sizeof(int16_t))
+                               : 1;
+        for (int32_t f = 0; f < num_frames; ++f) {
+            if (gain_ < target) {
+                gain_ = std::min(target, gain_ + step);
+            } else if (gain_ > target) {
+                gain_ = std::max(target, gain_ - step);
+            }
+            int16_t* frame = samples + static_cast<size_t>(f) * ch;
+            for (int32_t c = 0; c < ch; ++c) {
+                frame[c] = static_cast<int16_t>(std::lrintf(frame[c] * gain_));
+            }
+        }
+        owner_->fade_gain_.store(gain_, std::memory_order_release);
     }
 
     void onErrorAfterClose(oboe::AudioStream* /*stream*/, oboe::Result err) override {
@@ -76,6 +142,7 @@ public:
 
 private:
     AndroidAudioSink*     owner_;
+    float                 gain_ = 0.0f;  // callback-owned fade gain (declick)
     std::atomic<uint64_t> pull_count_{0};
     // Latches true the first time we observe an EOS+empty-ring underrun,
     // used to emit a single "post-EOS, silencing further" log line and
@@ -118,6 +185,11 @@ bool AndroidAudioSink::on_event(Pad* pad, EventPtr event) {
             return true;
         case EventType::FlushStart: {
             if (self->ring_) self->ring_->reset();
+
+            // Re-arm the fade-in so the post-seek audio ramps up from silence
+            // instead of clicking at the splice point.
+            self->fade_reset_.store(true, std::memory_order_release);
+            self->fade_gain_.store(0.0f, std::memory_order_release);
 
             self->eos_seen_.store(false, std::memory_order_release);
             if (self->bridge_) self->bridge_->reset_post_eos_log();
@@ -181,12 +253,24 @@ StateChangeReturn AndroidAudioSink::change_state_paused_to_playing() {
     }
     auto* s = stream_.load(std::memory_order_acquire);
     if (s) {
-        const auto rc = s->requestStart();
-        if (rc != oboe::Result::OK) {
-            AVF_ERROR(TAG, "AudioSink: requestStart failed: %d", static_cast<int>(rc));
-            return StateChangeReturn::Failure;
+        // Arm a fade-IN from silence so resume doesn't snap the cone.
+        fade_reset_.store(true, std::memory_order_release);
+        fade_gain_.store(0.0f, std::memory_order_release);
+        fade_target_.store(1.0f, std::memory_order_release);
+        // A plain pause keeps the stream Started (see
+        // change_state_playing_to_paused) so the device frame counter stays
+        // continuous and the audio master clock re-anchors instantly. Only
+        // (re)start the stream when it actually stopped — e.g. the very first
+        // play, or after a full teardown reopened it.
+        const auto st = s->getState();
+        if (st != oboe::StreamState::Started && st != oboe::StreamState::Starting) {
+            const auto rc = s->requestStart();
+            if (rc != oboe::Result::OK) {
+                AVF_ERROR(TAG, "AudioSink: requestStart failed: %d", static_cast<int>(rc));
+                return StateChangeReturn::Failure;
+            }
         }
-        AVF_INFO(TAG, "AudioSink PAUSED -> PLAYING: oboe requestStart ok (stream=%p)",
+        AVF_INFO(TAG, "AudioSink PAUSED -> PLAYING: stream Started, fade-in armed (stream=%p)",
                  (void*)s);
     }
     return StateChangeReturn::Success;
@@ -194,12 +278,37 @@ StateChangeReturn AndroidAudioSink::change_state_paused_to_playing() {
 
 StateChangeReturn AndroidAudioSink::change_state_playing_to_paused() {
     auto* s = stream_.load(std::memory_order_acquire);
-    if (s) s->requestPause();
-    // 重置音频时钟的锚点。getTimestamp() 在 pause 期间可能仍然
-    // 返回上一次的(a_pos, a_sys)，重置后让 vsink 的 PLL 在拿到
-    // 真正的"恢复后"样本之前老老实实跳过校正(sync_anchor 会返回 false)。
+    if (s) {
+        // Fade OUT to silence: ask the callback to ramp gain to 0, then wait
+        // (bounded) for it to reach silence so the cone parks at 0 instead of
+        // mid-waveform. If the callback isn't advancing (already starved) the
+        // timeout just falls through.
+        fade_target_.store(0.0f, std::memory_order_release);
+        if (s->getState() == oboe::StreamState::Started) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+            while (fade_gain_.load(std::memory_order_acquire) > kFadeSilentEps &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        // Deliberately NOT calling requestPause(). Stopping an Exclusive
+        // LowLatency stream costs ~hundreds of ms to restart on resume (worst
+        // on headset/Bluetooth routes); during that restart the device frame
+        // counter stalls, the audio master clock freezes, and since the video
+        // timeline paces off that clock the picture froze on resume. Keeping
+        // the stream Started — fed with silence via the callback's underrun pad
+        // and the fade above — keeps the frame counter continuous so play()
+        // re-anchors the clock instantly and resume is glitch-free on every
+        // route. The stream is fully closed later on Paused->Ready
+        // (close_stream), so a backgrounded/torn-down session still releases it.
+    }
+    // Drop the clock anchor; play() re-anchors media_base to the resume cursor
+    // against the (now continuous) device frame counter. The frames "presented"
+    // as silence while paused are absorbed by that re-anchor (the clock maps the
+    // frame-counter DELTA from a freshly captured base), so media never jumps.
     if (clock_) clock_->reset_anchor();
-    AVF_INFO(TAG, "AudioSink PLAYING -> PAUSED: oboe requestPause + clock anchor reset (stream=%p)",
+    AVF_INFO(TAG, "AudioSink PLAYING -> PAUSED: faded to silence, stream kept Started (stream=%p)",
              (void*)s);
     return StateChangeReturn::Success;
 }
@@ -309,6 +418,13 @@ bool AndroidAudioSink::open_stream() {
     }
     stream_.store(raw, std::memory_order_release);
     clock_->attach_stream(raw);
+
+    // Per-frame gain increment for the declick fade (clamped so a pathological
+    // sample rate can't make the ramp instantaneous or never-ending).
+    const float rate = sample_rate_ > 0 ? static_cast<float>(sample_rate_) : 48000.0f;
+    const float step = 1000.0f / (kFadeMs * rate);
+    fade_step_.store(std::clamp(step, 1.0f / 65536.0f, 1.0f),
+                     std::memory_order_release);
     return true;
 }
 
@@ -317,8 +433,16 @@ size_t AndroidAudioSink::write_external(const void* data, size_t bytes) noexcept
     return ring_->write(static_cast<const uint8_t*>(data), bytes);
 }
 
+size_t AndroidAudioSink::writable_external() const noexcept {
+    return ring_ ? ring_->writable() : 0;
+}
+
 void AndroidAudioSink::flush_external() noexcept {
     if (ring_) ring_->reset();
+    // Re-arm the fade-in: the external (pull) seek path re-anchors the ring
+    // here without a FlushStart event, so declick the post-seek splice too.
+    fade_reset_.store(true, std::memory_order_release);
+    fade_gain_.store(0.0f, std::memory_order_release);
 }
 
 ClockTime AndroidAudioSink::current_position() const noexcept {

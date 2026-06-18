@@ -20,6 +20,36 @@ else()
     find_package(oboe REQUIRED CONFIG)
 endif()
 
+# -------- Signalsmith Stretch (time-stretch / pitch, header-only) --------
+# Variable-speed playback / export uses Signalsmith Stretch (MIT), which in turn
+# pulls in its DSP dependency Signalsmith Linear. Both ship pure header-only
+# INTERFACE libraries, but their own CMakeLists declare
+# cmake_minimum_required(3.24) while the NDK ships CMake 3.22 — so we *download*
+# the sources (FetchContent_Populate, no add_subdirectory) and wire the include
+# dirs into our own INTERFACE target, dodging the version floor entirely. The
+# include dirs are marked SYSTEM so the headers' warnings don't trip avf-core's
+# -Wall -Wextra -Wpedantic.
+include(FetchContent)
+FetchContent_Declare(signalsmith_stretch
+    GIT_REPOSITORY https://github.com/Signalsmith-Audio/signalsmith-stretch.git
+    GIT_TAG        57b93f4e9206a089a45387eaa39bdc9f310d3308)
+FetchContent_Declare(signalsmith_linear
+    GIT_REPOSITORY https://github.com/Signalsmith-Audio/linear.git
+    GIT_TAG        0.3.1
+    GIT_SHALLOW    ON)
+FetchContent_GetProperties(signalsmith_stretch)
+if(NOT signalsmith_stretch_POPULATED)
+    FetchContent_Populate(signalsmith_stretch)
+endif()
+FetchContent_GetProperties(signalsmith_linear)
+if(NOT signalsmith_linear_POPULATED)
+    FetchContent_Populate(signalsmith_linear)
+endif()
+add_library(avf_signalsmith_stretch INTERFACE)
+target_include_directories(avf_signalsmith_stretch SYSTEM INTERFACE
+    ${signalsmith_stretch_SOURCE_DIR}/include
+    ${signalsmith_linear_SOURCE_DIR}/include)
+
 # -------- FFmpeg (prebuilt static) --------
 # Use ${avf_SOURCE_DIR}/${avf_BINARY_DIR} (set by avf's project() call) rather
 # than ${CMAKE_SOURCE_DIR}/${CMAKE_BINARY_DIR}, so this works whether avf is
@@ -65,6 +95,7 @@ set(AVF_ANDROID_SOURCES
     compositor.cc
     audio_track_source.cc
     audio_track.cc
+    audio_stretch.cc
     mixer.cc
     android_video_encoder.cc
     android_audio_encoder.cc
@@ -87,6 +118,10 @@ if(TARGET oboe::oboe)
 else()
     set(_avf_oboe_target oboe)
 endif()
+
+# Header-only time-stretch; PRIVATE because it's only used inside avf-core's
+# audio_stretch.cc and not exposed through any public avf header.
+target_link_libraries(avf-core PRIVATE avf_signalsmith_stretch)
 
 target_link_libraries(avf-core PUBLIC
     ${_avf_oboe_target}

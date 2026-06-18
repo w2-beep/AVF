@@ -40,7 +40,14 @@ struct AudioTrack::Impl {
     // (same <=2 budget as the VideoTrack).
     std::unique_ptr<AudioTrackSource> active_src;
     std::unique_ptr<AudioTrackSource> next_src;
-    int     active_ci = -1;   // clip index of active_src (-1: none / in a gap)
+    int     active_ci = -1;   // clip index being STREAMED (-1: none / in a gap)
+    // Which clip active_src is actually loaded for, independent of active_ci.
+    // active_ci is reset to -1 to force a reposition (open(), clip out-point),
+    // but active_src stays open — so a seek back into the same clip must reuse
+    // it (cheap demux seek) instead of tearing it down and re-opening (which
+    // costs avformat_open_input + find_stream_info ≈ 400ms, the audible delay
+    // on pause→seek→play).
+    int     active_src_ci = -1;
     int     next_ci   = -1;   // clip index of next_src   (-1: none)
     int64_t cursor_ns = 0;    // timeline ns of the next sample to emit
 
@@ -76,14 +83,19 @@ struct AudioTrack::Impl {
     }
 
     Result<void> activate(int ci) {
-        if (active_ci == ci && active_src) { prefetch(ci + 1); return ok(); }
+        // Reuse the already-open source for this clip even when active_ci was
+        // reset to -1 (open()/out-point). A seek within the same clip is then a
+        // cheap demux seek, not a teardown + avformat re-open.
+        if (active_src && active_src_ci == ci) { active_ci = ci; prefetch(ci + 1); return ok(); }
         if (next_ci == ci && next_src) {
             active_src = std::move(next_src);
+            active_src_ci = ci;
             next_ci = -1;
         } else {
             auto s = make_source(ci);
             if (!s) return fail(ErrorCode::IoFailed, "AudioTrack: clip open failed");
             active_src = std::move(s);
+            active_src_ci = ci;
         }
         active_ci = ci;
         prefetch(ci + 1);
@@ -198,7 +210,7 @@ Result<void> AudioTrack::open() {
 void AudioTrack::close() {
     impl_->active_src.reset();
     impl_->next_src.reset();
-    impl_->active_ci = impl_->next_ci = -1;
+    impl_->active_ci = impl_->active_src_ci = impl_->next_ci = -1;
 }
 
 Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) {

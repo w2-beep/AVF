@@ -136,6 +136,19 @@ struct Editor::Impl {
     bool                                  audio_running = false;  // produce vs idle
     bool                                  audio_dirty   = false;  // (re)seek pending
     ClockTime                             audio_start{0};         // (re)start cursor
+    // Prime (pre-stage) the audio ring at audio_start WITHOUT playing, so a
+    // seek-while-paused has fresh PCM buffered by the time the user taps play —
+    // the resume then fades in instantly instead of waiting on a post-tap demux
+    // seek + decode. One-shot: the audio_loop seeks + fills the ring, then parks.
+    bool                                  audio_prime   = false;
+    // Prime matching by seek "generation" rather than by position: cursor
+    // (tl_last_applied) is the presented *video* frame pts, which lives on a
+    // different grid than the audio seek target, so exact position equality is
+    // unreliable. Instead every paused seek bumps audio_seek_gen; the prime
+    // stamps audio_primed_gen with the gen it finished staging; play() treats a
+    // match as "ring already holds audio for the latest seek" → plain-resume.
+    uint64_t                              audio_seek_gen   = 0;  // bumped per paused seek
+    uint64_t                              audio_primed_gen = 0;  // gen the ring is staged for
     void                                  audio_loop();
 
     std::thread                           tl_thread;
@@ -762,11 +775,11 @@ void Editor::Impl::audio_loop() {
 
     std::vector<int16_t> s16;
 
-    // Convert one canonical block to S16 and write it to the ring, blocking on a
-    // full ring. Returns false if pause/seek/stop interrupted the write.
-    auto write_block = [&](android::AudioBlock& b) -> bool {
+    // Convert one canonical block to interleaved S16 in `s16`. Returns the byte
+    // count of the converted block (0 for an empty block).
+    auto to_s16 = [&](android::AudioBlock& b) -> size_t {
         const int64_t frames = b.frames;
-        if (frames <= 0) return true;
+        if (frames <= 0) { s16.clear(); return 0; }
         s16.resize(static_cast<size_t>(frames) * android::kAudioChannels);
         if (b.silent || b.samples.empty()) {
             std::fill(s16.begin(), s16.end(), static_cast<int16_t>(0));
@@ -776,8 +789,15 @@ void Editor::Impl::audio_loop() {
                 s16[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
             }
         }
+        return s16.size() * sizeof(int16_t);
+    };
+
+    // Convert one canonical block to S16 and write it to the ring, blocking on a
+    // full ring. Returns false if pause/seek/stop interrupted the write.
+    auto write_block = [&](android::AudioBlock& b) -> bool {
+        size_t rem = to_s16(b);
+        if (rem == 0) return true;
         const auto* p = reinterpret_cast<const uint8_t*>(s16.data());
-        size_t rem = s16.size() * sizeof(int16_t);
         while (rem > 0) {
             {
                 std::lock_guard<std::mutex> lk(audio_mu);
@@ -794,32 +814,99 @@ void Editor::Impl::audio_loop() {
         return true;
     };
 
+    // `blk`, `primed`, and `pending` persist across pause/resume. A plain
+    // resume (no intervening seek) keeps the Mixer's position and the buffered
+    // ring, so we continue streaming instead of flushing + re-seeking — which
+    // re-decodes from scratch and stalls audio for hundreds of ms on resume.
+    android::AudioBlock blk;
+    bool primed  = false;  // Mixer positioned + a block fetched at least once
+    bool pending = false;  // `blk` fetched but not yet fully written to the ring
+
     for (;;) {
+        bool prime = false;
         {
             std::unique_lock<std::mutex> lk(audio_mu);
-            audio_cv.wait(lk, [this] { return audio_stop || audio_running; });
+            audio_cv.wait(lk, [this] {
+                return audio_stop || audio_running || audio_prime;
+            });
             if (audio_stop) return;
+            // Prime is a paused-only pre-stage; once play() flips audio_running
+            // we are a normal resume, not a prime.
+            prime       = audio_prime && !audio_running;
+            audio_prime = false;
         }
 
         ClockTime start;
+        bool      dirty;
+        uint64_t  gen;
         {
             std::lock_guard<std::mutex> lk(audio_mu);
             start       = audio_start;
+            dirty       = audio_dirty;
             audio_dirty = false;
+            gen         = audio_seek_gen;  // the seek this pass is staging for
         }
 
-        // (Re)anchor the producer at `start`: flush stale audio, seek the Mixer.
-        sink->flush_external();
-        android::AudioBlock blk;
-        if (auto rc = mixer->get_block_at(start, blk); !rc) {
-            std::unique_lock<std::mutex> lk(audio_mu);
-            audio_cv.wait_for(lk, std::chrono::milliseconds(20), [this] {
-                return audio_stop || audio_dirty || !audio_running;
-            });
-            if (audio_stop) return;
-            continue;
+        // (Re)anchor only on a real seek (or the very first start): flush stale
+        // audio and seek the Mixer to `start`. Otherwise this is a plain resume
+        // — fall straight through and keep streaming from where we paused.
+        if (dirty || !primed) {
+            sink->flush_external();
+            if (auto rc = mixer->get_block_at(start, blk); !rc) {
+                std::unique_lock<std::mutex> lk(audio_mu);
+                audio_cv.wait_for(lk, std::chrono::milliseconds(20), [this] {
+                    return audio_stop || audio_dirty || audio_running || audio_prime;
+                });
+                if (audio_stop) return;
+                continue;  // primed stays false → retry the seek next wake
+            }
+            primed  = true;
+            pending = true;  // the freshly-seeked block still needs writing
         }
-        if (!write_block(blk)) continue;
+
+        if (prime) {
+            // Pre-stage PCM at the freshly-sought position WITHOUT playing. The
+            // sink is Paused, so its callback emits silence and does NOT drain
+            // the ring — the audio we stage here survives until the next play(),
+            // which then fades in instantly. We only stage ~kPrimeTargetBytes
+            // (≈1s), not a full ring: decode runs many× realtime, so that's
+            // plenty to bridge the resume until normal streaming tops the ring
+            // back up — no point spending the decode burst to fill all ~5.5s.
+            constexpr size_t kPrimeTargetBytes =
+                static_cast<size_t>(android::kAudioRate) *
+                android::kAudioChannels * sizeof(int16_t);  // ~1.0s S16 stereo
+            size_t staged = 0;
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lk(audio_mu);
+                    if (audio_stop) return;
+                    // A new seek or an actual play() supersedes this prime pass.
+                    if (audio_running || audio_dirty) break;
+                }
+                if (staged >= kPrimeTargetBytes) break;  // staged enough
+                if (pending) {
+                    const size_t bytes = to_s16(blk);
+                    if (bytes > 0) {
+                        if (sink->writable_external() < bytes) break;  // ring full
+                        sink->write_external(s16.data(), bytes);       // room ensured
+                        staged += bytes;
+                    }
+                    pending = false;
+                }
+                bool reos = false;
+                if (auto rc = mixer->advance_next(blk, reos); !rc) break;
+                if (reos) { pending = false; break; }  // timeline end; ring staged
+                pending = true;
+            }
+            // Publish that the ring is staged for this seek gen so play() can
+            // plain-resume — unless a newer seek already superseded us.
+            {
+                std::lock_guard<std::mutex> lk(audio_mu);
+                if (!audio_dirty && gen == audio_seek_gen)
+                    audio_primed_gen = gen;
+            }
+            continue;  // re-wait; play() resumes streaming from the staged ring
+        }
 
         // Stream forward until paused / sought / stopped / end-of-timeline.
         for (;;) {
@@ -828,11 +915,19 @@ void Editor::Impl::audio_loop() {
                 if (audio_stop) return;
                 if (!audio_running || audio_dirty) break;
             }
+            // Re-attempt the last (possibly pause-interrupted) block first; in
+            // the common full-ring case it had 0 bytes written so this is a
+            // clean continuation, not a duplicate.
+            if (pending) {
+                if (!write_block(blk)) break;  // interrupted again → stay pending
+                pending = false;
+            }
             bool reos = false;
             if (auto rc = mixer->advance_next(blk, reos); !rc) break;
             if (reos) {
                 // Timeline audio ended: stop feeding; the ring drains to silence
                 // while the device clock keeps advancing. Wait for a new command.
+                pending = false;
                 std::unique_lock<std::mutex> lk(audio_mu);
                 audio_cv.wait(lk, [this] {
                     return audio_stop || audio_dirty || !audio_running;
@@ -840,7 +935,9 @@ void Editor::Impl::audio_loop() {
                 if (audio_stop) return;
                 break;
             }
-            if (!write_block(blk)) break;
+            pending = true;
+            if (!write_block(blk)) break;  // pause/seek interrupted → retry later
+            pending = false;
         }
     }
 }
@@ -861,9 +958,20 @@ int64_t Editor::Impl::master_now_ns() const {
     int32_t rate = 0;
     if (!clk->sync_anchor(&sys_ns, &frame_pos, &rate) || rate <= 0) return -1;
 
+    // Device-timestamp freshness guard. sync_anchor returns the LAST sample
+    // getTimestamp produced; right after a (cold) stream start it can be a
+    // sys_ns far in the past (or getTimestamp briefly fails and the stale
+    // sample lingers). The interpolation term (now - sys_ns) would then explode
+    // and fling the master clock by ~that amount (observed: +965s → playhead to
+    // EOS, video stalls while audio plays). Reject an implausibly old/negative
+    // sample: until a fresh one lands, report "not ready" so pacing uses the
+    // wall clock (the device runs continuously now, so this self-heals fast).
+    const int64_t now    = monotonic_now_ns();
+    constexpr int64_t kMaxTimestampAgeNs = 500'000'000LL;  // 500ms
+    int64_t interp = now - sys_ns;
     if (!clk_anchored.load(std::memory_order_acquire)) {
-        if (monotonic_now_ns() <
-            clk_grace_deadline_ns.load(std::memory_order_acquire)) {
+        if (interp < 0 || interp > kMaxTimestampAgeNs) return -1;
+        if (now < clk_grace_deadline_ns.load(std::memory_order_acquire)) {
             return -1;
         }
         clk_frame_base.store(frame_pos, std::memory_order_release);
@@ -874,7 +982,11 @@ int64_t Editor::Impl::master_now_ns() const {
     const int64_t frame_base = clk_frame_base.load(std::memory_order_acquire);
     const int64_t media_base = clk_media_base_ns.load(std::memory_order_acquire);
     const int64_t played_ns  = (frame_pos - frame_base) * 1'000'000'000LL / rate;
-    return media_base + played_ns + (monotonic_now_ns() - sys_ns);
+    // Clamp the interpolation so a frozen device timestamp can never run the
+    // clock away after anchoring (steady state keeps interp at a few ms).
+    if (interp < 0) interp = 0;
+    if (interp > kMaxTimestampAgeNs) interp = kMaxTimestampAgeNs;
+    return media_base + played_ns + interp;
 }
 
 void Editor::Impl::invalidate_clock_anchor(int64_t media_ns, int64_t grace_ns) {
@@ -1092,9 +1204,12 @@ Result<void> Editor::prepare() {
     }
     {
         std::lock_guard<std::mutex> lk(impl_->audio_mu);
-        impl_->audio_stop    = false;
-        impl_->audio_running = false;
-        impl_->audio_dirty   = false;
+        impl_->audio_stop        = false;
+        impl_->audio_running     = false;
+        impl_->audio_dirty       = false;
+        impl_->audio_prime       = false;
+        impl_->audio_seek_gen    = 0;
+        impl_->audio_primed_gen  = 0;
     }
     impl_->audio_thread =
         std::thread([impl = impl_.get()] { impl->audio_loop(); });
@@ -1131,9 +1246,11 @@ Result<void> Editor::prepare() {
              impl_->clips.size());
 
     // Present the first frame: seek to the first clip's timeline start.
+    // Committed (interactive=false) so it primes the audio ring at the start —
+    // the first play() then fades in instantly, same as a settled seek+play.
     const ClockTime in =
         first->timeline_start.is_valid() ? first->timeline_start : ClockTime(0);
-    (void)seek(in);
+    (void)seek(in, /*interactive=*/false);
     return ok();
 }
 
@@ -1170,7 +1287,27 @@ Result<void> Editor::seek(ClockTime position, bool interactive) {
             impl_->audio_cv.notify_all();
         }
     } else {
-        // 暂停：音频读取器是空闲的。现在定位视频帧并保持。延迟音频重新定位到下一个 play()，以便我们不会在这里过早启动读取器。
+        // 暂停态 seek。每次都 bump audio_seek_gen 让旧的预填失效。
+        //
+        // 只有 committed（interactive=false，即点按/拖动松手/静止后的落点）才真正
+        // "预填"(prime)：让 mix 工作线程现在 flush + seek + 解码填充约 1s 到 ring
+        // （sink 仍 Paused，回调静音且不抽干 ring，预填 PCM 得以保留），随后的
+        // play() 就能像普通 resume 一样从缓冲 ring 立即淡入。
+        //
+        // 拖动中的 interactive seek 不 prime——否则每个中间帧都 flush+seek 音频
+        // demux（实测拖一次产生十几次音频 seq seek），既浪费又把音频解码器打到
+        // 饥饿，最终落点反而填不上。它们只 bump gen 使预填失效 + 置 tl_audio_dirty
+        // 兜底；真正的预填留给紧随其后的 committed 落点。
+        {
+            std::lock_guard<std::mutex> lk(impl_->audio_mu);
+            ++impl_->audio_seek_gen;          // invalidate any prior prime
+            if (!interactive) {
+                impl_->audio_start = position;
+                impl_->audio_dirty = true;     // prime pass reseeks the mixer
+                impl_->audio_prime = true;
+                impl_->audio_cv.notify_all();
+            }
+        }
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         impl_->tl_audio_dirty = true;
     }
@@ -1204,7 +1341,32 @@ Result<void> Editor::play() {
         return fail(ErrorCode::StateChangeFailed, "play: pipeline -> PLAYING");
     }
 
-    // 重新锚定主时钟到光标（当音频必须重新寻址时，有一个宽容窗口，以便时间线工作线程hold住寻址的视频帧，直到新的音频可听）。
+    {
+        std::lock_guard<std::mutex> lk(impl_->audio_mu);
+        impl_->audio_start = cursor;
+        // Only force an audio (re)seek when a seek/step actually moved the
+        // cursor while paused. A plain pause→resume leaves audio_dirty false so
+        // the mix worker continues from its current position and the buffered
+        // ring keeps the device fed — no flush + re-decode stall on resume.
+        //
+        // If a paused-seek already finished priming (pre-staging) the ring for
+        // the latest seek, the buffered PCM is correct: skip the reseek and
+        // plain-resume so the sink fades in instantly (no post-tap demux seek +
+        // decode). If prime hasn't finished (gen mismatch), fall back to
+        // reseeking. gen != 0 guards the fresh-start case (no seek yet).
+        const bool primed_hit = impl_->audio_seek_gen != 0 &&
+                                impl_->audio_primed_gen == impl_->audio_seek_gen;
+        if (audio_dirty && primed_hit) {
+            audio_dirty = false;
+        }
+        impl_->audio_dirty   = audio_dirty;
+        impl_->audio_running = true;
+        impl_->audio_cv.notify_all();
+    }
+
+    // 重新锚定主时钟到光标。仅当音频确需重新寻址时启用宽容窗口，让时间线工作线程
+    // hold 住 post-seek 视频帧直到新音频可听；预填命中的 resume 则无需 hold（音频
+    // 已缓冲，与普通 pause→resume 一样即时）。
     constexpr int64_t kSeekReanchorGraceNs = 150'000'000LL;
     impl_->invalidate_clock_anchor(
         cursor_ns, (audio_dirty && cursor_ns > 0) ? kSeekReanchorGraceNs : 0);
@@ -1217,14 +1379,8 @@ Result<void> Editor::play() {
     }
     impl_->tl_cv.notify_one();
 
-    {
-        std::lock_guard<std::mutex> lk(impl_->audio_mu);
-        impl_->audio_start   = cursor;
-        impl_->audio_dirty   = true;
-        impl_->audio_running = true;
-        impl_->audio_cv.notify_all();
-    }
-    AVF_INFO(TAG, "play: clock-paced advance started");
+    AVF_INFO(TAG, "play: clock-paced advance started (audio_reseek=%d)",
+             static_cast<int>(audio_dirty));
     return ok();
 }
 
@@ -1250,6 +1406,7 @@ Result<void> Editor::pause() {
     {
         std::lock_guard<std::mutex> lk(impl_->audio_mu);
         impl_->audio_running = false;
+        impl_->audio_prime   = false;  // no stale prime across this pause
         impl_->audio_cv.notify_all();
     }
     AVF_INFO(TAG, "pause: advance stopped, holding frame");
