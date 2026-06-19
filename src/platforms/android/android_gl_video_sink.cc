@@ -246,6 +246,7 @@ bool AndroidGLVideoSink::on_event(Pad* pad, EventPtr event) {
             }
             self->q_cv_.notify_all();
             self->frames_rendered_.store(0, std::memory_order_release);
+            self->external_presented_.store(0, std::memory_order_release);
             self->frames_dropped_.store(0, std::memory_order_release);
             return true;
         }
@@ -401,6 +402,7 @@ StateChangeReturn AndroidGLVideoSink::change_state_playing_to_paused() {
 
 StateChangeReturn AndroidGLVideoSink::change_state_paused_to_ready() {
     frames_rendered_.store(0, std::memory_order_release);
+    external_presented_.store(0, std::memory_order_release);
     frames_dropped_.store(0, std::memory_order_release);
     last_render_ns_.store(0, std::memory_order_release);
     rebase_time_ns_.store(0, std::memory_order_release);
@@ -1079,6 +1081,7 @@ bool AndroidGLVideoSink::maybe_present_scrub_() {
         set_render_stage_(RenderStage::Swap);
         eglSwapBuffers(egl_display_, egl_surface_);
         set_render_stage_(RenderStage::Idle);
+        external_presented_.fetch_add(1, std::memory_order_release);
         AVF_INFO(TAG, "scrub present: black (gap)");
         return true;
     }
@@ -1090,6 +1093,7 @@ bool AndroidGLVideoSink::maybe_present_scrub_() {
     if (drew) {
         set_render_stage_(RenderStage::Swap);
         eglSwapBuffers(egl_display_, egl_surface_);
+        external_presented_.fetch_add(1, std::memory_order_release);
     }
     set_render_stage_(RenderStage::Idle);
     AVF_INFO(TAG, "scrub present: tex=%u %dx%d drew=%d gl_err=0x%x", t,
@@ -1178,7 +1182,7 @@ void AndroidGLVideoSink::render_thread_main() {
             now_w - last_progress).count();
         AVF_INFO(TAG,
                  "heartbeat(%s): state=%s flushing=%d preroll_done=%d "
-                 "rendered=%llu dropped=%llu late_drops=%llu "
+                 "rendered=%llu ext_presented=%llu dropped=%llu late_drops=%llu "
                  "spins=%llu misses=%llu chain_calls=%llu long_pace=%llu "
                  "long_enq=%llu long_swap=%llu "
                  "q.size=%zu since_chain_ms=%lld since_swap_ms=%lld "
@@ -1188,6 +1192,7 @@ void AndroidGLVideoSink::render_thread_main() {
                  (int)flushing_.load(std::memory_order_acquire),
                  (int)first_preroll_done_.load(std::memory_order_acquire),
                  (unsigned long long)frames_rendered_.load(std::memory_order_acquire),
+                 (unsigned long long)external_presented_.load(std::memory_order_acquire),
                  (unsigned long long)frames_dropped_.load(std::memory_order_acquire),
                  (unsigned long long)late_drops_.load(std::memory_order_relaxed),
                  (unsigned long long)frame_acquire_spins_.load(std::memory_order_relaxed),

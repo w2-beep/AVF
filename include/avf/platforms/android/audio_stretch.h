@@ -16,11 +16,12 @@
 // Drive it from a single audio worker (the mix loop for preview, the audio
 // worker for export), the same threading contract as Mixer / AudioTrackSource.
 //
-// NOTE (first integration): process() passes `in.pts` straight through to the
-// output block. That ignores the algorithm's internal latency and the speed
-// remap of the timeline, which is fine for feeding the device ring but NOT yet
-// a correct media-clock mapping. Wiring speed into the master audio clock
-// (editor.cc audio_loop) is a deliberate follow-up.
+// Media clock (ADR-0017): per-clip Speed lives ENTIRELY inside the pull tree;
+// the master audio clock (master_now_ns) is deliberately UNTOUCHED, so timeline
+// media-time stays 1:1 with wall-clock. process() therefore passes `in.pts`
+// straight through — AudioTrack (stamp_active) does the timeline accounting on
+// the output frame count, and the algorithm's startup latency is cancelled at
+// the source by pre-roll (prime), not by remapping pts here.
 #pragma once
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
@@ -28,6 +29,7 @@
 #include <memory>
 #include <string>
 
+#include "avf/core/clip_time_map.h"                     // ClipTimeMap::kMin/kMaxSpeed
 #include "avf/platforms/android/audio_track_source.h"  // AudioBlock, kAudio*
 
 namespace avf {
@@ -70,8 +72,33 @@ public:
     // Drop all buffered state (e.g. after a seek) without emitting output.
     void reset();
 
-    static constexpr double kMinSpeed = 0.25;
-    static constexpr double kMaxSpeed = 4.0;
+    // --- Pre-roll alignment (ADR-0017) ----------------------------------
+    // A phase vocoder has startup latency: right after reset(), the first
+    // process() output is delayed by ~outputLatency() frames, which shows up
+    // as a constant audio-behind-video offset. Pre-roll removes it: feed the
+    // source region that ENDS at the seek point (the trimmed-away pre-in
+    // material), discard its warm-up output, and the next process() output is
+    // aligned to the seek point. No clip content is dropped.
+    //
+    // preroll_frames(speed) is exactly how many SOURCE frames to hand prime():
+    // the region [P - preroll_frames, P) for a seek point P. Caller silence-
+    // pads the front when fewer real source frames exist (P near source start).
+    [[nodiscard]] int64_t preroll_frames(double speed) const;
+
+    // Prime the algorithm from `frames` interleaved source frames ending at the
+    // desired output-start position, so the NEXT process() output aligns there.
+    // Replaces reset() at a seek when pre-roll material is available. `frames`
+    // should equal preroll_frames(speed); a non-positive count falls back to a
+    // plain reset().
+    void prime(const float* interleaved, int64_t frames, double speed);
+
+    // Faithful range: reuse ClipTimeMap's authoring clamp (ADR-0017) verbatim
+    // rather than redeclaring a literal, so AudioStretch can never drift tighter
+    // than the model — were it to, audio stretch and video frame selection
+    // (driven by the same Speed) would desync. The model layer (Editor::prepare)
+    // is the single place that clamps authored Speed.
+    static constexpr double kMinSpeed = ClipTimeMap::kMinSpeed;
+    static constexpr double kMaxSpeed = ClipTimeMap::kMaxSpeed;
 
 private:
     struct Impl;

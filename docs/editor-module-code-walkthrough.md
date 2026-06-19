@@ -148,7 +148,9 @@ pump 的状态和队列：
 - `playhead_ns`：consumer 当前播放头，驱动 decode-ahead 边界和 ring eviction。
 - 命令：`play()`、`pause()`、`seek(t)`、`advance_to(grid_t)`、`stop()`。
 
-播放时，pump 持续调用 `VideoTrack::advance_next()`，最多保持 16 帧 ahead，ring 最大 24 帧，并保留播放头附近的一小段历史。
+播放时，pump 持续调用 `VideoTrack::advance_next()` 维持 decode-ahead。预读深度按 **timeline 时长**度量：`kAheadNs`（500 ms）是想保持的 ahead 时长，`kRingMaxFrames`（24）只是纹理内存上限。这样 decode-ahead 在任意 Speed 下都对应相同的“可播放时长”——倍速时帧在 timeline 上更密、慢速时更疏，但缓冲的秒数一致（ADR-0018）。ring 同时保留播放头附近的一小段历史。
+
+eviction 由播放头驱动：`set_playhead()` 和 `push_frame()` 都会调用 `evict_locked()`。这修掉了原先“ring 满 → 停止 decode → 不再 push → 不再 evict”的死锁（2x 卡死的根因）。
 
 seek 时：
 
@@ -159,7 +161,7 @@ seek 时：
 
 paused frame step 的 forward 路径通过 `advance_to(grid_t)` 同步命令执行。pump 顺序 decode 到 ring 覆盖目标 grid time；若 floor frame 没有推进或没有可用 floor，会强制 `get_frame_at(grid_t, force_decode=true)` 打破卡住状态。
 
-`sample(t)` 是 consumer 侧只读操作：返回 ring 中最新的 `pts <= t` 的帧；如果 t 早于所有 ring frame，则返回最早帧，避免冷启动黑屏。它不做 decode 或 GL 工作。
+`sample(t, out, bracketed)` 是 consumer 侧只读操作：返回 ring 中最新的 `pts <= t` 的帧（ADR-0011 的零阶保持）；如果 t 早于所有 ring frame，则返回最早帧，避免冷启动黑屏。它不做 decode 或 GL 工作。可选的 `bracketed` 出参表示 t 是否被 ring 严格夹住（同时存在 `pts <= t` 和 `pts > t` 的解码帧）。因为 ring 内的帧是连续解码的，bracketed 即意味着返回帧就是覆盖 t 的真实帧——与 timeline 上的帧间距（即 Speed）无关，供合成器做 exact 判定（ADR-0018）。
 
 ### 5.4 Compositor：视频合成根
 
@@ -187,7 +189,13 @@ paused frame step 的 forward 路径通过 `advance_to(grid_t)` 同步命令执�
 - `Compositor::set_playhead(t)`：更新 playhead 并转发给 pump。
 - `Compositor::sample_composite(t, out, all_eos, allow_proxy)`：每条 track 先从 pump ring sample exact frame；若 exact 不够接近且允许 proxy，则尝试 Scrub Cache proxy；再 fallback 到 hold-last；最后才 black。拿到每轨 frame 后统一 synthesize + execute。
 
-`sample_composite()` 的 exact tolerance 当前是 200 ms。interactive seek 默认允许 proxy；step 会传 `allow_proxy=false`，避免先显示稀疏 proxy 再跳回 exact 的抖动。
+`sample_composite()` 的 exact 判定（ADR-0018）是 `bracketed || reached_eos() || diff <= 200 ms`：
+
+- **bracketed**：t 被 ring 严格夹住，返回帧就是覆盖 t 的真实帧，任意 Speed 下都判 exact。这是播放主体段的常态，修掉了旧的“慢速下相邻帧间距 >200 ms 被误判成 proxy”。
+- **reached_eos()**：泵已解码到结尾，最新帧就是正确的尾帧保持帧；慢速下尾帧驻留可能 >200 ms，这条避免片尾退化成低分代理。
+- **200 ms 容差**：仅在“未夹住且非 EOS”的前沿帧上参考，含义变成“前沿帧是否仍算 live 而非 underrun”。真正解码欠载（如极高倍速吞吐不够）超过 200 ms 才退代理，这是预期行为。
+
+interactive seek 默认允许 proxy；step 会传 `allow_proxy=false`，避免先显示稀疏 proxy 再跳回 exact 的抖动。
 
 ## 6. 音频链路
 
@@ -343,6 +351,7 @@ Scrub Cache 是 C++ core 内部填充的 proxy frame 缓存。Kotlin demo 只读
 - seek 时 Scrub Window center 跟随目标时间；pause 时 center snap 到 live playhead。
 - play 时 fill active = false，关闭 fill source；pause 时 fill active = true。
 - interactive seek 如果 exact ring frame 未准备好，`sample_composite()` 会按 scrub 方向取 at-or-before 或 at-or-after proxy，之后 pump 发布 exact frame 时通过 frame-ready callback 触发 repaint 收敛。
+- fill 密度和 eviction 是 **Speed-aware** 的（ADR-0018）：`VideoTrack::pick_interval()` 和 `run_sweep()` 用 `ClipTimeMap::timeline_at()` 把 source PTS 映射到 timeline，再决定采样密度；`ScrubCache::timeline_pts_locked()` 用每 clip 的 `speed` 做 source→timeline 换算，使驱逐 metric 也跟随 Speed。当前覆盖 **uniform speed**（M1）；speed 曲线（M2）需要把完整 `ClipTimeMap` 传入 `ScrubCache`，已在 `timeline_pts_locked` 留有 `TODO(ADR-0017 M2)`。
 
 ## 9. 特效、Layout、Opacity
 

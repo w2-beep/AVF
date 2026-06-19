@@ -335,6 +335,11 @@ private:
 
     // Stats.
     std::atomic<uint64_t> frames_rendered_{0};
+    // Frames put on screen via the external-2D / compositor present path
+    // (present_external_2d → maybe_present_scrub_). The timeline Compositor and
+    // all seek/step go through here, NOT the SurfaceTexture path that bumps
+    // frames_rendered_, so this is the real on-screen count for editor playback.
+    std::atomic<uint64_t> external_presented_{0};
     std::atomic<uint64_t> frames_dropped_{0};
     std::atomic<uint64_t> render_calls_{0};
     std::atomic<uint64_t> frame_acquire_spins_{0};

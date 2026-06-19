@@ -120,6 +120,22 @@ struct ClipDescriptor {
     // amplifying past clipping costs headroom rather than producing wraparound.
     float gain = 1.0f;
 
+    // Per-clip playback Speed (ADR-0017). 1.0 = unchanged; 2.0 plays the source
+    // twice as fast so the clip occupies HALF its untrimmed timeline length;
+    // 0.5 = half speed. The clip's timeline duration is DERIVED from this (and
+    // the trim), not the raw (source_out - source_in). Clamped to [0.1, 10] at
+    // prepare. Whether pitch tracks Speed is governed by `pitch_follow` below.
+    // M1 supports a single uniform Speed per clip.
+    double speed = 1.0;
+
+    // Per-clip Pitch Follow (剪映's 声音变调, ADR-0017 / M1-03). Default OFF =
+    // pitch preserved as Speed changes (the common path). ON = pitch tracks
+    // Speed (faster is higher-pitched, the "chipmunk" effect), realised through
+    // the same AudioStretch path as a 12·log2(Speed)-semitone transpose, so the
+    // output frame count — and therefore clip timeline duration and A/V sync —
+    // is identical to the off case. Orthogonal to Speed magnitude.
+    bool pitch_follow = false;
+
     // Per-clip video opacity for the Compositor's "over" blend (ADR-0008,
     // issue 0013). Range [0.0, 1.0] (clamped on use); 1.0 = fully opaque,
     // 0.0 = fully transparent (lower tracks show through). Track order is the

@@ -3,9 +3,14 @@
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <utility>
+#include <vector>
 
 #include "avf/core/logger.h"
+#include "avf/core/placed_clip_map.h"
+#include "avf/platforms/android/audio_stretch.h"
 
 namespace avf {
 namespace android {
@@ -29,8 +34,12 @@ struct AudioTrack::Impl {
         ClockTime   source_in{0};
         ClockTime   source_out{kClockTimeNone};
         ClockTime   timeline_start{0};
-        ClockTime   timeline_end{0};
-        float       gain = 1.0f;
+        float       gain  = 1.0f;
+        double      speed = 1.0;      // per-clip Speed (ADR-0017)
+        bool        pitch_follow = false;  // 声音变调 (ADR-0017 / M1-03)
+        // Placement + Speed remap; built in open() once source_out is resolved.
+        // Single source of truth for timeline_end and the absolute remap (ADR-0017).
+        PlacedClipMap placed;
     };
 
     std::string         name;
@@ -51,16 +60,134 @@ struct AudioTrack::Impl {
     int     next_ci   = -1;   // clip index of next_src   (-1: none)
     int64_t cursor_ns = 0;    // timeline ns of the next sample to emit
 
+    // Per-clip time-stretch (ADR-0017). One instance serves the active clip; a
+    // session spans one continuous decode run and is reset() at every seek /
+    // clip switch (a discontinuity breaks the algorithm's continuity). Output
+    // is in TIMELINE frames, so stamp_active's timeline accounting is unchanged.
+    AudioStretch stretch{name + ".stretch"};
+    bool         stretch_open = false;
+
+    // Clip whose stretch latency tail still needs draining (M1-05). Set when a
+    // clip's source reaches EOS before its timeline frame budget is met: the
+    // missing frames are the algorithm's output latency still buffered inside
+    // the stretcher. The next advance_next() flush()es them so the clip's audio
+    // is whole instead of snapping the cursor forward (an audible boundary gap).
+    // -1 = nothing pending. Cleared on seek (a discontinuity discards the tail).
+    int          pending_flush_ci = -1;
+
     // --- helpers (mirror VideoTrack) -------------------------------------------
+    // timeline time (absolute) -> source time, via the clip's Speed map.
     ClockTime source_time_for(int ci, int64_t tl_ns) const {
         const auto& c = clips[ci];
-        return c.source_in + (ClockTime(tl_ns) - c.timeline_start);
+        return c.placed.source_at_timeline(ClockTime(tl_ns));
+    }
+
+    // (Re)start a stretch session for clip ci and ZERO its startup latency via
+    // pre-roll (ADR-0017). Called at every seek / clip switch — NOT between
+    // consecutive streaming blocks (continuity is kept there).
+    //
+    // A phase vocoder, right after reset(), needs ~outputLatency() output frames
+    // before it emits aligned content, which reads as a constant audio-behind-
+    // video offset. Pre-roll removes it: we feed the source region that ENDS at
+    // the seek point P (= the trimmed-away pre-in material, NOT clip output) so
+    // the next process() output is aligned to P. No clip content is dropped.
+    //
+    // The pre-roll read seeks active_src backward to [P-L, P); the CALLER must
+    // reposition it to P (a cheap demux seek) afterward before streaming. On any
+    // failure / when no pre-roll is needed we fall back to a plain reset(), i.e.
+    // the previous (latency-offset) behaviour — never worse than before.
+    void prime_stretch(int ci) {
+        if (!stretch_open) {
+            stretch.open(kAudioRate, kAudioChannels);
+            stretch_open = true;
+        }
+        const double spd = clips[ci].placed.speed_at_timeline(ClockTime(cursor_ns));
+        // Pitch Follow (声音变调, M1-03): off (default) preserves pitch across
+        // Speed; on makes pitch track Speed via a 12·log2(Speed)-semitone
+        // transpose on the SAME AudioStretch path, so the output frame count —
+        // and therefore A/V timing — is identical to the off case. Uniform Speed
+        // (M1) is constant per clip, so setting it once per session here is exact.
+        stretch.set_pitch_semitones(
+            clips[ci].pitch_follow ? 12.0 * std::log2(spd) : 0.0);
+        const int64_t L = stretch.preroll_frames(spd);  // source frames to feed
+        if (L <= 0 || !active_src) {
+            stretch.reset();
+            return;
+        }
+
+        // Pre-roll source region [real_start, P); silence-pad the front when
+        // fewer than L real frames exist before P (clip near the source start).
+        const int64_t P_ns        = source_time_for(ci, cursor_ns).nanoseconds();
+        int64_t       real_start  = P_ns - frames_to_ns(L);
+        if (real_start < 0) real_start = 0;
+        int64_t real_frames = ns_to_frames(P_ns - real_start);
+        if (real_frames > L) real_frames = L;
+        if (real_frames < 0) real_frames = 0;
+        const int64_t silence_pad = L - real_frames;
+
+        std::vector<float> buf(static_cast<size_t>(L) * kAudioChannels, 0.0f);
+
+        if (real_frames > 0) {
+            AudioBlock blk;
+            auto rc = active_src->get_block_at(ClockTime(real_start), blk);
+            if (!rc) {
+                // Couldn't fetch the real pre-roll region: fall back to a plain
+                // reset() (the latency-offset behaviour) rather than priming the
+                // stretcher with the zero-filled buffer, which would feed audible
+                // silence across the whole pre-roll span (header note / ADR-0017).
+                stretch.reset();
+                return;
+            }
+            int64_t got   = 0;
+            bool    first = true;
+            bool    eos   = false;
+            for (;;) {
+                if (!first) {
+                    if (auto rc2 = active_src->advance_next(blk, eos); !rc2) break;
+                }
+                first = false;
+                if (blk.frames > 0) {
+                    const int64_t take =
+                        std::min<int64_t>(blk.frames, real_frames - got);
+                    if (take > 0 && !blk.silent && !blk.samples.empty()) {
+                        const size_t dst0 =
+                            (static_cast<size_t>(silence_pad) + got) * kAudioChannels;
+                        const size_t cnt = static_cast<size_t>(take) * kAudioChannels;
+                        std::copy(blk.samples.begin(), blk.samples.begin() + cnt,
+                                  buf.begin() + dst0);
+                    }
+                    got += (take > 0 ? take : 0);
+                }
+                if (got >= real_frames || eos) break;
+            }
+        }
+
+        // prime() runs its own reset() + outputSeek(); after it the next
+        // process() output is aligned to P. The caller re-seeks active_src to P.
+        stretch.prime(buf.data(), L, spd);
+    }
+
+    // Transform one SOURCE block into a TIMELINE-frame block for clip ci. A
+    // silent block is scaled by 1/speed without invoking the vocoder; otherwise
+    // it runs through AudioStretch at the block's instantaneous Speed (constant
+    // for uniform M1; map slope for an M2 curve).
+    void stretch_into(int ci, const AudioBlock& src, AudioBlock& tl) {
+        const double spd = clips[ci].placed.speed_at_timeline(ClockTime(cursor_ns));
+        if (src.silent || src.samples.empty()) {
+            const int64_t out_frames =
+                std::max<int64_t>(0, std::lround(src.frames / (spd > 0 ? spd : 1.0)));
+            tl.samples.clear();
+            tl.frames = out_frames;
+            tl.silent = true;
+            tl.pts    = src.pts;
+            return;
+        }
+        stretch.set_speed(spd);
+        stretch.process(src, tl);  // tl.frames = round(src.frames / spd)
     }
     int find_clip_at(int64_t tl_ns) const {
         for (int i = 0; i < (int)clips.size(); ++i) {
-            if (tl_ns >= clips[i].timeline_start.nanoseconds() &&
-                tl_ns <  clips[i].timeline_end.nanoseconds())
-                return i;
+            if (clips[i].placed.contains(ClockTime(tl_ns))) return i;
         }
         return -1;
     }
@@ -122,10 +249,10 @@ struct AudioTrack::Impl {
     // is scaled in-place during the copy (per-clip gain, ADR-0007); the Mixer
     // is responsible for soft-limiting after summing tracks so amplifying past
     // 1.0 here only erodes headroom, never wraps.
-    bool stamp_active(AudioBlock& blk, AudioBlock& out, bool src_eos) {
-        const auto& c = clips[active_ci];
+    bool stamp_active(int ci, AudioBlock& blk, AudioBlock& out, bool src_eos) {
+        const auto& c = clips[ci];
         int64_t remaining =
-            ns_to_frames(c.timeline_end.nanoseconds() - cursor_ns);
+            ns_to_frames(c.placed.timeline_end().nanoseconds() - cursor_ns);
         if (remaining < 0) remaining = 0;
         int64_t n = blk.frames;
         bool ended = src_eos;
@@ -142,7 +269,7 @@ struct AudioTrack::Impl {
             out.pts    = ClockTime(cursor_ns);
             out.silent = true;
             cursor_ns += frames_to_ns(n);
-            if (at_boundary) cursor_ns = c.timeline_end.nanoseconds();
+            if (at_boundary) cursor_ns = c.placed.timeline_end().nanoseconds();
             return ended;
         }
         const auto first = blk.samples.begin();
@@ -162,7 +289,7 @@ struct AudioTrack::Impl {
         out.silent = false;
         cursor_ns += frames_to_ns(n);
         // 如果到达边界，将 cursor_ns 设置为 clip 的结束时间
-        if (at_boundary) cursor_ns = c.timeline_end.nanoseconds();
+        if (at_boundary) cursor_ns = c.placed.timeline_end().nanoseconds();
         return ended;
     }
 };
@@ -181,6 +308,8 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
         rt.source_out     = c.source_out;
         rt.timeline_start = c.timeline_start;
         rt.gain           = c.gain;
+        rt.speed          = c.speed;
+        rt.pitch_follow   = c.pitch_follow;
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -200,10 +329,29 @@ Result<void> AudioTrack::open() {
             return fail(ErrorCode::InvalidArgument,
                         "AudioTrack: clip missing source_out (required for multi-clip)");
         }
-        c.timeline_end = c.timeline_start + (c.source_out - c.source_in);
+        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start);
+    }
+    // Clip layout (one line per clip, at open() only): authored Speed vs the
+    // effective source-span/timeline-span ratio — a cross-check that the Speed
+    // map is actually applied (ratio should ≈ speed).
+    for (int i = 0; i < (int)impl_->clips.size(); ++i) {
+        const auto& c = impl_->clips[i];
+        const int64_t src_ms = (c.source_out.nanoseconds() - c.source_in.nanoseconds()) / 1'000'000;
+        const int64_t tl0_ms = c.timeline_start.nanoseconds() / 1'000'000;
+        const int64_t tl1_ms = c.placed.timeline_end().nanoseconds() / 1'000'000;
+        const int64_t tl_ms  = tl1_ms - tl0_ms;
+        AVF_INFO(TAG,
+                 "[%s] clip %d layout: speed=%.3f src=[%lld,%lld]ms (%lldms) "
+                 "tl=[%lld,%lld]ms (%lldms) ratio=%.3f",
+                 impl_->name.c_str(), i, c.speed,
+                 (long long)(c.source_in.nanoseconds() / 1'000'000),
+                 (long long)(c.source_out.nanoseconds() / 1'000'000),
+                 (long long)src_ms, (long long)tl0_ms, (long long)tl1_ms, (long long)tl_ms,
+                 tl_ms > 0 ? (double)src_ms / (double)tl_ms : 0.0);
     }
     impl_->cursor_ns = impl_->clips[0].timeline_start.nanoseconds();
     impl_->active_ci = -1;  // not yet streaming; first advance_next jumps in
+    impl_->pending_flush_ci = -1;
     return ok();
 }
 
@@ -211,11 +359,15 @@ void AudioTrack::close() {
     impl_->active_src.reset();
     impl_->next_src.reset();
     impl_->active_ci = impl_->active_src_ci = impl_->next_ci = -1;
+    impl_->pending_flush_ci = -1;
 }
 
 Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) {
     auto& I = *impl_;
     I.cursor_ns = timeline_time.is_valid() ? timeline_time.nanoseconds() : 0;
+    // A seek is a discontinuity: any pending boundary tail belongs to the old
+    // position and must not bleed into the new one (M1-05).
+    I.pending_flush_ci = -1;
     // NOTE: do NOT reset active_ci here. activate(ci) below reuses the already-
     // open AudioTrackSource when the target time lands on the same clip and
     // just seeks within it (cheap demux seek). Forcing active_ci = -1 defeated
@@ -237,11 +389,16 @@ Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) 
         return ok();
     }
     if (auto rc = I.activate(ci); !rc) return rc;
+    I.active_ci = ci;
+    // Seek/re-anchor: prime the stretch with pre-roll (moves active_src back to
+    // [P-L, P)), THEN reposition to P and stream — first output aligns to P.
+    I.prime_stretch(ci);
     AudioBlock blk;
     if (auto rc = I.active_src->get_block_at(I.source_time_for(ci, I.cursor_ns), blk); !rc)
         return rc;
-    I.active_ci = ci;
-    (void)I.stamp_active(blk, out, /*src_eos=*/false);
+    AudioBlock tblk;
+    I.stretch_into(ci, blk, tblk);
+    (void)I.stamp_active(ci, tblk, out, /*src_eos=*/false);
     return ok();
 }
 
@@ -249,27 +406,62 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
     auto& I = *impl_;
     reached_eos = false;
 
-    // 循环读取下一帧，直到到达 EOS 或达到最大循环次数
-    for (int guard = 0; guard <= (int)I.clips.size() + 1; ++guard) {
+    // 循环读取下一帧，直到到达 EOS 或达到最大循环次数。每个 clip 边界最多额外
+    // 引入一次 flush 的 continue（M1-05），故上限放宽到 2·clips + 2。
+    for (int guard = 0; guard <= 2 * (int)I.clips.size() + 2; ++guard) {
+        // A clip's source ended short of its frame budget: drain the stretch
+        // latency tail so the clip's audio is whole, then pad the cursor to the
+        // exact budget before moving on (M1-05). One flush() yields the whole
+        // tail; trim it to the remaining budget. Done BEFORE any activate/prime
+        // (which would reset the stretcher and lose the tail).
+        if (I.pending_flush_ci >= 0) {
+            const int fc = I.pending_flush_ci;
+            I.pending_flush_ci = -1;
+            const int64_t end_ns = I.clips[fc].placed.timeline_end().nanoseconds();
+            AudioBlock tail;
+            I.stretch.flush(tail);
+            bool emitted = false;
+            if (tail.frames > 0) {
+                I.stamp_active(fc, tail, out, /*src_eos=*/true);
+                emitted = out.frames > 0;
+            }
+            I.cursor_ns = end_ns;   // pad to the exact frame budget
+            I.active_ci = -1;
+            if (emitted) return ok();
+            continue;
+        }
         // 活跃的音频块，继续读取下一帧
         if (I.active_ci >= 0) {
-            if (I.cursor_ns >= I.clips[I.active_ci].timeline_end.nanoseconds()) {
+            if (I.cursor_ns >= I.clips[I.active_ci].placed.timeline_end().nanoseconds()) {
                 I.active_ci = -1;  // out-point reached exactly; fall through
             } else {
                 AudioBlock blk;
                 bool src_eos = false;
                 if (auto rc = I.active_src->advance_next(blk, src_eos); !rc) return rc;
                 if (blk.frames > 0) {
-                    const bool ended = I.stamp_active(blk, out, src_eos);
+                    AudioBlock tblk;  // continuous streaming: keep stretch session
+                    I.stretch_into(I.active_ci, blk, tblk);
+                    const bool ended = I.stamp_active(I.active_ci, tblk, out, src_eos);
                     if (!ended) return ok();
-                    // Emitted the clip's tail. If the tail was sub-frame (0
-                    // frames), keep going to the next clip; otherwise deliver it.
+                    // Emitted the clip's tail. If the source ended before the
+                    // frame budget was met (cursor short of timeline_end), the
+                    // shortfall is the stretch latency tail — drain it next call
+                    // (M1-05). A budget met by streaming snaps the cursor to
+                    // timeline_end, so the buffered tail is beyond this clip and
+                    // is discarded.
+                    const int ended_ci = I.active_ci;
                     I.active_ci = -1;
+                    const int64_t end_ns =
+                        I.clips[ended_ci].placed.timeline_end().nanoseconds();
+                    const bool short_budget = I.cursor_ns < end_ns;
+                    if (short_budget) I.pending_flush_ci = ended_ci;
                     if (out.frames > 0) return ok();
                     continue;
                 }
-                // No frames + EOS: clip produced nothing more.
-                I.cursor_ns = I.clips[I.active_ci].timeline_end.nanoseconds();
+                // No frames + EOS: clip produced nothing more. Its budget is
+                // unmet, so the latency tail is still buffered — drain it next
+                // call (M1-05) rather than snapping the cursor (a boundary gap).
+                I.pending_flush_ci = I.active_ci;
                 I.active_ci = -1;
             }
         }
@@ -278,12 +470,17 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
         const int ci = I.find_clip_at(I.cursor_ns);
         if (ci >= 0) {
             if (auto rc = I.activate(ci); !rc) return rc;
+            I.active_ci = ci;
+            // Entered a new clip: prime the stretch with pre-roll (moves
+            // active_src back to [P-L, P)), THEN reposition to P and stream.
+            I.prime_stretch(ci);
             AudioBlock blk;
             if (auto rc = I.active_src->get_block_at(I.source_time_for(ci, I.cursor_ns),
                                                      blk); !rc)
                 return rc;
-            I.active_ci = ci;
-            (void)I.stamp_active(blk, out, /*src_eos=*/false);
+            AudioBlock tblk;
+            I.stretch_into(ci, blk, tblk);
+            (void)I.stamp_active(ci, tblk, out, /*src_eos=*/false);
             if (out.frames > 0) return ok();
             // Landed exactly on this clip's out-point (sub-frame remainder):
             // the cursor was snapped to timeline_end; resolve the next clip.
@@ -311,7 +508,7 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
 ClockTime AudioTrack::duration() const noexcept {
     ClockTime d{0};
     for (const auto& c : impl_->clips) {
-        if (c.timeline_end > d) d = c.timeline_end;
+        if (c.placed.timeline_end() > d) d = c.placed.timeline_end();
     }
     return impl_->clips.empty() ? kClockTimeNone : d;
 }

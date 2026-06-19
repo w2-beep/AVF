@@ -96,7 +96,14 @@ public:
     // gap contributes a black CachedFrame. Returns false only before the first
     // frame is ever produced (cold start) — caller should hold its previous
     // composite. `out.pts` is timeline-time.
-    bool sample(ClockTime t, CachedFrame& out);
+    //
+    // If `bracketed` is non-null it is set true iff t falls strictly inside the
+    // decoded ring's covered span (a frame <= t AND a frame > t are both
+    // resident). A bracketed sample IS the exact held frame for t at any Speed,
+    // so the consumer can treat it as exact without a timeline-distance
+    // tolerance — slow-mo frames sit far apart in timeline yet are still exact.
+    // Only an unbracketed sample (t at/beyond ring max) is a possible underrun.
+    bool sample(ClockTime t, CachedFrame& out, bool* bracketed = nullptr);
 
     // Read-only, non-blocking lookup against the track's persistent Scrub Cache
     // (ADR-0013, issue 0026). `t` is TIMELINE time; the underlying VideoTrack

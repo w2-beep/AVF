@@ -1,0 +1,13 @@
+---
+description: How to fetch the AVF demo device log
+alwaysApply: true
+---
+
+# 看日志：直接从手机拉
+
+用户说「看日志 / 看一下日志 / 日志」时，**直接从已连接的 Android 设备拉取**，不要反问路径。
+
+- adb：`~/Library/Android/sdk/platform-tools/adb`（不在 PATH 上，用全路径）
+- 设备日志：`/sdcard/AVF/avf-demo.log`
+- 取法：`~/Library/Android/sdk/platform-tools/adb pull /sdcard/AVF/avf-demo.log <临时文件>` 后用 Read 读；或 `adb shell cat` 直接看尾部。
+- 设备走的是无线 adb（`adb devices` 能看到 `_adb-tls-connect`）。若 `adb devices` 为空，先提示用户连一下，不要凭空编日志内容。

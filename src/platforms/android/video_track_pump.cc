@@ -15,10 +15,19 @@ namespace {
 const char* const TAG = "avf::VideoTrackPump";
 
 /**
- * 解码提前边界。pump最多保持kAheadFrames个解码帧在播放头之后，并且永远不会让ring超过kRingMax。
+ * 解码提前边界（ADR-0017 变速）。
+ *
+ * 预读量按 **timeline 时长** 衡量，而不是帧数：ring 里的帧是 timeline 时间戳的，
+ * 变速后帧在 timeline 上的疏密随 speed 变化（2x 更密、0.5x 更疏）。若按帧数预读，
+ * 同样的 16 帧在 2x 下只值 ~256ms、5x 下只值 ~51ms 缓冲，抗抖动余量随 speed 缩水；
+ * 慢速则又会缓冲远超所需的 timeline。改成“保持 playhead 之后 kAheadNs 的 timeline”，
+ * 任意 speed 都有一致的缓冲深度。
+ *
+ * kRingMaxFrames 仅作 **内存上限**（解码纹理数）：高 speed 想缓冲 kAheadNs 但被帧数
+ * 顶住时，就缓冲到内存允许的上限为止；低 speed 在到达帧数上限前就先满足了 kAheadNs。
  */
-constexpr size_t  kAheadFrames   = 16;
-constexpr size_t  kRingMax        = 24;
+constexpr int64_t kAheadNs        = 500'000'000LL;  // 预读 500ms timeline
+constexpr size_t  kRingMaxFrames  = 24;             // 内存上限（纹理数）
 // 保持一小段历史在播放头之后，以便在composition tick有小幅度后退时，仍然命中缓存的帧而不是冷样本。
 constexpr int64_t kEvictMarginNs  = 120'000'000LL;  // 120ms
 }  // namespace
@@ -75,20 +84,38 @@ struct VideoTrackPump::Impl {
     std::atomic<bool>    eos{false};
     ClockTime            duration{kClockTimeNone};
 
-    // 解码是否需要
+    // Snapshot the ring's size and farthest (max) pts under ring_mu (caller must
+    // NOT hold ring_mu). Drives the decode gate: `size` vs the memory ceiling and
+    // `max_ns` vs the timeline-depth target. max_ns = INT64_MIN if the ring holds
+    // no valid-pts frame.
+    void ring_stats(size_t& size, int64_t& max_ns) {
+        std::lock_guard<std::mutex> lk(ring_mu);
+        size = ring.size();
+        max_ns = INT64_MIN;
+        for (const auto& e : ring) {
+            if (!e.pts.is_valid()) continue;
+            const int64_t p = e.pts.nanoseconds();
+            if (p > max_ns) max_ns = p;
+        }
+    }
+
+    // 解码是否需要。预读量按 timeline 时长（kAheadNs）衡量，ring 帧数仅作内存上限
+    // （kRingMaxFrames）——见文件头常量注释。
     bool decode_wanted() {
         if (eos.load(std::memory_order_relaxed)) return false;
         const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(ring_mu);
-        if (ring.size() >= kRingMax) return false;
-        size_t ahead = 0;
-        for (const auto& e : ring) {
-            if (e.pts.is_valid() && e.pts.nanoseconds() > ph) ++ahead;
-        }
-        return ahead < kAheadFrames;
+        size_t size; int64_t mx;
+        ring_stats(size, mx);
+        // timeline 缓冲深度 = 最远帧 pts - playhead（无帧/全落后则为 0）。
+        const int64_t ahead_ns = (mx == INT64_MIN || mx <= ph) ? 0 : (mx - ph);
+        const bool ring_full  = size >= kRingMaxFrames;   // memory ceiling
+        const bool ahead_full = ahead_ns >= kAheadNs;     // timeline-depth ceiling
+        return !(ring_full || ahead_full);
     }
 
     // 移除过时的帧，但始终保留当前覆盖播放头的帧（最新的pts <= ph的帧）以及它之后的所有帧。ring_mu由调用者持有。
+    // 纯粹是播放头的函数：push_frame（解码推进时）与 set_playhead（播放头推进时）
+    // 都会调用它，二者任一推进都能回收落后帧——这正是 ring-full 自锁的解药。
     void evict_locked() {
         const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
         while (ring.size() > 1) {
@@ -99,7 +126,7 @@ struct VideoTrackPump::Impl {
             if (s_ns <= ph - kEvictMarginNs) ring.pop_front();
             else break;
         }
-        while (ring.size() > kRingMax) ring.pop_front();
+        while (ring.size() > kRingMaxFrames) ring.pop_front();
     }
 
     void push_frame(const CachedFrame& f) {
@@ -108,7 +135,7 @@ struct VideoTrackPump::Impl {
             ring.push_back(f);
             evict_locked();
         }
-        // 唤醒时间线工作线程，以便一个暂停的seek图片可以从代理到精确地收敛。
+        // 唤醒时间线工作线程，以便一个暂停的 seek 图片可以从代理收敛到精确帧。
         if (frame_ready_cb) frame_ready_cb();
     }
 
@@ -124,6 +151,7 @@ struct VideoTrackPump::Impl {
         }
         if (src_eos) {
             eos.store(true, std::memory_order_relaxed);
+            AVF_INFO(TAG, "[%s] decode latched EOS", name.c_str());
             return;
         }
         push_frame(f);
@@ -366,12 +394,14 @@ void VideoTrackPump::play() {
         std::lock_guard<std::mutex> lk(impl_->cmd_mu);
         impl_->playing_ = true;
     }
+    AVF_INFO(TAG, "[%s] pump play()", impl_->name.c_str());
     impl_->cmd_cv.notify_all();
 }
 
 void VideoTrackPump::pause() {
     std::lock_guard<std::mutex> lk(impl_->cmd_mu);
     impl_->playing_ = false;
+    AVF_INFO(TAG, "[%s] pump pause()", impl_->name.c_str());
 }
 
 void VideoTrackPump::seek(ClockTime timeline_t) {
@@ -422,22 +452,51 @@ void VideoTrackPump::set_playhead(ClockTime t) noexcept {
         std::lock_guard<std::mutex> lk(impl_->cmd_mu);
         impl_->playhead_ns.store(t.is_valid() ? t.nanoseconds() : 0,
                                  std::memory_order_relaxed);
+
+        // Eviction tracks the playhead, not decode. A moved playhead retires the
+        // frames that fell behind it, freeing ring slots right here. Without this
+        // the ring would only drain inside push_frame — and at speed>1 the
+        // timeline-stamped frames pack denser, so the ring hits kRingMaxFrames
+        // *before* the kAheadNs depth target. The ring-full gate then stops
+        // decode, no push fires, nothing evicts, and the pump self-locks (video
+        // freezes while audio keeps playing). Draining on the playhead keeps the
+        // ahead-depth the sole steady-state gate at any speed. Lock order matches
+        // the pump's wait predicate (cmd_mu → ring_mu), so no deadlock.
+        std::lock_guard<std::mutex> rlk(impl_->ring_mu);
+        impl_->evict_locked();
     }
     impl_->cmd_cv.notify_all();
 }
 
-bool VideoTrackPump::sample(ClockTime t, CachedFrame& out) {
+bool VideoTrackPump::sample(ClockTime t, CachedFrame& out, bool* bracketed) {
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
     std::lock_guard<std::mutex> lk(impl_->ring_mu);
+    if (bracketed) *bracketed = false;
     if (impl_->ring.empty()) return false;
     const CachedFrame* best = nullptr;
+    bool has_after = false;   // a decoded frame strictly after t is resident
     for (const auto& e : impl_->ring) {
         const int64_t e_ns = e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN;
-        if (e_ns <= tn && (!best || e_ns > best->pts.nanoseconds())) best = &e;
+        if (e_ns <= tn) {
+            if (!best || e_ns > best->pts.nanoseconds()) best = &e;
+        } else {
+            has_after = true;
+        }
     }
     // None at/before t (t precedes everything we have): hold the earliest frame
     // rather than flashing black.
-    if (!best) best = &impl_->ring.front();
+    if (!best) {
+        best = &impl_->ring.front();
+    } else if (bracketed) {
+        // best.pts <= t AND a frame > t exists ⇒ t falls strictly inside the
+        // decoded ring's covered span. `best` is then *exactly* the frame that
+        // should be on screen at t (it holds until the next decoded frame),
+        // regardless of how far t is from best.pts — which is what makes the
+        // exact-vs-proxy decision speed-agnostic (slow-mo frames legitimately
+        // sit >100s of ms apart in timeline). Only an unbracketed sample (t at
+        // or beyond ring max) is a possible underrun where a tolerance applies.
+        *bracketed = has_after;
+    }
     out = *best;
     return true;
 }

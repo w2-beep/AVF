@@ -1,0 +1,39 @@
+---
+description: Standard skill sequence for building a new feature in AVF
+alwaysApply: true
+---
+
+# 新功能标准流程（按序执行对应 skill）
+
+实现任何新功能时，按此序列推进；每一步都以 `CONTEXT.md` 的领域语言为准，并尊重 `docs/adr/` 已有决策（ADR 即标准，不重新litigate）。
+
+## 1. 设计 — `grill-with-docs`（大/含取舍时先 `to-prd` → `to-issues`）
+- 把方案对着现有领域模型反复拷问；事实分支用读源码回答，不靠猜（见 `source-is-ground-truth`）。
+- 决策定型时**就地**更新 `CONTEXT.md`（新名词）/ 落 ADR（承重决策）。不要等到事后补。
+
+## 2. 构建 — `tdd`（红→绿→重构，垂直切片）
+- 测**公共接口的行为**，不测实现细节；一个测试→一段实现，别一次性写完所有测试。
+- 测试名 / 接口词汇与 `CONTEXT.md` 一致。
+- **能放进 core 的纯逻辑就放 core**（host 可测）：像 `ClipTimeMap`/`PlacedClipMap` 那样把硬逻辑做成纯值类型，platform 层只做薄适配——否则只能上设备验证。
+
+## 3. 深化 — `improve-codebase-architecture`（功能跑通后）
+- 找"浅模块/散落推导/泄漏接缝/难测"的深化点；用 deletion test 判断是否值得。
+- 深化模块若引入新概念，名词同步进 `CONTEXT.md`。
+
+## 4. 审查 — `review`（双轴）
+- Standards 轴（`CONTEXT.md` 词汇 + README 约定 + `docs/adr/` + `.cursor/rules/`）与 Spec 轴（ADR/issue 验收点）并行，分轴呈现不合并。
+- 先修两轴共同点名、且低风险的最严重项。
+
+## 已完成功能（无需新建，只想打磨/验收）— 精简流程
+跳过 1–2，直接：
+1. **深化** `improve-codebase-architecture`：对现有实现找深化点，选定候选后 grilling 定案再动手。
+2. **审查** `review`：双轴。基准点取功能起点前一个 commit（含未提交工作时用 `git diff <base>` 覆盖工作区 + 读未跟踪新文件）。
+（这正是本仓库对"变速功能"走过的路径。）
+
+## 随时 — `diagnose`
+- 遇到难 bug/性能回归：先建快速、确定性、可自动跑的反馈回路，再假设→插桩→修→回归测试。调试日志统一打 `[DEBUG-xxx]` 前缀，结束前 grep 清干净。
+
+## 收尾验证（每步改完）
+- core/editor 改动：`cmake --build build-host --target avf_unit_tests` + 跑单测。
+- android 平台文件改动：`cmake --build build-android`（NDK 交叉编译）确认编译通过。
+- 提交时把"功能实现"与"架构重构"拆成独立 commit；不留 `[investigation]` 类调试脚手架在热路径。

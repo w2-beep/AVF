@@ -39,6 +39,18 @@ struct TrackClip {
     float       gain    = 1.0f;
     float       opacity = 1.0f;
 
+    // Per-clip playback Speed (ADR-0017). 1.0 = unchanged. The clip's timeline
+    // duration is DERIVED via ClipTimeMap from this Speed and the trim, not the
+    // raw (source_out - source_in). Already clamped to [0.1, 10] by the
+    // authoring layer (Editor::prepare); the tracks apply it faithfully.
+    double      speed   = 1.0;
+
+    // Per-clip Pitch Follow (声音变调, ADR-0017 / M1-03). Consulted by AudioTrack
+    // only. false (default) = pitch preserved across Speed; true = pitch tracks
+    // Speed via a 12·log2(Speed)-semitone transpose on the same AudioStretch
+    // path, so output frame count and A/V timing are unchanged either way.
+    bool        pitch_follow = false;
+
     // Normalised destination rectangle in output space [0..1], top-left
     // origin (UI convention, y-down) — see ClipDescriptor::DstRect for
     // semantics. {0,0,1,1} (default) means "fill the whole composite",

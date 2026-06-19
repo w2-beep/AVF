@@ -15,6 +15,8 @@
 #include <thread>
 #include <utility>
 
+#include "avf/core/clip_time_map.h"
+#include "avf/core/placed_clip_map.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
 #include "avf/core/pipeline.h"
@@ -1080,6 +1082,12 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.source_out     = c.source_out;
         tc.timeline_start = c.timeline_start.is_valid() ? c.timeline_start : ClockTime(0);
         tc.gain           = c.gain;
+        // Authoring-layer Speed clamp (ADR-0017): the ONLY place Speed is
+        // clamped. Downstream (ClipTimeMap, AudioStretch) apply it faithfully so
+        // video frame selection and audio stretch never diverge.
+        tc.speed          = std::clamp(c.speed > 0.0 ? c.speed : 1.0,
+                                       ClipTimeMap::kMinSpeed, ClipTimeMap::kMaxSpeed);
+        tc.pitch_follow   = c.pitch_follow;
         tc.opacity        = c.opacity;
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;
@@ -1107,8 +1115,12 @@ Result<void> Editor::Impl::build_timeline_inputs(
     for (size_t i = 0; i + 1 < out_clips.size(); ++i) {
         if (out_clips[i].track_id != out_clips[i + 1].track_id) continue;
         if (!out_clips[i].source_out.is_valid()) continue;  // tail clip; harmless
-        const ClockTime end_i = out_clips[i].timeline_start +
-            (out_clips[i].source_out - out_clips[i].source_in);
+        // Overlap is checked against the DERIVED timeline length under Speed
+        // (ADR-0017), not the raw trim — the single source of truth is the
+        // clip's PlacedClipMap, the same value the tracks/Compositor build.
+        const PlacedClipMap placed_i(out_clips[i].source_in, out_clips[i].source_out,
+                                     out_clips[i].speed, out_clips[i].timeline_start);
+        const ClockTime end_i = placed_i.timeline_end();
         if (end_i > out_clips[i + 1].timeline_start) {
             return fail(ErrorCode::InvalidArgument,
                         "clips on one track must not overlap");

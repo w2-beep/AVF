@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "avf/core/logger.h"
+#include "avf/core/placed_clip_map.h"
 #include "avf/platforms/android/scrub_cache.h"
 
 namespace avf {
@@ -41,7 +42,11 @@ struct VideoTrack::Impl {
         ClockTime   source_in{0};
         ClockTime   source_out{kClockTimeNone};
         ClockTime   timeline_start{0};
-        ClockTime   timeline_end{0};  // timeline_start + (source_out - source_in)
+        double      speed = 1.0;      // per-clip Speed (ADR-0017)
+        // Placement + Speed remap for this clip; built in open() once source_out
+        // is resolved. Single source of truth for the derived timeline_end and
+        // for both directions of the absolute timeline<->source remap (ADR-0017).
+        PlacedClipMap placed;
     };
 
     std::string          name;
@@ -107,11 +112,13 @@ struct VideoTrack::Impl {
         if (!scrub) return;
         std::vector<int64_t> starts(clips.size());
         std::vector<int64_t> ins(clips.size());
+        std::vector<double>  speeds(clips.size());
         for (size_t i = 0; i < clips.size(); ++i) {
             starts[i] = clips[i].timeline_start.nanoseconds();
             ins[i]    = clips[i].source_in.nanoseconds();
+            speeds[i] = clips[i].speed;
         }
-        scrub->set_clip_layout(starts.data(), ins.data(),
+        scrub->set_clip_layout(starts.data(), ins.data(), speeds.data(),
                                static_cast<int32_t>(clips.size()));
     }
 
@@ -136,10 +143,12 @@ struct VideoTrack::Impl {
     // For a frame at clip `ci` source-pts `src_pts_ns`, choose dense_int when
     // its timeline-pts is within ±dense_span of the snapshot center, else
     // coarse_int. Both intervals must be > 0 (caller ensures defaults).
+    // Maps source→timeline through the clip's PlacedClipMap (ADR-0017) so the
+    // density window is correct at any Speed — a linear (src - in) shortcut
+    // would scale the window by the speed factor.
     static int64_t pick_interval(const ClipRt& c, int64_t src_pts_ns,
                                  const WindowSnapshot& w) {
-        const int64_t tl_pts = c.timeline_start.nanoseconds() +
-                               (src_pts_ns - c.source_in.nanoseconds());
+        const int64_t tl_pts = c.placed.timeline_of_source(ClockTime{src_pts_ns}).nanoseconds();
         const int64_t dist   = std::llabs(tl_pts - w.center_tl_ns);
         return (dist <= w.dense_span_ns) ? w.dense_int_ns : w.coarse_int_ns;
     }
@@ -223,8 +232,7 @@ struct VideoTrack::Impl {
         // EOT) so a sweep always has somewhere to begin.
         auto desired_start_ci = [&](const WindowSnapshot& w) -> int {
             for (size_t i = 0; i < clips.size(); ++i) {
-                const ClockTime cur{w.center_tl_ns};
-                if (cur >= clips[i].timeline_start && cur < clips[i].timeline_end) {
+                if (clips[i].placed.contains(ClockTime{w.center_tl_ns})) {
                     return static_cast<int>(i);
                 }
             }
@@ -234,7 +242,11 @@ struct VideoTrack::Impl {
         std::unique_ptr<VideoTrackSource> src;
         int     start_ci    = -1;       // sweep entry point; restarts on user move
         int     fill_ci     = -1;       // current clip; advances forward only
-        int64_t next_sample = INT64_MIN;
+        // Sampling grid threshold in TIMELINE-time: enqueue a proxy once a
+        // decoded frame's timeline-pts reaches it, then bump by the picked
+        // interval. Timeline-time (not source-time) so the proxy grid is uniform
+        // in timeline at any Speed (ADR-0017).
+        int64_t next_sample_tl = INT64_MIN;
         // Source-time pts of the fill decoder's last decoded frame. Drives
         // the in-clip "large jump" reseed below (ADR-0015 follow-up): when
         // the live center has moved more than 2× dense_span away from where
@@ -286,8 +298,8 @@ struct VideoTrack::Impl {
                 }
                 AVF_INFO(TAG, "[%s] fill: opened clip %d (center=%.3fs)",
                          name.c_str(), fill_ci, w.center_tl_ns / 1e9);
-                next_sample = INT64_MIN;   // first frame inside clip always passes
-                cur_src_pts = INT64_MIN;   // unknown until first advance_next
+                next_sample_tl = INT64_MIN; // first frame inside clip always passes
+                cur_src_pts    = INT64_MIN; // unknown until first advance_next
             }
 
             const ClipRt& c      = clips[fill_ci];
@@ -295,53 +307,51 @@ struct VideoTrack::Impl {
             const int64_t out_ns = c.source_out.is_valid()
                                        ? c.source_out.nanoseconds()
                                        : INT64_MAX;
+            const int64_t ts_ns  = c.timeline_start.nanoseconds();
+            const int64_t te_ns  = c.placed.timeline_end().nanoseconds();
 
             // ADR-0015 in-clip reseed: a paused user who jumps the playhead
-            // far inside the same clip (e.g. 0s → 150s in a 3 min video)
-            // must not wait for advance_next to stream the gap. Compute the
-            // dense window's source-time front and seek there directly when
-            // our current decode cursor is >2× dense_span away from the
-            // live center. The 2× hysteresis keeps small drag motions inside
-            // the dense region from triggering thrash seeks.
-            const int64_t center_src = in_ns +
-                                       (w.center_tl_ns - c.timeline_start.nanoseconds());
-            // Raw (unclamped) dense window edges in this clip's source-time.
-            // Used to decide whether the dense window actually overlaps the
-            // clip at all — the clamped front below would otherwise pin to the
-            // clip tail and falsely look "inside" the clip.
-            const int64_t raw_dense_front = center_src - w.dense_span_ns;
-            const int64_t raw_dense_back  = center_src + w.dense_span_ns;
-            // First frame of the current dense window in source-time, clamped
-            // to the clip's source trim.
-            const int64_t dense_front_src = std::max(
-                in_ns,
-                std::min(out_ns - 1, raw_dense_front));
-            // For the reseed-distance check, treat a freshly-opened source as
-            // sitting at source_in (its first advance_next will land there).
-            const int64_t cur_for_check = (cur_src_pts == INT64_MIN) ? in_ns
-                                                                     : cur_src_pts;
-            const int64_t reseed_threshold = 2 * w.dense_span_ns;
-            // Only reseed when the dense window genuinely intersects THIS clip.
-            // When the scrub center sits in another clip (multi-clip track),
-            // center_src is an out-of-range extrapolation and the clamped
-            // dense_front_src pins to the clip tail; without this guard the
-            // distance check stays true forever and the sweep spins on a
-            // cache-HIT reseed (observed: 29k reseeds in ~1s). A clip the
-            // center has moved away from is filled by the coarse streaming
-            // path instead.
+            // far inside the same clip (e.g. 0s → 150s in a 3 min video) must
+            // not wait for advance_next to stream the gap. Seek directly to the
+            // dense window's leading edge when our decode cursor is >2× dense_span
+            // (timeline) away from the live center. The 2× hysteresis keeps small
+            // drag motions inside the dense region from thrash-seeking.
+            //
+            // All geometry is in TIMELINE-time and maps to source via the clip's
+            // PlacedClipMap (ADR-0017), so a per-clip Speed never distorts the
+            // window: a linear (src − in) mix would scale dense_span by speed.
+            const int64_t dense_lo_tl = w.center_tl_ns - w.dense_span_ns;
+            const int64_t dense_hi_tl = w.center_tl_ns + w.dense_span_ns;
+            // Only reseed when the dense window genuinely intersects THIS clip's
+            // timeline extent. When the center sits in another clip (multi-clip
+            // track) the window doesn't overlap and we fall through to the coarse
+            // streaming path — without this guard the distance check stays true
+            // forever and the sweep spins on a cache-HIT reseed (observed: 29k
+            // reseeds in ~1s).
             const bool dense_overlaps_clip =
-                raw_dense_front < out_ns && raw_dense_back > in_ns;
+                dense_lo_tl < te_ns && dense_hi_tl > ts_ns;
+            // Leading edge of the dense window in this clip's source-time,
+            // clamped to the trim by source_at().
+            const int64_t dense_front_src =
+                c.placed.source_at_timeline(ClockTime{dense_lo_tl}).nanoseconds();
+            // Decode cursor in timeline-time (a freshly-opened source will land
+            // at source_in on its first advance_next).
+            const int64_t cur_src_for_check =
+                (cur_src_pts == INT64_MIN) ? in_ns : cur_src_pts;
+            const int64_t cur_tl =
+                c.placed.timeline_of_source(ClockTime{cur_src_for_check}).nanoseconds();
+            const int64_t reseed_threshold = 2 * w.dense_span_ns;
             const bool need_reseed =
                 dense_overlaps_clip &&
-                std::llabs(center_src - cur_for_check) > reseed_threshold &&
+                std::llabs(w.center_tl_ns - cur_tl) > reseed_threshold &&
                 dense_front_src > in_ns;
             if (need_reseed) {
                 ++reseeds;
                 AVF_INFO(TAG,
-                         "[%s] fill: reseed clip=%d front=%.3fs (center_src=%.3fs "
-                         "cur=%.3fs thresh=%.3fs)",
+                         "[%s] fill: reseed clip=%d front_src=%.3fs "
+                         "(center_tl=%.3fs cur_tl=%.3fs thresh=%.3fs)",
                          name.c_str(), fill_ci, dense_front_src / 1e9,
-                         center_src / 1e9, cur_for_check / 1e9,
+                         w.center_tl_ns / 1e9, cur_tl / 1e9,
                          reseed_threshold / 1e9);
                 CachedFrame jf;
                 if (auto rcs = src->get_frame_at(ClockTime{dense_front_src}, jf);
@@ -355,9 +365,11 @@ struct VideoTrack::Impl {
                         }
                         ++enq_dense;   // reseed always lands at dense front
                         cur_src_pts = pts;
+                        const int64_t tl_pts =
+                            c.placed.timeline_of_source(ClockTime{pts}).nanoseconds();
                         const int64_t interval = pick_interval(c, pts, w);
-                        next_sample = pts + (interval > 0 ? interval
-                                                          : kDefaultDenseIntervalNs);
+                        next_sample_tl = tl_pts + (interval > 0 ? interval
+                                                                : kDefaultDenseIntervalNs);
                     } else {
                         AVF_WARN(TAG,
                                  "[%s] fill: reseed pts=%.3fs outside clip "
@@ -399,7 +411,9 @@ struct VideoTrack::Impl {
             const int64_t pts = f.pts.nanoseconds();
             cur_src_pts = pts;
             if (pts < in_ns) continue;
-            if (pts < next_sample) continue;
+            const int64_t tl_pts =
+                c.placed.timeline_of_source(ClockTime{pts}).nanoseconds();
+            if (tl_pts < next_sample_tl) continue;
             if (!f.texture_lease) continue;
 
             if (scrub) {
@@ -410,7 +424,7 @@ struct VideoTrack::Impl {
             const int64_t interval = pick_interval(c, pts, w);
             if (interval == w.dense_int_ns) ++enq_dense;
             else                             ++enq_coarse;
-            next_sample = pts + (interval > 0 ? interval : kDefaultDenseIntervalNs);
+            next_sample_tl = tl_pts + (interval > 0 ? interval : kDefaultDenseIntervalNs);
         }
 
         // Tear down the fill source before the worker parks. Critical for
@@ -465,16 +479,14 @@ struct VideoTrack::Impl {
 
     // --- helpers -----------------------------------------------------------
     ClockTime remap_to_timeline(ClockTime src_pts, int ci) const {
-        const auto& c = clips[ci];
-        return c.timeline_start + (src_pts - c.source_in);
+        return clips[ci].placed.timeline_of_source(src_pts);
     }
     ClockTime source_time_for(int ci, ClockTime tl) const {
-        const auto& c = clips[ci];
-        return c.source_in + (tl - c.timeline_start);
+        return clips[ci].placed.source_at_timeline(tl);
     }
     int find_clip_at(ClockTime tl) const {
         for (int i = 0; i < (int)clips.size(); ++i) {
-            if (tl >= clips[i].timeline_start && tl < clips[i].timeline_end) return i;
+            if (clips[i].placed.contains(tl)) return i;
         }
         return -1;
     }
@@ -633,6 +645,7 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
         rt.source_in      = c.source_in;
         rt.source_out     = c.source_out;
         rt.timeline_start = c.timeline_start;
+        rt.speed          = c.speed;
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -671,7 +684,7 @@ Result<void> VideoTrack::open() {
             return fail(ErrorCode::InvalidArgument,
                         "VideoTrack: clip missing source_out (required for multi-clip)");
         }
-        c.timeline_end = c.timeline_start + (c.source_out - c.source_in);
+        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start);
     }
     impl_->cursor_tl   = impl_->clips[0].timeline_start;
     impl_->active_ci   = 0;
@@ -773,7 +786,7 @@ Result<void> VideoTrack::advance_next(CachedFrame& out, bool& reached_eos) {
             return ok();
         }
         // Active clip ended: advance to the next clip or a gap.
-        const ClockTime end_tl = c.timeline_end;
+        const ClockTime end_tl = c.placed.timeline_end();
         const int n = I.active_ci + 1;
         I.active_ci = -1;
         I.cursor_tl = end_tl;
@@ -837,7 +850,7 @@ Result<void> VideoTrack::step_backward(CachedFrame& out) {
             if (I.clips[i].timeline_start <= I.cursor_tl) prev = i;
         }
         // Don't pick a clip that actually covers the cursor (that would be active).
-        if (prev >= 0 && I.cursor_tl < I.clips[prev].timeline_end) prev = prev - 1;
+        if (prev >= 0 && I.cursor_tl < I.clips[prev].placed.timeline_end()) prev = prev - 1;
     }
     if (prev < 0) {
         // At the very start: clamp to the first clip's first frame.
@@ -860,7 +873,7 @@ Result<void> VideoTrack::step_backward(CachedFrame& out) {
 ClockTime VideoTrack::duration() const noexcept {
     ClockTime d{0};
     for (const auto& c : impl_->clips) {
-        if (c.timeline_end > d) d = c.timeline_end;
+        if (c.placed.timeline_end() > d) d = c.placed.timeline_end();
     }
     return impl_->clips.empty() ? kClockTimeNone : d;
 }

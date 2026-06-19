@@ -139,7 +139,12 @@ void AudioStretch::process(const AudioBlock& in, AudioBlock& out) {
                            impl_->out_ptrs.data(), static_cast<int>(out_frames));
 
     impl_->interleave_out(out_frames, out);
-    out.pts = in.pts;  // see header note: latency/speed remap is a follow-up
+    // pts passes through unchanged: per ADR-0017 the stretch lives inside the
+    // pull tree and the master audio clock is untouched, so timeline-time stays
+    // 1:1 with wall-clock. AudioTrack (stamp_active) owns timeline accounting on
+    // the output frame count; the algorithm's startup latency is removed at the
+    // source by pre-roll (prime), not by a pts shift here.
+    out.pts = in.pts;
 }
 
 void AudioStretch::flush(AudioBlock& out) {
@@ -163,6 +168,37 @@ void AudioStretch::flush(AudioBlock& out) {
 
 void AudioStretch::reset() {
     if (impl_->opened) impl_->stretch.reset();
+}
+
+int64_t AudioStretch::preroll_frames(double speed) const {
+    if (!impl_->opened) return 0;
+    const double s = std::clamp(speed, kMinSpeed, kMaxSpeed);
+    const int n = impl_->stretch.outputSeekLength(static_cast<float>(s));
+    return n > 0 ? static_cast<int64_t>(n) : 0;
+}
+
+void AudioStretch::prime(const float* interleaved, int64_t frames, double speed) {
+    if (!impl_->opened) open(impl_->sample_rate, impl_->channels);
+    impl_->speed = std::clamp(speed, kMinSpeed, kMaxSpeed);
+
+    if (frames <= 0 || interleaved == nullptr) {
+        impl_->stretch.reset();
+        return;
+    }
+
+    impl_->ensure_planar(frames, 0);
+    const int ch = impl_->channels;
+    for (int64_t i = 0; i < frames; ++i) {
+        for (int c = 0; c < ch; ++c) {
+            impl_->in_planar[c][static_cast<size_t>(i)] =
+                interleaved[static_cast<size_t>(i) * ch + c];
+        }
+    }
+
+    // outputSeek() infers the stretch ratio from `frames` (it must equal
+    // outputSeekLength(speed)) and primes internal state so the next process()
+    // output is aligned to the seek point — no separate reset() needed.
+    impl_->stretch.outputSeek(impl_->in_ptrs.data(), static_cast<int>(frames));
 }
 
 }  // namespace android

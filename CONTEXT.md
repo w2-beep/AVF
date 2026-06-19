@@ -19,8 +19,46 @@ non-overlapping clips; an Effect Track holds time-ranged effects instead.
 
 **Clip**:
 A positioned reference to a segment of a source: a source URI plus an in/out
-trim (source-time) and a position on a track (timeline-time).
+trim (source-time), a position on a track (timeline-time), and a Speed. Its
+timeline duration is _derived_, not stored: it is the trimmed source span
+remapped through the clip's Speed (at Speed 1.0 they are equal).
 _Avoid_: segment (means a GStreamer playback range elsewhere in the codebase).
+
+**PlacedClipMap**:
+A Clip's `ClipTimeMap` together with its `timeline_start` — the single source of
+truth for everything timeline-absolute about one placed clip: its derived
+`timeline_end`, and both directions of the absolute timeline-time ↔ source-time
+remap (`source_at_timeline`, `timeline_of_source`, `speed_at_timeline`). Where
+`ClipTimeMap` is placement-agnostic and works in clip-relative time, PlacedClipMap
+adds the `± timeline_start` offset once, so VideoTrack, AudioTrack, the Compositor
+and `editor::prepare` no longer each re-derive `timeline_end` or the offset. A
+pure core value type, host-testable. See ADR-0017.
+_Avoid_: clip runtime, ClipRt (impl name), placement.
+
+**Speed**:
+A Clip property: how fast the clip consumes its source per unit timeline-time.
+1.0 = unchanged, 2.0 = source runs twice as fast so the clip occupies half its
+untrimmed length, 0.5 = half speed. Always a Speed Curve under the hood; a single
+constant value is the degenerate (uniform) case.
+_Avoid_: rate (reserve for Composition Rate / source fps), tempo, velocity.
+
+**Speed Curve**:
+A Clip's Speed expressed as a function of _source-time_ (normalised source
+position), not timeline-time — so curve anchor points stick to source content,
+and the clip's timeline duration is the integral of 1/Speed over the trimmed
+source. Both the Compositor (video frame selection) and the Mixer (audio
+time-stretch) consume it through one per-clip monotonic cumulative table that
+maps source-time ↔ timeline-time in both directions. Uniform Speed is a constant
+Speed Curve, so the same engine path serves both. See ADR-0017.
+_Avoid_: velocity (剪映/CapCut UI term — say Speed Curve), speed ramp, time remap.
+
+**Pitch Follow (声音变调)**:
+A per-Clip audio flag governing how pitch responds to Speed. Off (the default):
+time-stretch preserves the source's original pitch as Speed changes (the Mixer
+drives AudioStretch with no transpose). On: pitch tracks Speed — faster is
+higher-pitched (the "chipmunk" effect) — realised as a transpose of
+12·log2(Speed) semitones. Orthogonal to Speed magnitude; only the pitch response.
+_Avoid_: pitch shift (reserve for an explicit semitone effect), 变调 alone.
 
 **Compositor**:
 The Pull-side renderer that, given a timeline-time, synthesises a Render Plan

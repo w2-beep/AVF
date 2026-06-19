@@ -38,6 +38,10 @@ master clock.
   a bounded, timeline-stamped ready-ring (~16 ahead, ≤24 total, under the
   GlFrameCache 32-texture budget so a ring entry's texture is never the one being
   recycled). The video analogue of `audio_loop` + ring.
+  > **Amended by ADR-0018:** the "~16 ahead" frame count is replaced by a
+  > timeline-time depth (`kAheadNs`, 500ms); "≤24 total" (`kRingMaxFrames`)
+  > stays as a pure memory ceiling. Eviction also runs from `set_playhead()`,
+  > not only `push_frame()`. This makes decode-ahead Speed-correct (ADR-0017).
 
 - **Timestamp sampling (hold-last).** At tick T the Compositor samples each
   pump's ring for the latest frame with `pts ≤ T` (zero-order hold): source fps

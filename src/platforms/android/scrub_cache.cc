@@ -135,6 +135,7 @@ struct ScrubCache::Impl {
     uint64_t              next_seq_       = 0;
     std::vector<int64_t>  clip_starts_;       // timeline-pts of each clip, indexed by clip_index
     std::vector<int64_t>  clip_source_ins_;   // source-pts of each clip's in-point
+    std::vector<double>   clip_speeds_;       // per-clip Speed (ADR-0017), 1.0 default
     int64_t               eviction_center_ns_ = 0;
 
     void run() {
@@ -305,10 +306,21 @@ struct ScrubCache::Impl {
     [[nodiscard]] int64_t timeline_pts_locked(int clip_index, int64_t src_pts) const {
         if (clip_index < 0 ||
             static_cast<size_t>(clip_index) >= clip_starts_.size() ||
-            clip_starts_.size() != clip_source_ins_.size()) {
+            clip_starts_.size() != clip_source_ins_.size() ||
+            clip_starts_.size() != clip_speeds_.size()) {
             return INT64_MIN;
         }
-        return clip_starts_[clip_index] + (src_pts - clip_source_ins_[clip_index]);
+        // source→timeline through the clip's Speed (ADR-0017): for uniform Speed
+        // (M1) timeline_at(src) == (src - in)/speed exactly, so dividing here
+        // matches VideoTrack's ClipTimeMap and keeps the dense window and the
+        // eviction metric in the SAME timeline coordinate at any Speed.
+        // TODO(ADR-0017 M2): a speed CURVE needs the full ClipTimeMap handed to
+        // the cache; the single per-clip `speed` here is exact only for uniform.
+        const double sp = clip_speeds_[clip_index] > 0.0
+                              ? clip_speeds_[clip_index] : 1.0;
+        const int64_t src_off = src_pts - clip_source_ins_[clip_index];
+        return clip_starts_[clip_index] +
+               static_cast<int64_t>(std::llround(src_off / sp));
     }
 
     // map_mu held. Distance-from-eviction-center, in ns. Layout-less entries
@@ -522,15 +534,18 @@ size_t ScrubCache::count() const {
 
 void ScrubCache::set_clip_layout(const int64_t* timeline_starts_ns,
                                  const int64_t* source_ins_ns,
+                                 const double* speeds,
                                  int32_t num_clips) {
     std::lock_guard<std::mutex> lk(impl_->map_mu);
-    if (!timeline_starts_ns || !source_ins_ns || num_clips <= 0) {
+    if (!timeline_starts_ns || !source_ins_ns || !speeds || num_clips <= 0) {
         impl_->clip_starts_.clear();
         impl_->clip_source_ins_.clear();
+        impl_->clip_speeds_.clear();
         return;
     }
     impl_->clip_starts_.assign(timeline_starts_ns, timeline_starts_ns + num_clips);
     impl_->clip_source_ins_.assign(source_ins_ns, source_ins_ns + num_clips);
+    impl_->clip_speeds_.assign(speeds, speeds + num_clips);
 }
 
 void ScrubCache::set_eviction_center(int64_t center_ns) {

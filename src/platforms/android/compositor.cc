@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "avf/core/logger.h"
+#include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
@@ -396,6 +397,13 @@ struct Compositor::Impl {
         CachedFrame                last_frame;
         bool                       has_last = false;
         std::vector<TrackClip> clips;
+        // Index-aligned with `clips`: each clip's placement + Speed remap,
+        // built ONCE when clips are stashed (ADR-0017). The single source of
+        // truth for extent/active-clip checks here, so they agree with
+        // VideoTrack and Editor::prepare without rebuilding a ClipTimeMap per
+        // composite. An unresolved source_out yields a zero-length placement,
+        // matching the prior per-call behaviour.
+        std::vector<PlacedClipMap> placed;
         std::string            id;
         bool                   synced = false;
 
@@ -523,13 +531,9 @@ struct Compositor::Impl {
     bool track_past_last_clip_end(int track_idx,
                                   ClockTime grid_t) const noexcept {
         if (track_idx < 0 || track_idx >= (int)tracks.size()) return true;
-        const auto& cs = tracks[track_idx].clips;
-        if (cs.empty()) return true;
-        const auto& last = cs.back();
-        const ClockTime end = last.timeline_start +
-            (last.source_out.is_valid() ? (last.source_out - last.source_in)
-                                         : ClockTime(0));
-        return grid_t >= end;
+        const auto& placed = tracks[track_idx].placed;
+        if (placed.empty()) return true;
+        return grid_t >= placed.back().timeline_end();
     }
 
     // Active TrackClip (if any) covering timeline-time `t` on the given track.
@@ -538,11 +542,9 @@ struct Compositor::Impl {
     // for an out-of-range index, an empty track, or a gap in coverage.
     const TrackClip* active_clip_at(int track_idx, ClockTime t) const noexcept {
         if (track_idx < 0 || track_idx >= (int)tracks.size()) return nullptr;
-        for (const auto& c : tracks[track_idx].clips) {
-            const ClockTime end = c.timeline_start +
-                (c.source_out.is_valid() ? (c.source_out - c.source_in)
-                                         : ClockTime(0));
-            if (t >= c.timeline_start && t < end) return &c;
+        const auto& pt = tracks[track_idx];
+        for (size_t i = 0; i < pt.clips.size(); ++i) {
+            if (pt.placed[i].contains(t)) return &pt.clips[i];
         }
         return nullptr;
     }
@@ -860,6 +862,12 @@ Result<void> Compositor::open() {
                   [](const TrackClip& a, const TrackClip& b) {
                       return a.timeline_start < b.timeline_start;
                   });
+        pt.placed.clear();
+        pt.placed.reserve(pt.clips.size());
+        for (const auto& c : pt.clips) {
+            pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
+                                   c.timeline_start);
+        }
         pt.track = std::make_unique<VideoTrack>(impl_->name + ".track" +
                                            std::to_string(i) + "[" + id + "]");
         pt.track->set_clips(buckets[id]);
@@ -1294,17 +1302,33 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     // read-only); else hold-last; else black. Tolerance starts at 200ms — a
     // proxy beats a far-off ring frame, but a frame within the tick's
     // composition window IS the exact frame and should not be replaced.
+    // Underrun grace (ADR-0017): only consulted when the sampled frame is NOT
+    // bracketed by the decoded ring (t at/beyond ring max). A bracketed frame is
+    // exact at any Speed — so this fixed tolerance no longer mis-fires on
+    // slow-mo, where consecutive distinct frames legitimately sit >200ms apart
+    // in timeline. It now means "the leading-edge frame is still close enough to
+    // count as live rather than an underrun".
+    //
+    // The other unbracketed-but-correct case is EOS: once the pump has decoded
+    // through the end, its newest frame is the genuine last frame and the right
+    // zero-order hold for any t beyond it (ADR-0011). At slow-mo that hold can
+    // span >200ms of timeline, so without the reached_eos() escape the tail of
+    // the final frame would fall to a low-res proxy even though the full-res
+    // frame is sitting in the ring. EOS is not an underrun → treat it as exact.
     constexpr int64_t kExactToleranceNs = 200'000'000LL;
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         auto& pt = impl_->tracks[i];
         CachedFrame f;
-        const bool    got = pt.pump->sample(t, f);
+        bool          bracketed = false;
+        const bool    got = pt.pump->sample(t, f, &bracketed);
         const int64_t fn  = (got && f.pts.is_valid()) ? f.pts.nanoseconds()
                                                       : INT64_MIN;
         const int64_t diff = (fn == INT64_MIN) ? INT64_MAX
                                                : (tn >= fn ? tn - fn : fn - tn);
-        const bool exact_close = got && diff <= kExactToleranceNs;
+        const bool exact_close =
+            got && (bracketed || pt.pump->reached_eos() ||
+                    diff <= kExactToleranceNs);
 
         // Diagnostic for issue 2 (preview flicker): log path on transition
         // only. Pattern to look for is e.g. exact→hold→exact within a few

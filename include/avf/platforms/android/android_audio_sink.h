@@ -119,8 +119,9 @@ private:
     // resume the DAC mid-waveform at an arbitrary amplitude, so a hard stop/start
     // snaps the speaker cone and produces an audible "pop". The Oboe callback
     // multiplies its output by a gain that ramps toward `fade_target_` (1.0 =
-    // playing, 0.0 = silent) over kFadeFrames, so pause fades OUT before the
-    // hardware pause and resume fades IN from silence; a seek (FlushStart) also
+    // playing, 0.0 = silent) by `fade_step_` per frame (a ~kFadeMs ramp, set in
+    // open_stream), so pause fades OUT before the hardware pause and resume fades
+    // IN from silence; a seek (FlushStart) also
     // re-arms the fade-in. `fade_gain_` mirrors the callback's current gain so
     // the pause transition can wait for the fade-out to finish before pausing.
     std::atomic<float> fade_target_{0.0f};  // 1.0 playing, 0.0 paused/pre-start

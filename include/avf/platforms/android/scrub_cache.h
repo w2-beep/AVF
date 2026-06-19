@@ -107,8 +107,13 @@ public:
     // mapping and entries are evicted purely by insert order (legacy).
     // timeline_starts_ns[i] = clip i's start on the timeline (gaps included).
     // source_ins_ns[i]      = clip i's in-point in source-time.
+    // speeds[i]             = clip i's Speed (ADR-0017); source→timeline uses
+    //                         (src - in)/speed so the eviction distance metric
+    //                         matches VideoTrack's ClipTimeMap under variable
+    //                         Speed (exact for uniform Speed; M1 scope).
     void set_clip_layout(const int64_t* timeline_starts_ns,
                          const int64_t* source_ins_ns,
+                         const double* speeds,
                          int32_t num_clips);
 
     // Move the eviction center to a timeline-time. The next eviction pass will

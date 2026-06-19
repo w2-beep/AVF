@@ -38,6 +38,11 @@ inline int64_t frames_to_ns(int64_t frames) {
     return frames * 1'000'000'000LL / kAudioRate;
 }
 
+// Canonical (48 kHz) frames spanned by `ns` nanoseconds (truncates).
+inline int64_t ns_to_frames(int64_t ns) {
+    return ns * kAudioRate / 1'000'000'000LL;
+}
+
 // Bounded, blocking PCM collector (the audio analog of VideoTrackSource's
 // CollectorSink). Decoded S16 buffers arrive on the decoder's src-pad streaming
 // task; chain() BLOCKS when the queue is full so the whole demux->adec chain
@@ -323,6 +328,31 @@ struct AudioTrackSource::Impl {
         return ok();
     }
 
+    // After a seek, land sample-accurately on target_ns by discarding every
+    // decoded frame before it. A freshly-seeked demux starts at/before the
+    // request, and an AAC stream additionally emits encoder-delay PRIMING frames
+    // at negative pts (pure silence). Without this drop, a clip's first emitted
+    // block is that priming/pre-roll silence — at a clip boundary it reads as a
+    // ~10 ms gap (the audible "break" at the splice). Pumps the decoder as needed
+    // and stops at EOS if target is past the stream end.
+    Result<void> skip_to(int64_t target_ns) {
+        if (!start_streaming()) {
+            return fail(ErrorCode::Internal, "AudioTrackSource: cannot start decode graph");
+        }
+        for (;;) {
+            if (auto rc = fill_fifo(kAudioBlockFrames); !rc) return rc;
+            if (!pts_inited) return ok();  // nothing decoded (immediate EOS)
+            const int64_t drop = ns_to_frames(target_ns - next_pts_ns);
+            if (drop <= 0) return ok();    // FIFO head already at/after target
+            const int64_t avail = static_cast<int64_t>(fifo_frames());
+            const int64_t take  = std::min<int64_t>(drop, avail);
+            head        += static_cast<size_t>(take) * kAudioChannels;
+            next_pts_ns += frames_to_ns(take);
+            compact();
+            if (eos && fifo_frames() == 0) return ok();  // ran out before target
+        }
+    }
+
     // 将 FIFO 中的音频块输出到 out
     void emit_block(AudioBlock& out) {
         const int64_t avail = static_cast<int64_t>(fifo_frames());
@@ -486,6 +516,10 @@ Result<void> AudioTrackSource::get_block_at(ClockTime source_time, AudioBlock& o
     I.pts_inited  = false;
     I.streaming   = false;
     I.reset_swr();
+
+    // Trim the decoder's pre-target output (seek-landing slop + AAC priming
+    // silence) so the first emitted sample IS source_time, not a leading gap.
+    if (auto rc = I.skip_to(target_ns); !rc) return rc;
 
     bool eos = false;
     return advance_next_locked(out, eos);  // get_mu already held

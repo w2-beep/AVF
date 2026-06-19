@@ -14,7 +14,9 @@ add_executable(avf_unit_tests
     test_caps_intersect.cc
     test_pipeline_state.cc
     test_queue.cc
-    test_file_sink.cc)
+    test_file_sink.cc
+    test_clip_time_map.cc
+    test_placed_clip_map.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE
