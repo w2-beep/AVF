@@ -220,8 +220,12 @@ the current timeline-time. Drops/repeats per-track frames to hold the rate;
 never stalls the master clock.
 
 **Export**:
-Non-real-time rendering of the timeline to an encoded file. Deterministic,
-lockstep, no real-time clock, no dropped frames. Walks the same Composition Rate
-grid and samples each track by the same rule as Preview (the frame covering each
-grid time), so the two are frame-identical.
+Non-real-time rendering of the timeline to an encoded file. The VIDEO side is
+deterministic and lockstep: no real-time clock, no dropped frames, walking the
+same Composition Rate grid and sampling each track by the same rule as Preview
+(the frame covering each grid time), so Preview and Export are frame-identical.
+The AUDIO side is _perceptually equivalent_ to Preview — equal per-clip timing,
+equal total length, matching energy envelope — but is NOT guaranteed
+sample-identical (even two runs of the same path differ below the audible floor).
+See ADR-0019.
 _Avoid_: render, transcode.

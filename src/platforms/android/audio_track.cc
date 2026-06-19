@@ -513,6 +513,14 @@ ClockTime AudioTrack::duration() const noexcept {
     return impl_->clips.empty() ? kClockTimeNone : d;
 }
 
+size_t AudioTrack::clip_count() const noexcept { return impl_->clips.size(); }
+
+PlacedClipMap AudioTrack::clip_placement(size_t i) const {
+    if (impl_->clips.empty()) return PlacedClipMap{};
+    if (i >= impl_->clips.size()) i = impl_->clips.size() - 1;
+    return impl_->clips[i].placed;
+}
+
 }  // namespace android
 }  // namespace avf
 

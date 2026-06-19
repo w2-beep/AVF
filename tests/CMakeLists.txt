@@ -16,7 +16,8 @@ add_executable(avf_unit_tests
     test_queue.cc
     test_file_sink.cc
     test_clip_time_map.cc
-    test_placed_clip_map.cc)
+    test_placed_clip_map.cc
+    test_audio_mix_plan.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE

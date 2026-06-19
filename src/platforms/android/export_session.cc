@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -36,20 +35,6 @@ namespace android {
 
 namespace {
 const char* const TAG = "avf::android::ExportSession";
-
-// Diagnostic gate for the P1 parallel audio export path: when true the worker
-// ALSO renders the timeline through the serial Mixer pull tree (twice) and
-// compares per-sample + per-100ms RMS envelope (logged as "[verify ...]").
-//
-// Conclusion from device runs (kept here as the rationale for it being OFF):
-// per-sample equality is UNREACHABLE — two identical serial runs already differ
-// (~64万 samples, maxRelRMS ~0.27) because the hardware AAC decoder is not
-// sample-reproducible across instances and the phase vocoder amplifies it. The
-// parallel path's RMS envelope matches serial (maxRelRMS ~0.23, i.e. <= the
-// serial-vs-serial baseline), so it is perceptually equivalent. True byte
-// determinism needs software decode (issue 0027). Leave OFF; it doubles the
-// audio work (defeating P1) and only re-enable when validating soft decode.
-constexpr bool kVerifyParallelAudio = false;
 
 // Same passthrough sampler2D program the GL video sink uses for the scrub
 // present path, so a composited frame blits onto the encoder Surface with the
@@ -417,94 +402,6 @@ void ExportSession::run_() {
                      t1 - t0)
                      .count(),
                  (long long)total_frames);
-
-        if (kVerifyParallelAudio) {
-            // Render the WHOLE timeline through the SERIAL pull tree into a flat
-            // buffer. Repeatable: get_block_at(0) re-anchors every track.
-            auto render_serial = [this](std::vector<float>& outv) -> bool {
-                outv.clear();
-                AudioBlock sb;
-                if (auto rc = impl_->mixer->get_block_at(ClockTime(0), sb); !rc) return false;
-                bool eos = false;
-                for (;;) {
-                    if (sb.frames > 0) {
-                        const size_t cnt  = static_cast<size_t>(sb.frames) * kAudioChannels;
-                        const size_t base = outv.size();
-                        outv.resize(base + cnt, 0.0f);
-                        if (!sb.silent && !sb.samples.empty()) {
-                            const size_t n = std::min(cnt, sb.samples.size());
-                            std::copy(sb.samples.begin(),
-                                      sb.samples.begin() + static_cast<long>(n),
-                                      outv.begin() + static_cast<long>(base));
-                        }
-                    }
-                    if (eos) break;
-                    if (auto rc = impl_->mixer->advance_next(sb, eos); !rc) return false;
-                }
-                return true;
-            };
-            auto compare = [](const char* label, const std::vector<float>& A,
-                              const std::vector<float>& B) {
-                constexpr float kLsb = 1.0f / 32768.0f;  // ~3.05e-5
-                const size_t    common = std::min(A.size(), B.size());
-                size_t n_any = 0, n_lsb = 0, n_aud = 0, first_aud = SIZE_MAX;
-                float  maxabs = 0.0f;
-                size_t maxat = 0;
-                for (size_t i = 0; i < common; ++i) {
-                    const float d = std::fabs(A[i] - B[i]);
-                    if (d <= 0.0f) continue;
-                    ++n_any;
-                    if (d > kLsb) ++n_lsb;
-                    if (d > 1e-2f) {
-                        ++n_aud;
-                        if (first_aud == SIZE_MAX) first_aud = i;
-                    }
-                    if (d > maxabs) { maxabs = d; maxat = i; }
-                }
-                // Block RMS envelope (100ms windows): a large per-sample diff
-                // with near-equal RMS == phase-only difference (perceptually
-                // identical). A real misalignment moves energy and shows here.
-                const size_t blk = 4800 * kAudioChannels;
-                double       maxrel = 0.0;
-                size_t       worst  = 0;
-                double       rms_a_worst = 0, rms_b_worst = 0;
-                for (size_t b = 0; b < common; b += blk) {
-                    const size_t e = std::min(common, b + blk);
-                    double ea = 0, eb = 0;
-                    for (size_t i = b; i < e; ++i) { ea += (double)A[i]*A[i]; eb += (double)B[i]*B[i]; }
-                    const double ra = std::sqrt(ea / (double)(e - b));
-                    const double rb = std::sqrt(eb / (double)(e - b));
-                    const double denom = std::max(ra, rb);
-                    if (denom < 1e-6) continue;
-                    const double rel = std::fabs(ra - rb) / denom;
-                    if (rel > maxrel) { maxrel = rel; worst = b / blk; rms_a_worst = ra; rms_b_worst = rb; }
-                }
-                AVF_INFO(TAG,
-                         "[verify %s] common=%zu anyDiff=%zu >1LSB=%zu >1e-2=%zu "
-                         "firstAudFrame=%lld maxAbs=%.6g @frame=%lld | maxRelRMS=%.4f "
-                         "@100ms#%zu (a=%.4f b=%.4f)",
-                         label, common, n_any, n_lsb, n_aud,
-                         first_aud == SIZE_MAX ? -1LL
-                                               : (long long)(first_aud / kAudioChannels),
-                         maxabs, (long long)(maxat / kAudioChannels),
-                         maxrel, worst, rms_a_worst, rms_b_worst);
-            };
-
-            std::vector<float> serial, serial2;
-            const bool ok1 = render_serial(serial);
-            const bool ok2 = render_serial(serial2);
-            if (!ok1 || !ok2) {
-                AVF_WARN(TAG, "[verify] serial render failed; skipped (ok1=%d ok2=%d)",
-                         (int)ok1, (int)ok2);
-            } else {
-                // par-vs-ser: is parallel equal to serial?
-                compare("par-vs-ser", mixed, serial);
-                // ser-vs-ser2: the CONTROL. If two identical serial runs already
-                // differ this much, the diff is intrinsic decoder/phase-vocoder
-                // non-determinism — NOT something the parallel path introduced.
-                compare("ser-vs-ser2", serial, serial2);
-            }
-        }
 
         // Feed the mixed buffer to the encoder in canonical blocks. PTS is
         // accumulated as cursor += frames_to_ns(n), identical to the serial

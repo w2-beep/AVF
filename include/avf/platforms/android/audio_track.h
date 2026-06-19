@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "avf/core/clock_time.h"
+#include "avf/core/placed_clip_map.h"
 #include "avf/core/result.h"
 #include "avf/platforms/android/audio_track_source.h"
 #include "avf/platforms/android/track_clip.h"
@@ -49,6 +50,14 @@ public:
 
     // Total timeline length: the largest clip timeline-end.
     [[nodiscard]] ClockTime duration() const noexcept;
+
+    // Number of clips, and the RESOLVED timeline placement of clip `i` (clips
+    // sorted by timeline_start). Valid only after open(): this is the same
+    // PlacedClipMap open() builds once source_out is resolved, so parallel/offline
+    // consumers reuse the resolved placement instead of re-deriving it from raw
+    // TrackClip fields (whose source_out may still be unresolved). `i` is clamped.
+    [[nodiscard]] size_t        clip_count() const noexcept;
+    [[nodiscard]] PlacedClipMap clip_placement(size_t i) const;
 
 private:
     struct Impl;
