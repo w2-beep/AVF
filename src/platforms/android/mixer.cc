@@ -3,12 +3,16 @@
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "avf/core/logger.h"
+#include "avf/platforms/android/audio_stretch.h"
 
 namespace avf {
 namespace android {
@@ -18,6 +22,10 @@ const char* const TAG = "avf::Mixer";
 
 inline int64_t frames_to_ns(int64_t frames) {
     return frames * 1'000'000'000LL / kAudioRate;
+}
+
+inline int64_t ns_to_frames(int64_t ns) {
+    return ns * kAudioRate / 1'000'000'000LL;
 }
 
 inline float soft_limit(float x) {
@@ -253,6 +261,164 @@ Result<void> Mixer::advance_next(AudioBlock& out, bool& reached_eos) {
         for (auto& s : out.samples) s = soft_limit(s);
     }
     impl_->cursor_ns += frames_to_ns(produced_max);
+    return ok();
+}
+
+Result<void> Mixer::render_parallel(std::vector<float>& mixed,
+                                    int64_t& total_frames, int max_threads) {
+    mixed.clear();
+    total_frames = 0;
+    if (impl_->clips.empty()) {
+        return fail(ErrorCode::InvalidState, "Mixer: no clips");
+    }
+
+    // Group clips by track_id in the SAME stable order as open() (std::map is
+    // sorted by track_id), so the cross-track summation order — and therefore
+    // the floating-point result — matches the serial mixer exactly.
+    std::map<std::string, std::vector<TrackClip>> by_track;
+    for (auto& c : impl_->clips) by_track[c.track_id].push_back(c);
+
+    // One job per (track, clip). Each renders a single-clip AudioTrack — whose
+    // entry cursor is the clip's timeline_start, identical to how the serial
+    // multi-clip advance_next enters this clip — so its samples are bit-exact.
+    struct Job {
+        TrackClip          clip;
+        std::string        name;
+        int64_t            ts_ns  = 0;   // clip timeline_start
+        int64_t            te_ns  = 0;   // clip timeline_end (resolved at open)
+        int64_t            frames = 0;   // produced timeline frames
+        std::vector<float> pcm;          // interleaved, kAudioChannels-major
+        bool               ok = false;
+        std::string        err;
+    };
+    std::vector<Job> jobs;
+    std::vector<std::vector<int>> track_jobs;  // job indices per track, ts-sorted
+    int tidx = 0;
+    for (auto& [tid, tclips] : by_track) {
+        std::sort(tclips.begin(), tclips.end(),
+                  [](const TrackClip& a, const TrackClip& b) {
+                      return a.timeline_start < b.timeline_start;
+                  });
+        std::vector<int> idxs;
+        int ci = 0;
+        for (auto& c : tclips) {
+            Job j;
+            j.clip  = c;
+            j.ts_ns = c.timeline_start.nanoseconds();
+            j.name  = impl_->name + ".ptrack" + std::to_string(tidx) +
+                      (tid.empty() ? "" : "[" + tid + "]") + ".clip" +
+                      std::to_string(ci++);
+            idxs.push_back(static_cast<int>(jobs.size()));
+            jobs.push_back(std::move(j));
+        }
+        track_jobs.push_back(std::move(idxs));
+        ++tidx;
+    }
+
+    auto render_one = [](Job& j) {
+        AudioTrack at(j.name);
+        std::vector<TrackClip> one;
+        one.push_back(j.clip);
+        at.set_clips(std::move(one));
+        if (auto rc = at.open(); !rc) { j.err = rc.error().message(); return; }
+        j.te_ns = at.duration().nanoseconds();
+        for (;;) {
+            AudioBlock blk;
+            bool       eos = false;
+            if (auto rc = at.advance_next(blk, eos); !rc) {
+                j.err = rc.error().message();
+                return;
+            }
+            if (blk.frames > 0) {
+                const size_t base = j.pcm.size();
+                const size_t cnt  =
+                    static_cast<size_t>(blk.frames) * kAudioChannels;
+                j.pcm.resize(base + cnt, 0.0f);
+                if (!blk.silent && !blk.samples.empty()) {
+                    const size_t n = std::min(cnt, blk.samples.size());
+                    std::copy(blk.samples.begin(),
+                              blk.samples.begin() + static_cast<long>(n),
+                              j.pcm.begin() + static_cast<long>(base));
+                }
+                j.frames += blk.frames;
+            }
+            if (eos) break;
+        }
+        j.ok = true;
+    };
+
+    // Thread pool: a worker grabs jobs by atomic index; this thread joins in.
+    int hw = max_threads > 0 ? max_threads
+                             : static_cast<int>(std::thread::hardware_concurrency());
+    if (hw < 1) hw = 1;
+    const int pool = std::min<int>(hw, static_cast<int>(jobs.size()));
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= jobs.size()) break;
+            render_one(jobs[i]);
+        }
+    };
+    // Touch one AudioStretch on THIS thread before fanning out, so any
+    // process-wide lazy init inside Signalsmith (window/twiddle tables) happens
+    // once and is not raced by the workers. Each job still owns its own stretch
+    // instance (documented single-thread-per-instance), so this is the only
+    // shared-state hazard, and this removes it.
+    if (pool > 1) {
+        AudioStretch warm(impl_->name + ".warmup");
+        warm.open();
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(std::max(0, pool - 1)));
+    for (int t = 1; t < pool; ++t) threads.emplace_back(worker);
+    worker();
+    for (auto& th : threads) th.join();
+
+    for (auto& j : jobs) {
+        if (!j.ok) {
+            return fail(ErrorCode::Internal,
+                        "Mixer::render_parallel: " + j.name + ": " + j.err);
+        }
+    }
+
+    // Stitch each track's clips into a contiguous per-track stream. Back-to-back
+    // clips concatenate directly (byte-exact); a real gap inserts ns-derived
+    // silence (the only place a <=1 frame rounding vs serial can appear).
+    std::vector<std::vector<float>> track_bufs(track_jobs.size());
+    int64_t max_frames = 0;
+    for (size_t t = 0; t < track_jobs.size(); ++t) {
+        auto&   buf        = track_bufs[t];
+        int64_t prev_te_ns = 0;
+        for (int ji : track_jobs[t]) {
+            Job& j = jobs[ji];
+            const int64_t sil_ns = j.ts_ns - prev_te_ns;
+            if (sil_ns > 0) {
+                const int64_t sf = ns_to_frames(sil_ns);
+                if (sf > 0) {
+                    buf.resize(buf.size() + static_cast<size_t>(sf) * kAudioChannels,
+                               0.0f);
+                }
+            }
+            buf.insert(buf.end(), j.pcm.begin(), j.pcm.end());
+            prev_te_ns = j.te_ns;
+        }
+        max_frames = std::max<int64_t>(
+            max_frames, static_cast<int64_t>(buf.size() / kAudioChannels));
+    }
+
+    // Sum tracks (in by_track order) then soft-limit — mirrors advance_next.
+    total_frames = max_frames;
+    mixed.assign(static_cast<size_t>(max_frames) * kAudioChannels, 0.0f);
+    for (auto& buf : track_bufs) {
+        const size_t n = buf.size();
+        for (size_t i = 0; i < n; ++i) mixed[i] += buf[i];
+    }
+    for (auto& s : mixed) s = soft_limit(s);
+
+    AVF_INFO(TAG, "[%s] render_parallel: %d job(s) over %zu track(s), %lld frames",
+             impl_->name.c_str(), (int)jobs.size(), track_jobs.size(),
+             (long long)total_frames);
     return ok();
 }
 

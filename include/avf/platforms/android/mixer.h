@@ -63,6 +63,22 @@ public:
     Result<void> get_block_at(ClockTime timeline_time, AudioBlock& out);
     Result<void> advance_next(AudioBlock& out, bool& reached_eos);
 
+    // OFFLINE parallel render of the WHOLE timeline into one interleaved f32
+    // buffer (kAudioChannels-major), summed across tracks + soft-limited — the
+    // export fast path (P1). Each (track,clip) is decoded + time-stretched on a
+    // worker thread, then the per-track streams are stitched and summed.
+    //
+    // Equivalence: per-clip stretch state is self-contained (prime on entry,
+    // flush on exit), so a single-clip render reproduces that clip's samples
+    // exactly. For back-to-back (contiguous) clips the result is byte-identical
+    // to walking advance_next serially; only leading/gap SILENCE may differ by
+    // <=1 frame (an artefact of the serial path's own ns<->frame rounding).
+    //
+    // Does NOT use the open() pullers; safe to call without open(). `max_threads`
+    // <= 0 means use hardware_concurrency.
+    Result<void> render_parallel(std::vector<float>& mixed, int64_t& total_frames,
+                                 int max_threads = 0);
+
     [[nodiscard]] ClockTime duration() const noexcept;
 
 private:
