@@ -41,12 +41,48 @@ platform layer reduced to a thin adapter:
 - `core/audio_block_math` — stretch pre-roll geometry, speed-scaled frames,
   clip-boundary trim, per-clip gain (`AudioTrack`).
 
+## Deepen pass — per-feature sweep (DONE)
+
+A second round applied feature-workflow step 3 (deepen) + step 4 (dual-axis
+review) to each shipped feature. New `core/<module>` + `tests/test_<module>.cc`:
+
+- `core/track_source` — source-time clamp (DRY video+audio) + post-seek frame
+  landing (latest≤T / near-future-first tolerance / reject-distant / stale-frame)
+  for `VideoTrackSource`/`AudioTrackSource` (ADR-0002/0004).
+- `core/timeline_validate` — multi-clip `source_out` + Speed-aware overlap rules
+  and `normalize_track_id` (was inline in `Editor::build_timeline_inputs`,
+  duplicated id default with `Compositor`; ADR-0003).
+- `core/layout_rect` — normalised dst_rect → GL pixel viewport (clamp, full-screen
+  test, y-flip rounding) from `Compositor::blit_2d_to_rect` (ADR-0024/0016).
+- `core/mux_interleave` — bounded-lead-window interleave gate, was duplicated in
+  3 sites of `FfmpegMuxSink` (ADR-0009).
+
+Confirm-only (no extraction warranted — pure logic already covered or genuinely
+platform-bound): **0005** per-clip A/V demux (FFmpeg/MediaCodec-bound; the
+testable seek/clamp decisions already live in `core/track_source`+`audio_time`);
+**0012** effect params (param-keyframes not implemented; the value-or-default
+merge is GL-coupled and below the bar); and the **Tier-A-covered** features
+(0011/0015/0020/0006/0007/0013/0014/0017/0018/0001/0004).
+
 ## Tier B — registered, not done
 
 - **`mixer` soft limiter** — `soft_limit(float)` in `src/platforms/android/mixer.cc`
   is a pure audio soft-clip curve applied after summing tracks. Clean pure win
   (`core/audio_soft_limit` + table-of-values test). Low risk; deferred only to
   keep the current batch bounded. *Good first opportunistic pickup.*
+
+- **f32 → S16LE rounding unification** — the float-sample → int16 clamp/convert
+  exists in 3 places with **2 different roundings**: `editor.cc` (preview audio
+  feed) and `core/pcm_convert` (F32LE path) use symmetric `lrintf(x*32767)`;
+  `export_session.cc` uses asymmetric full-range (`*32768` on negatives). A single
+  `core/audio_convert::f32_to_s16` would be a clean DRY win, BUT unifying the
+  rounding would change exported audio LSBs — a behavior change, not a pure
+  refactor. Pick up as a deliberate (tested) behavior decision, not a deepen step.
+- **`GlFrameCache` GL/policy split** — `GlFrameCache` (in `video_track_source.cc`)
+  owns both GL texture lifecycle AND the PTS pool/eviction policy (its own comment
+  admits FIFO, not the GOP-aware eviction ADR-0002 envisions). Splitting the pool
+  policy into a pure `core` type is a real deepening, but more invasive than this
+  pass; revisit when GOP-aware eviction is implemented.
 
 ## Tier C — registered, not done (low value)
 
