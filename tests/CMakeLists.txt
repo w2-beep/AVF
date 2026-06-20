@@ -31,7 +31,10 @@ add_executable(avf_unit_tests
     test_track_source.cc
     test_timeline_validate.cc
     test_layout_rect.cc
-    test_mux_interleave.cc)
+    test_mux_interleave.cc
+    test_playback_clock.cc
+    test_project_resolution.cc
+    test_frame_pool_policy.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE

@@ -21,6 +21,8 @@
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
 #include "avf/core/pipeline.h"
+#include "avf/core/playback_clock.h"
+#include "avf/core/project_resolution.h"
 #include "avf/system/bus.h"
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
@@ -231,6 +233,12 @@ struct Editor::Impl {
     // timeline worker produces exactly one composite per tick at this spacing,
     // sampling each track's decode-ahead pump by timeline-time. Default 30 fps.
     std::atomic<int64_t>                  project_frame_dur_ns{33'333'333};
+
+    // Project Resolution (ADR-0016): the composition canvas size. 0 = unset, so
+    // the fixed default (720x1280) applies. Pushed to the Compositor at prepare
+    // and to the ExportSession at start_export so Preview and Export agree.
+    int                                   proj_w_ = 0;
+    int                                   proj_h_ = 0;
 
     // Build the lean preview graph: GL sink brought to PAUSED for EGL/present
     // only (no push video branch) + audio sink brought to PAUSED for the master
@@ -594,9 +602,8 @@ void Editor::Impl::timeline_loop() {
 
     // 将timeline-time量化到绝对合成网格（k·frame_dur）
     auto snap_grid = [this](int64_t ns) -> int64_t {
-        if (ns <= 0) return 0;
-        const int64_t d = project_frame_dur_ns.load(std::memory_order_relaxed);
-        return d > 0 ? (ns / d) * d : ns;
+        return snap_to_grid(
+            ns, project_frame_dur_ns.load(std::memory_order_relaxed));
     };
 
     /**
@@ -715,29 +722,26 @@ void Editor::Impl::timeline_loop() {
         }
 
         const bool audio_master = (asink && asink->audio_clock());
-        if (audio_master && master_now_ns() < 0) {
-            const int64_t mono = monotonic_now_ns();
-            if (gate_deadline_ns < 0) gate_deadline_ns = mono + kMasterClockWarmupCapNs;
-            if (mono < gate_deadline_ns) {
+        {
+            const WarmupGate g = warmup_gate(audio_master, master_now_ns(),
+                                             monotonic_now_ns(), gate_deadline_ns,
+                                             kMasterClockWarmupCapNs);
+            gate_deadline_ns = g.deadline_ns;
+            if (g.hold) {
                 std::unique_lock<std::mutex> lk(tl_mu);
                 tl_cv.wait_for(lk, std::chrono::milliseconds(10), [this] {
                     return tl_stop || tl_has_target || !tl_playing;
                 });
                 continue;
             }
-        } else {
-            gate_deadline_ns = -1;
         }
 
-        // 推进一个合成帧。
-        tick_pts_ns += frame_dur_ns;
-        // 如果落后于主时钟，追赶：按'now'量化到合成网格，以便播放保持实时而不是爬过一个 backlog。
+        // 推进一个合成帧;落后主时钟太多则按网格追赶,保持实时而非爬 backlog。
         constexpr int64_t kLateDropThresholdNs = 300'000'000LL;  // 300ms
-        const int64_t now_ns = master_now_ns();
-        if (now_ns >= 0 && now_ns - tick_pts_ns > kLateDropThresholdNs) {
-            tick_pts_ns = (now_ns / frame_dur_ns) * frame_dur_ns;
-            tl_frames_dropped.fetch_add(1, std::memory_order_relaxed);
-        }
+        const TickAdvance adv = advance_tick(tick_pts_ns, frame_dur_ns,
+                                             master_now_ns(), kLateDropThresholdNs);
+        tick_pts_ns = adv.tick_ns;
+        if (adv.dropped) tl_frames_dropped.fetch_add(1, std::memory_order_relaxed);
 
         // 告诉泵我们在哪里（解码提前边界）并等待合成帧。
         tl_comp->set_playhead(ClockTime(tick_pts_ns));
@@ -756,7 +760,7 @@ void Editor::Impl::timeline_loop() {
             const ClockTime d = tl_comp->duration();
             dur_ns = d.is_valid() ? d.nanoseconds() : 0;
         }
-        if (all_eos && dur_ns > 0 && tick_pts_ns >= dur_ns) {
+        if (playback_at_eos(all_eos, tick_pts_ns, dur_ns)) {
             AVF_INFO(TAG, "timeline: playback reached EOS");
             tl_comp->pause();
             pumps_playing = false;
@@ -1193,6 +1197,7 @@ Result<void> Editor::prepare() {
     impl_->tl_comp = std::make_unique<android::Compositor>("timeline-comp");
     impl_->tl_comp->set_clips(track_clips);  // copy; the Mixer needs them too
     impl_->tl_comp->set_track_order(z_order);  // explicit z-order (issue 0016)
+    impl_->tl_comp->set_project_resolution(impl_->proj_w_, impl_->proj_h_);  // ADR-0016
 
     // 全局效果Track跨度（issue 0017）：对于这个切片，每个跨度都是全局范围，所以它们直接平铺到Compositor的复合传递中。
     if (!impl_->effect_spans.empty()) {
@@ -1486,6 +1491,19 @@ Result<void> Editor::set_project_fps(int fps) {
     return ok();
 }
 
+Result<void> Editor::set_project_resolution(int width, int height) {
+    impl_->proj_w_ = width  > 0 ? width  : 0;
+    impl_->proj_h_ = height > 0 ? height : 0;
+    const CanvasSize cs =
+        resolve_project_resolution(impl_->proj_w_, impl_->proj_h_);
+    if (impl_->prepared_tl && impl_->tl_comp) {
+        impl_->tl_comp->set_project_resolution(impl_->proj_w_, impl_->proj_h_);
+    }
+    AVF_INFO(TAG, "project resolution set to %dx%d (effective %dx%d)", width,
+             height, cs.width, cs.height);
+    return ok();
+}
+
 ClockTime Editor::duration() const {
     if (!impl_->prepared_tl) return ClockTime{kClockTimeNone};
     return impl_->tl_comp ? impl_->tl_comp->duration() : ClockTime{kClockTimeNone};
@@ -1517,7 +1535,8 @@ Result<void> Editor::start_export(ExportConfig config,
     if (impl_->prepared_tl || impl_->tl_active) impl_->teardown_timeline();
 
     auto session = std::make_unique<android::ExportSession>(
-        std::move(config), std::move(track_clips), std::move(z_order));
+        std::move(config), std::move(track_clips), std::move(z_order),
+        impl_->proj_w_, impl_->proj_h_);
 
     // Dispatch user callbacks on the notify thread so handlers can call back
     // into the Editor without re-entering the export worker.

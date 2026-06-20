@@ -21,6 +21,7 @@
 #include "avf/core/caps.h"
 #include "avf/core/element.h"
 #include "avf/core/event.h"
+#include "avf/core/frame_pool_policy.h"
 #include "avf/core/logger.h"
 #include "avf/core/pad.h"
 #include "avf/core/pipeline.h"
@@ -215,33 +216,33 @@ public:
         return f;
     }
 
+    // Snapshot the pool's PTS in pool order for the pure core queries
+    // (avf::frame_pool_*). Pool size is bounded by budget_ (default 32).
+    [[nodiscard]] std::vector<int64_t> pool_pts_() const {
+        std::vector<int64_t> pts;
+        pts.reserve(pool_.size());
+        for (const auto& e : pool_) pts.push_back(e.pts_ns);
+        return pts;
+    }
+
     [[nodiscard]] std::shared_ptr<TextureLease> lookup_lease(int64_t target_ns,
                                                              int64_t& out_pts_ns) const {
-        std::shared_ptr<TextureLease> best;
-        int64_t best_pts = INT64_MIN;
-        for (const auto& e : pool_) {
-            if (!e.lease) continue;
-            if (e.pts_ns <= target_ns && e.pts_ns > best_pts) {
-                best_pts = e.pts_ns;
-                best     = e.lease;
-            }
-        }
-        if (best) out_pts_ns = best_pts;
-        return best;
+        const std::vector<int64_t> pts = pool_pts_();
+        const int idx = frame_pool_latest_le(pts.data(), pts.size(), target_ns);
+        if (idx < 0 || !pool_[idx].lease) return nullptr;
+        out_pts_ns = pool_[idx].pts_ns;
+        return pool_[idx].lease;
     }
 
     [[nodiscard]] std::shared_ptr<TextureLease> lookup_exact_lease(int64_t pts_ns) const {
-        for (const auto& e : pool_) {
-            if (e.pts_ns == pts_ns) return e.lease;
-        }
-        return nullptr;
+        const std::vector<int64_t> pts = pool_pts_();
+        const int idx = frame_pool_exact(pts.data(), pts.size(), pts_ns);
+        return idx < 0 ? nullptr : pool_[idx].lease;
     }
 
     [[nodiscard]] bool has_after(int64_t target_ns) const {
-        for (const auto& e : pool_) {
-            if (e.pts_ns > target_ns) return true;
-        }
-        return false;
+        const std::vector<int64_t> pts = pool_pts_();
+        return frame_pool_has_after(pts.data(), pts.size(), target_ns);
     }
 
     // True iff every lease in pool_ AND retired_ has use_count <= 1 — meaning
@@ -298,17 +299,11 @@ public:
 
     // 查找下一个 PTS 大于 pts_ns 的帧
     uint32_t lookup_after(int64_t pts_ns, int64_t& out_pts_ns) const {
-        uint32_t best = 0;
-        int64_t  best_pts = INT64_MAX;
-        for (const auto& e : pool_) {
-            if (!e.lease) continue;
-            if (e.pts_ns > pts_ns && e.pts_ns < best_pts) {
-                best_pts = e.pts_ns;
-                best     = e.lease->tex;
-            }
-        }
-        if (best) out_pts_ns = best_pts;
-        return best;
+        const std::vector<int64_t> pts = pool_pts_();
+        const int idx = frame_pool_after(pts.data(), pts.size(), pts_ns);
+        if (idx < 0 || !pool_[idx].lease) return 0;
+        out_pts_ns = pool_[idx].pts_ns;
+        return pool_[idx].lease->tex;
     }
 
     // 清空 SurfaceTexture 队列中的帧
@@ -415,14 +410,16 @@ public:
 
 private:
     // Returns a 2D texture to render this frame into: reuse the evicted slot's
-    // texture when the pool is full (FIFO for now; Step 4 makes this GOP-aware).
+    // texture when the pool is full. Eviction is FIFO (evict front) with the
+    // capacity + texture-reuse decisions in core/frame_pool_policy; GOP-aware
+    // eviction (ADR-0002) is future work — only the GL lifecycle stays here.
     std::shared_ptr<TextureLease> acquire_slot_(int64_t pts_ns) {
         cleanup_retired();
         uint32_t tex = 0;
-        if (pool_.size() >= budget_) {
+        if (frame_pool_full(pool_.size(), budget_)) {
             Entry e = std::move(pool_.front());
             pool_.pop_front();
-            if (e.lease && e.lease.use_count() <= 1) {
+            if (e.lease && frame_texture_reusable(e.lease.use_count())) {
                 tex = e.lease->tex;   // reuse unleased texture object
             } else {
                 retire_or_delete(std::move(e));

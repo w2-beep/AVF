@@ -78,6 +78,8 @@ struct ExportSession::Impl {
     ExportConfig             cfg;
     std::vector<TrackClip>   clips;
     std::vector<std::string> z_order;
+    int                      proj_w = 0;  // Project Resolution (0 = default), ADR-0016
+    int                      proj_h = 0;
 
     std::unique_ptr<Compositor>            comp;
     std::unique_ptr<Mixer>                 mixer;
@@ -190,11 +192,14 @@ struct ExportSession::Impl {
 };
 
 ExportSession::ExportSession(ExportConfig cfg, std::vector<TrackClip> clips,
-                             std::vector<std::string> z_order)
+                             std::vector<std::string> z_order,
+                             int proj_w, int proj_h)
     : impl_(std::make_unique<Impl>()) {
     impl_->cfg     = std::move(cfg);
     impl_->clips   = std::move(clips);
     impl_->z_order = std::move(z_order);
+    impl_->proj_w  = proj_w;
+    impl_->proj_h  = proj_h;
 }
 
 ExportSession::~ExportSession() {
@@ -353,6 +358,7 @@ void ExportSession::run_() {
     impl_->comp = std::make_unique<Compositor>("export-comp");
     impl_->comp->set_clips(impl_->clips);
     impl_->comp->set_track_order(impl_->z_order);
+    impl_->comp->set_project_resolution(impl_->proj_w, impl_->proj_h);  // ADR-0016
     impl_->comp->set_shared_egl_context(impl_->dpy, impl_->ctx, impl_->egl_cfg);
     if (auto rc = impl_->comp->open(); !rc) {
         finish(false, "export: compositor open failed: " + rc.error().message());

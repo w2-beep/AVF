@@ -48,8 +48,11 @@ public:
     using DoneCallback     = std::function<void(bool success,
                                                 const std::string& message)>;
 
+    // proj_w/proj_h: the Project Resolution the export Compositor composites at
+    // (ADR-0016); 0 for either falls back to the fixed default. The encoder
+    // resolution is cfg.width/height — the composite is resampled into it.
     ExportSession(ExportConfig cfg, std::vector<TrackClip> clips,
-                  std::vector<std::string> z_order);
+                  std::vector<std::string> z_order, int proj_w, int proj_h);
     ~ExportSession();
 
     ExportSession(const ExportSession&)            = delete;

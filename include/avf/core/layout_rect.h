@@ -41,4 +41,22 @@ struct PixelViewport {
 [[nodiscard]] PixelViewport dst_rect_to_viewport(float x, float y, float w, float h,
                                                  int out_w, int out_h) noexcept;
 
+// A clip's final GL pixel viewport after aspect-fitting. `visible` is false when
+// the layout rect clamps away (skip the blit).
+struct FitViewport {
+    PixelViewport vp;
+    bool          visible = false;
+};
+
+// Place a source of size src_w x src_h into the normalised top-left dst_rect on
+// an out_w x out_h canvas, PRESERVING the source aspect ratio (letterbox/
+// pillarbox centered inside the rect). Composes clamp_dst_rect ->
+// dst_rect_to_viewport -> aspect_fit. This is why a full-screen clip is not
+// distorted when the canvas (Project Resolution, ADR-0016) differs in aspect
+// from the source. src_w/src_h <= 0 fills the rect (legacy stretch). GL
+// bottom-left origin.
+[[nodiscard]] FitViewport fit_clip_viewport(float x, float y, float w, float h,
+                                            int src_w, int src_h,
+                                            int out_w, int out_h) noexcept;
+
 }  // namespace avf

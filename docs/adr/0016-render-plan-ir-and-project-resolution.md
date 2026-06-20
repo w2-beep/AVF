@@ -88,9 +88,20 @@ resamples — but the *composition* (where each Layout sits, how Effects scale)
 is always evaluated at Project Resolution. So Preview and Export produce
 frame-identical pixels regardless of encoder resolution.
 
-When the API caller does not set Project Resolution, default to the first
-added clip's source dimensions on first use. Composition Rate is treated the
-same way: project-level, used by both Preview and Export.
+When the API caller does not set Project Resolution, default to a fixed
+canvas. Composition Rate is treated the same way: project-level, used by both
+Preview and Export.
+
+> **Implementation note (landed).** Project Resolution is exposed as
+> `Editor::set_project_resolution(w, h)` and carried on the Compositor
+> (`set_project_resolution`), pushed at `prepare()` (preview) and through
+> `ExportSession` (export). The unset default is a **fixed 720×1280**, NOT the
+> first added clip's source dimensions: source dims are not available without
+> decoding (no probe API — `VideoTrackSource` exposes no dimensions until a
+> frame lands), so a content-derived default would require either eager probing
+> at `add_clip`/`prepare` or a lazy first-frame lock. A fixed default keeps the
+> canvas a pure project property, independent of any source. The resolution
+> rule lives in `core/project_resolution::resolve_project_resolution`.
 
 ### Executor short-circuits, not API short-circuits
 

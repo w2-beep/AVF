@@ -242,6 +242,14 @@ class Editor {
     // Clamped to [1, 240]. Takes effect on the next play(); safe any time.
     Result<void> set_project_fps(int fps);
 
+    // Set the Project Resolution — the composition canvas size both Preview and
+    // Export render at (ADR-0016). Layouts (dst_rect) are normalised against it;
+    // it is NOT derived from any source video. Export composites at this size
+    // then resamples into the ExportConfig encoder resolution. Pass <= 0 for
+    // either dim to fall back to the fixed default (720x1280). Call before
+    // prepare() / start_export(); a change while prepared rebuilds the canvas.
+    Result<void> set_project_resolution(int width, int height);
+
     // --- Timeline preview (ADR-0004 go-forward API) ------------------------
     // prepare() opens the (first) clip for random access WITHOUT starting
     // playback. It builds the lean preview graph — a standalone audio push

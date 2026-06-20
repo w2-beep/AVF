@@ -56,6 +56,37 @@ review) to each shipped feature. New `core/<module>` + `tests/test_<module>.cc`:
   test, y-flip rounding) from `Compositor::blit_2d_to_rect` (ADR-0024/0016).
 - `core/mux_interleave` — bounded-lead-window interleave gate, was duplicated in
   3 sites of `FfmpegMuxSink` (ADR-0009).
+- `core/playback_clock` — the preview `timeline_loop` pacing decisions
+  (grid snap, tick advance + late-drop catch-up, master-clock warmup hold,
+  EOS stop) from `Editor::Impl::timeline_loop`, previously only verifiable
+  on-device against a live audio clock (P1; ADR-0003/0006).
+- `core/project_resolution` — the canvas-sizing rule (top-most non-black
+  source dims) that `Compositor::ensure_fbo` and `Compositor::synthesise_plan`
+  must agree on; was duplicated in both. Placeholder until the explicit
+  Project Resolution API lands — see note below (P2; ADR-0016).
+
+### P2 — Project Resolution (ADR-0016) — LANDED
+
+The explicit **Project Resolution API is now implemented**: the composition
+canvas is a project-level property (`Editor::set_project_resolution(w, h)`), no
+longer derived from the source video. `core/project_resolution` is now
+`resolve_project_resolution(set_w, set_h)` — explicit when both dims > 0, else a
+fixed default (**720×1280**, portrait mobile-first; revisit when a caller needs
+another default). The Editor pushes it to the preview Compositor at `prepare()`
+and to the export Compositor via `ExportSession`, so Preview and Export
+composite at one identical canvas; the encoder resolution (`ExportConfig`) may
+differ and the composite is resampled into it (`aspect_fit`).
+
+This supersedes the earlier frame-derived placeholder (`pick_canvas_size` over
+top-most non-black source dims) — that rule and its `CanvasSource` view are
+removed. The "first added clip's source dims" default from the ADR was dropped
+in favour of a fixed default because source dims are not known without decoding
+(no probe API; `VideoTrackSource` exposes no width/height until a frame lands).
+
+- `core/frame_pool_policy` — the decoded-frame GL cache's pure decisions: PTS
+  selection (latest≤T / exact / after / has-after) and capacity + texture-reuse
+  (FIFO-front eviction). Was inline in `GlFrameCache`, which now keeps only GL
+  texture/SurfaceTexture lifecycle (P3; ADR-0002/0004).
 
 Confirm-only (no extraction warranted — pure logic already covered or genuinely
 platform-bound): **0005** per-clip A/V demux (FFmpeg/MediaCodec-bound; the
@@ -78,11 +109,11 @@ merge is GL-coupled and below the bar); and the **Tier-A-covered** features
   `core/audio_convert::f32_to_s16` would be a clean DRY win, BUT unifying the
   rounding would change exported audio LSBs — a behavior change, not a pure
   refactor. Pick up as a deliberate (tested) behavior decision, not a deepen step.
-- **`GlFrameCache` GL/policy split** — `GlFrameCache` (in `video_track_source.cc`)
-  owns both GL texture lifecycle AND the PTS pool/eviction policy (its own comment
-  admits FIFO, not the GOP-aware eviction ADR-0002 envisions). Splitting the pool
-  policy into a pure `core` type is a real deepening, but more invasive than this
-  pass; revisit when GOP-aware eviction is implemented.
+- ~~**`GlFrameCache` GL/policy split**~~ — **DONE (P3)**, see deepen pass below.
+  The pool *policy* (PTS selection + capacity/reuse) is now
+  `core/frame_pool_policy`; `GlFrameCache` keeps only GL lifecycle. GOP-aware
+  eviction (ADR-0002) remains future work — the current FIFO-front rule is what
+  the core captures.
 
 ## Tier C — registered, not done (low value)
 

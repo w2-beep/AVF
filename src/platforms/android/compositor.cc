@@ -13,10 +13,11 @@
 #include <utility>
 
 #include "avf/core/logger.h"
-#include "avf/core/layout_rect.h"                         // ADR-0024 dst_rect -> viewport
+#include "avf/core/layout_rect.h"                         // ADR-0024 dst_rect -> viewport + aspect-fit
 #include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
+#include "avf/core/project_resolution.h"                  // ADR-0016 Project Resolution
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
@@ -154,9 +155,18 @@ public:
     enum class BlitResult {
         kBlitOk, kSkipNoTex, kSkipZeroOpacity, kSkipBadRect, kSkipClampedAway,
     };
+    // Composite a source frame (src_w×src_h) into the canvas at the normalised
+    // dst_rect, preserving the source's own aspect ratio (letterbox/pillarbox
+    // inside the rect). Because the canvas is now the Project Resolution
+    // (ADR-0016), not the source size, a full-screen clip must be aspect-fitted
+    // here — otherwise a landscape source stretches into a portrait canvas. The
+    // fit math is the shared core (aspect_fit + dst_rect_to_viewport), so Preview
+    // and Export — which both sample this one composite texture — stay identical.
+    // src_w/src_h <= 0 falls back to filling the rect (legacy stretch).
     BlitResult blit_2d_to_rect(uint32_t tex, float opacity,
                                float dst_x, float dst_y,
-                               float dst_w, float dst_h) {
+                               float dst_w, float dst_h,
+                               int src_w, int src_h) {
         if (!tex)               return BlitResult::kSkipNoTex;
         if (opacity <= 0.0f)    return BlitResult::kSkipZeroOpacity;
         if (opacity > 1.0f) opacity = 1.0f;
@@ -164,36 +174,28 @@ public:
         // Defensive clamp: a malformed rect should be a no-op rather than
         // a GL error 50ms later inside drawArrays.
         if (dst_w <= 0.0f || dst_h <= 0.0f) return BlitResult::kSkipBadRect;
-        const ClampedRect rect = clamp_dst_rect(dst_x, dst_y, dst_w, dst_h);
-        if (!rect.visible) return BlitResult::kSkipClampedAway;
+        // Allocated box in the canvas, aspect-fitted to the source (core).
+        const FitViewport fv = fit_clip_viewport(dst_x, dst_y, dst_w, dst_h,
+                                                 src_w, src_h, out_w_, out_h_);
+        if (!fv.visible) return BlitResult::kSkipClampedAway;
+        glViewport(fv.vp.x, fv.vp.y, fv.vp.w, fv.vp.h);
 
-        const bool is_full = dst_rect_is_full(rect.x, rect.y, rect.w, rect.h);
-        if (!is_full) {
-            // GL viewport origin is bottom-left; the public API uses top-left
-            // origin (UI / CapCut convention). The core helper flips y.
-            const PixelViewport vp =
-                dst_rect_to_viewport(rect.x, rect.y, rect.w, rect.h, out_w_, out_h_);
-            glViewport(vp.x, vp.y, vp.w, vp.h);
-        }
         glUseProgram(program_);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         glUniform1i(u_tex_, 0);
         if (u_opacity_ >= 0) glUniform1f(u_opacity_, opacity);
         quad_.draw(a_pos_, a_uv_);
-        if (!is_full) {
-            // Restore the full-FBO viewport so the next blit / effect pass
-            // / accumulator clear behaves as before.
-            glViewport(0, 0, out_w_, out_h_);
-        }
+        // Restore the full-FBO viewport so the next blit / effect pass / clear
+        // behaves as before.
+        glViewport(0, 0, out_w_, out_h_);
         return BlitResult::kBlitOk;
     }
 
-    // Backwards-compatible full-screen blit. Equivalent to
-    // blit_2d_to_rect(tex, opacity, 0, 0, 1, 1); kept as a thin wrapper to
-    // minimise churn in callers that don't care about positioning.
+    // Backwards-compatible full-screen, fill (no aspect-fit) blit — only for
+    // canvas→canvas passes that have no intrinsic source aspect.
     BlitResult blit_2d(uint32_t tex, float opacity) {
-        return blit_2d_to_rect(tex, opacity, 0.0f, 0.0f, 1.0f, 1.0f);
+        return blit_2d_to_rect(tex, opacity, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
     }
 
     // End the composite pass: unbind the FBO, disable blending, and block
@@ -445,6 +447,12 @@ struct Compositor::Impl {
     void*                   egl_share   = nullptr;
     void*                   egl_config  = nullptr;
 
+    // Project Resolution (ADR-0016): the composition canvas size. 0 = unset, so
+    // the fixed default applies (resolve_project_resolution). Set by the Editor
+    // before/at prepare and by the export path; the FBO is rebuilt if it changes.
+    int  proj_set_w_ = 0;
+    int  proj_set_h_ = 0;
+
     // Open Tracks in z-order (index 0 = bottom, back() = top).
     std::vector<PerTrack>           tracks;
     std::unique_ptr<CompositorFbo>  fbo;  // lazy-init on first non-black frame
@@ -498,21 +506,18 @@ struct Compositor::Impl {
         return nullptr;
     }
 
-    // 确保FBO已初始化，并返回是否成功。
-    bool ensure_fbo(const std::vector<CachedFrame>& frames) {
-        if (fbo && fbo->ready()) return true;
-        int w = 0, h = 0;
-        // Prefer the top track for canonical output size.
-        for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
-            if (!it->black && it->width > 0 && it->height > 0) {
-                w = it->width;
-                h = it->height;
-                break;
-            }
+    // Ensure the FBO exists at the current Project Resolution, rebuilding it if
+    // the resolution changed. The canvas is the project size (explicit or the
+    // fixed default), not derived from any source frame (ADR-0016).
+    bool ensure_fbo() {
+        const CanvasSize cs = resolve_project_resolution(proj_set_w_, proj_set_h_);
+        if (fbo && fbo->ready() &&
+            fbo->output_width() == cs.width &&
+            fbo->output_height() == cs.height) {
+            return true;
         }
-        if (w <= 0 || h <= 0) return false;  // all black — caller will short-circuit
         fbo = std::make_unique<CompositorFbo>();
-        if (!fbo->init(egl_display, egl_share, egl_config, w, h)) {
+        if (!fbo->init(egl_display, egl_share, egl_config, cs.width, cs.height)) {
             fbo.reset();
             return false;
         }
@@ -546,25 +551,6 @@ struct Compositor::Impl {
         return nullptr;
     }
 
-    // Pick the project canvas dimensions from a vector of per-track frames:
-    // the first non-black frame found scanning top-down (highest z first). A
-    // placeholder for Project Resolution: ADR-0016 specifies the project's
-    // explicit canvas size as the source of truth, with "first added clip's
-    // source dimensions" as the default. Until the public Project Resolution
-    // API lands, this rule reproduces the historical FBO sizing behaviour.
-    bool pick_canvas_size(const std::vector<CachedFrame>& frames,
-                          int& w, int& h) const noexcept {
-        for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
-            if (!it->black && it->width > 0 && it->height > 0) {
-                w = it->width;
-                h = it->height;
-                return true;
-            }
-        }
-        w = 0; h = 0;
-        return false;
-    }
-
     // Build a FramePlan from the already-pulled per-track frames. ADR-0016.
     //
     // Index-aligned with `tracks`: frames[i] is the fetched frame for
@@ -582,7 +568,9 @@ struct Compositor::Impl {
                               const std::vector<CachedFrame>& frames) const {
         FramePlan plan;
         plan.grid_t = grid_t;
-        pick_canvas_size(frames, plan.out_w, plan.out_h);
+        const CanvasSize cs = resolve_project_resolution(proj_set_w_, proj_set_h_);
+        plan.out_w = cs.width;
+        plan.out_h = cs.height;
 
         plan.tracks.reserve(tracks.size());
         for (size_t i = 0; i < tracks.size(); ++i) {
@@ -707,12 +695,8 @@ struct Compositor::Impl {
         if (plan.tracks.empty()) return false;
         if (plan.out_w <= 0 || plan.out_h <= 0) return false;
 
-        // Lazy-init / rebuild FBO at the plan's canvas size. ensure_fbo's
-        // existing signature takes a frames vector; build a one-element probe
-        // from the plan's first contributing clip so the size logic re-uses
-        // ensure_fbo without further refactoring.
-        std::vector<CachedFrame> probe{plan.tracks.front().clips.front().source};
-        if (!ensure_fbo(probe)) return false;
+        // Lazy-init / rebuild the FBO at the Project Resolution (ADR-0016).
+        if (!ensure_fbo()) return false;
         if (!fbo->make_current()) return false;
         fbo->begin();
 
@@ -734,7 +718,8 @@ struct Compositor::Impl {
 
             const auto br = fbo->blit_2d_to_rect(f.texture, opacity,
                                                  layout.x, layout.y,
-                                                 layout.w, layout.h);
+                                                 layout.w, layout.h,
+                                                 f.width, f.height);
             if (br != CompositorFbo::BlitResult::kBlitOk) {
                 // synthesise_plan already gated tex==0 / opacity<=0; reaching
                 // here means a runtime no-op (deleted texture, malformed rect
@@ -801,6 +786,11 @@ void Compositor::set_clips(std::vector<TrackClip> clips) {
 
 void Compositor::set_track_order(std::vector<std::string> order) {
     impl_->track_order = std::move(order);
+}
+
+void Compositor::set_project_resolution(int width, int height) noexcept {
+    impl_->proj_set_w_ = width;
+    impl_->proj_set_h_ = height;
 }
 
 void Compositor::set_effect_spans(std::vector<EffectSpan> spans) {

@@ -75,6 +75,12 @@ public:
     // first-seen behaviour.
     void set_track_order(std::vector<std::string> order);
 
+    // Project Resolution: the composition canvas size (ADR-0016). Pass 0 for
+    // either dim to use the fixed default (resolve_project_resolution). Layouts
+    // are normalised against this canvas; both Preview and Export composite at
+    // it. Safe to call before open(); changing it rebuilds the FBO.
+    void set_project_resolution(int width, int height) noexcept;
+
     // Global Effect Track spans (issue 0017). Applied after compositing all
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.
