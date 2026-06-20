@@ -4,6 +4,9 @@
 
 设计文档见 [docs/AVF-design.md](docs/AVF-design.md)。
 
+配套 Android 演示工程见 **[AVF-Demo](https://github.com/xiaodechang/AVF-Demo)** —
+基于 `avf::Editor` / `avf::Player` + Android GL sink,演示预览、多轨合成、时间线特效与导出。
+
 ## 当前状态
 
 骨架阶段 (skeleton):
