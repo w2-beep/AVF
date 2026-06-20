@@ -14,6 +14,7 @@
 
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
+#include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
@@ -824,9 +825,7 @@ Result<void> Compositor::open() {
         return fail(ErrorCode::InvalidState, "Compositor: no clips");
     }
 
-    auto norm = [](const std::string& id) {
-        return id.empty() ? std::string("track-0") : id;
-    };
+    auto norm = [](const std::string& id) { return normalize_track_id(id); };
     std::vector<std::string>                                 first_seen;
     std::unordered_map<std::string, std::vector<TrackClip>>  buckets;
     for (const auto& c : impl_->clips) {

@@ -17,6 +17,7 @@
 
 #include "avf/core/clip_time_map.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/timeline_validate.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
 #include "avf/core/pipeline.h"
@@ -70,10 +71,10 @@ struct Editor::Impl {
     };
     std::vector<EffectSpanDesc>  effect_spans;
 
-    // Normalise a clip/track id: an empty id is the implicit "track-0" so
-    // single-track callers that never set track_id still get one stable track.
+    // Normalise a clip/track id (see core normalize_track_id): an empty id is
+    // the implicit "track-0" so single-track callers share one stable track.
     static std::string norm_track_id(const std::string& id) {
-        return id.empty() ? std::string("track-0") : id;
+        return normalize_track_id(id);
     }
 
     // Preview state.
@@ -1129,28 +1130,17 @@ Result<void> Editor::Impl::build_timeline_inputs(
                   if (a.track_id != b.track_id) return a.track_id < b.track_id;
                   return a.timeline_start < b.timeline_start;
               });
+    // Timeline-integrity rules (multi-clip source_out + Speed-aware overlap) are
+    // pure; run them in core so they are host-testable (ADR-0003).
     {
-        std::map<std::string, size_t> per_track_count;
-        for (const auto& tc : out_clips) ++per_track_count[tc.track_id];
+        std::vector<TimelineClipSpec> specs;
+        specs.reserve(out_clips.size());
         for (const auto& tc : out_clips) {
-            if (!tc.source_out.is_valid() && per_track_count[tc.track_id] > 1) {
-                return fail(ErrorCode::InvalidArgument,
-                            "multi-clip track requires explicit source_out on every clip");
-            }
+            specs.push_back({tc.track_id, tc.source_in, tc.source_out, tc.speed,
+                             tc.timeline_start});
         }
-    }
-    for (size_t i = 0; i + 1 < out_clips.size(); ++i) {
-        if (out_clips[i].track_id != out_clips[i + 1].track_id) continue;
-        if (!out_clips[i].source_out.is_valid()) continue;  // tail clip; harmless
-        // Overlap is checked against the DERIVED timeline length under Speed
-        // (ADR-0017), not the raw trim — the single source of truth is the
-        // clip's PlacedClipMap, the same value the tracks/Compositor build.
-        const PlacedClipMap placed_i(out_clips[i].source_in, out_clips[i].source_out,
-                                     out_clips[i].speed, out_clips[i].timeline_start);
-        const ClockTime end_i = placed_i.timeline_end();
-        if (end_i > out_clips[i + 1].timeline_start) {
-            return fail(ErrorCode::InvalidArgument,
-                        "clips on one track must not overlap");
+        if (auto v = validate_timeline_clips(std::move(specs)); !v.ok) {
+            return fail(ErrorCode::InvalidArgument, v.error.c_str());
         }
     }
 
