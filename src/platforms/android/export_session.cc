@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "avf/core/aspect_fit.h"
+#include "avf/core/audio_time.h"
 #include "avf/core/buffer.h"
 #include "avf/core/error.h"
 #include "avf/core/logger.h"
@@ -435,7 +436,7 @@ void ExportSession::run_() {
                     break;
                 }
             }
-            cursor_ns += n * 1'000'000'000LL / kAudioRate;
+            cursor_ns += frames_to_ns(n, kAudioRate);
             pos += n;
         }
         AVF_INFO(TAG, "audio worker: signalling EOS to AAC encoder");

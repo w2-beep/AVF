@@ -36,6 +36,7 @@ struct AudioPllParams {
 
 struct AudioPllCorrection {
     int64_t new_base_ns = 0;
+    int64_t drift_ns    = 0;       // cur_base - expected_base (for diagnostics)
     bool    hard_resync = false;   // true iff drift exceeded the hard-resync band
 };
 

@@ -141,6 +141,13 @@ decoded, canonical-format audio block at that time. The audio equivalent of
 VideoTrackSource; feeds an AudioTrack.
 _Avoid_: decoder (it owns one but is not one), reader.
 
+**Canonical audio format**:
+The single interleaved sample layout — S16LE — that the whole AVF audio path
+(resampler, Mixer, encoder) speaks. Containers carry PCM in many layouts (bit
+depth, endianness, signedness, float); conversion to the canonical format
+happens once, at the source edge (`core/pcm_convert`).
+_Avoid_: "raw" (reserve for the un-converted source layout).
+
 **Effect Definition**:
 The template that names and parameterises a kind of effect: `{name, shader,
 param schema}`. The built-in list (e.g. `grayscale`, `blur`, `vignette`) is

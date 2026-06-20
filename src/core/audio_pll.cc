@@ -24,6 +24,7 @@ AudioPllCorrection audio_pll_correct(int64_t cur_base_ns, int64_t audio_origin_n
     const int64_t drift_ns         = cur_base_ns - expected_base_ns;
     AudioPllCorrection c;
     c.new_base_ns = cur_base_ns;
+    c.drift_ns    = drift_ns;
     if (drift_ns > p.hard_resync_ns || drift_ns < -p.hard_resync_ns) {
         c.new_base_ns = expected_base_ns;
         c.hard_resync = true;

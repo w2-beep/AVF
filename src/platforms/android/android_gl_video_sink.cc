@@ -604,8 +604,10 @@ ClockTime AndroidGLVideoSink::apply_audio_pll_(ClockTime base, ClockTime running
         // Outside the grace window a >80ms jump is suspicious — log it so
         // we can spot lingering anchor glitches in steady-state playback.
         AVF_WARN(TAG,
-                 "PLL hard resync: cur_base=%lld audio_origin=%lld -> %lld",
+                 "PLL hard resync: cur_base=%lld audio_origin=%lld drift=%lldms "
+                 "-> %lld",
                  (long long)cur_base_ns, (long long)audio_origin_ns,
+                 (long long)(corr.drift_ns / 1'000'000LL),
                  (long long)corr.new_base_ns);
     }
     if (corr.new_base_ns != cur_base_ns) {

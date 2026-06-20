@@ -1,13 +1,14 @@
 // PCM sample-format conversion — the pure logic behind raw/uncompressed audio
-// support (ADR-pending; see android_audio_decoder raw passthrough).
+// support (see android_audio_decoder raw passthrough).
 //
 // Containers like .mov/.wav carry already-decoded PCM in a variety of sample
 // layouts (bit depth, endianness, signedness, float). The AVF audio path has a
-// single canonical format — S16LE interleaved — that the resampler and encoder
-// expect. This module is the one place that knows how to turn any supported
-// source layout into that canonical format, kept free of any platform/codec
-// types so it is unit-testable on the host (the ClipTimeMap/PlacedClipMap
-// pattern: hard logic as a pure value type, platform layer stays a thin adapter).
+// single Canonical audio format — S16LE interleaved (see CONTEXT.md) — that the
+// resampler and encoder expect. This module is the one place that knows how to
+// turn any supported source layout into that canonical format, kept free of any
+// platform/codec types so it is unit-testable on the host (the
+// ClipTimeMap/PlacedClipMap pattern: hard logic as a pure value type, platform
+// layer stays a thin adapter).
 #pragma once
 
 #include <cstddef>

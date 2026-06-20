@@ -151,6 +151,10 @@ Result<void> AndroidAudioDecoder::set_format(const CapsPtr& caps) {
             fmt = f->as<std::string>();
         }
         raw_format_ = pcm_format_from_string(fmt, PcmFormat::S16LE);
+        if (raw_format_ == PcmFormat::S16LE && fmt != "S16LE") {
+            AVF_WARN(TAG, "set_format: unsupported raw format '%s', assuming S16LE",
+                     fmt.c_str());
+        }
         if (const auto* r = s.find("rate"); r && r->is<int64_t>()) {
             sample_rate_ = static_cast<int32_t>(r->as<int64_t>());
         }
