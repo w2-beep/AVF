@@ -18,6 +18,7 @@ extern "C" {
 #include "avf/core/event.h"
 #include "avf/core/logger.h"
 #include "avf/core/memory.h"
+#include "avf/core/mux_interleave.h"
 
 namespace avf {
 const char* const TAG = "avf::ffmpeg::FfmpegMuxSink";
@@ -406,10 +407,8 @@ FlowReturn FfmpegMuxSink::enqueue_packet(StreamKind kind, QueuedPacket pkt) {
         const bool too_many =
             s.queue.size() >= max_queue_packets_;
         const bool other_active = o.enabled && !o.eos_received;
-        const bool too_far_ahead =
-            other_active &&
-            o.last_written_pts_us != INT64_MIN &&
-            pkt.pts_us > o.last_written_pts_us + lead_window_us_;
+        const bool too_far_ahead = !mux_within_lead_window(
+            pkt.pts_us, o.last_written_pts_us, other_active, lead_window_us_);
         if (!too_many && !too_far_ahead) break;
         producer_cv_.wait(lk);
     }
@@ -574,11 +573,9 @@ void FfmpegMuxSink::writer_loop_() {
                 // way we don't emit a long video-only run that the audio
                 // stream couldn't possibly interleave into later.
                 const bool audio_active = audio_.enabled && !audio_.eos_received;
-                const bool within_window =
-                    !audio_active ||
-                    audio_.last_written_pts_us == INT64_MIN ||
-                    video_.queue.front().pts_us <=
-                        audio_.last_written_pts_us + lead_window_us_;
+                const bool within_window = mux_within_lead_window(
+                    video_.queue.front().pts_us, audio_.last_written_pts_us,
+                    audio_active, lead_window_us_);
                 if (!within_window) {
                     // Wait briefly for audio to catch up; spurious-wake-tolerant.
                     writer_cv_.wait_for(lk, std::chrono::milliseconds(20));
@@ -587,11 +584,9 @@ void FfmpegMuxSink::writer_loop_() {
                 chosen = &video_;
             } else {
                 const bool video_active = video_.enabled && !video_.eos_received;
-                const bool within_window =
-                    !video_active ||
-                    video_.last_written_pts_us == INT64_MIN ||
-                    audio_.queue.front().pts_us <=
-                        video_.last_written_pts_us + lead_window_us_;
+                const bool within_window = mux_within_lead_window(
+                    audio_.queue.front().pts_us, video_.last_written_pts_us,
+                    video_active, lead_window_us_);
                 if (!within_window) {
                     writer_cv_.wait_for(lk, std::chrono::milliseconds(20));
                     continue;

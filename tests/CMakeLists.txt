@@ -30,7 +30,8 @@ add_executable(avf_unit_tests
     test_audio_block_math.cc
     test_track_source.cc
     test_timeline_validate.cc
-    test_layout_rect.cc)
+    test_layout_rect.cc
+    test_mux_interleave.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE
