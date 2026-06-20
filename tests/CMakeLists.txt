@@ -22,7 +22,8 @@ add_executable(avf_unit_tests
     test_pcm_convert.cc
     test_audio_time.cc
     test_decode_ahead_ring.cc
-    test_preview_sample_policy.cc)
+    test_preview_sample_policy.cc
+    test_scrub_cache_policy.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE

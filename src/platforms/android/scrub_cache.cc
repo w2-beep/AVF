@@ -5,7 +5,6 @@
 #include <GLES3/gl3.h>
 
 #include <algorithm>
-#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <iterator>
@@ -16,6 +15,7 @@
 #include <vector>
 
 #include "avf/core/logger.h"
+#include "avf/core/scrub_cache_policy.h"
 #include "avf/platforms/android/gl_util.h"
 
 namespace avf {
@@ -222,11 +222,11 @@ struct ScrubCache::Impl {
             item.src_width <= 0 || item.src_height <= 0) {
             return;
         }
-        const int32_t md = item.max_dim > 0 ? item.max_dim : 960;
-        const int32_t longest = std::max(item.src_width, item.src_height);
-        const double  scale = (longest > md) ? (double)md / (double)longest : 1.0;
-        const int32_t pw = std::max(2, (int32_t)std::lround(item.src_width  * scale));
-        const int32_t ph = std::max(2, (int32_t)std::lround(item.src_height * scale));
+        // Downscale geometry lives in core/scrub_cache_policy (host-tested).
+        const ProxyDims pd = scrub_proxy_dims(item.src_width, item.src_height,
+                                              item.max_dim);
+        const int32_t pw = pd.w;
+        const int32_t ph = pd.h;
 
         uint32_t tex = 0;
         glGenTextures(1, &tex);
@@ -316,19 +316,16 @@ struct ScrubCache::Impl {
         // eviction metric in the SAME timeline coordinate at any Speed.
         // TODO(ADR-0017 M2): a speed CURVE needs the full ClipTimeMap handed to
         // the cache; the single per-clip `speed` here is exact only for uniform.
-        const double sp = clip_speeds_[clip_index] > 0.0
-                              ? clip_speeds_[clip_index] : 1.0;
-        const int64_t src_off = src_pts - clip_source_ins_[clip_index];
-        return clip_starts_[clip_index] +
-               static_cast<int64_t>(std::llround(src_off / sp));
+        return scrub_timeline_pts(src_pts, clip_starts_[clip_index],
+                                  clip_source_ins_[clip_index],
+                                  clip_speeds_[clip_index]);
     }
 
     // map_mu held. Distance-from-eviction-center, in ns. Layout-less entries
     // collapse to 0 so the seq tiebreaker (older first) gives FIFO behaviour.
     [[nodiscard]] int64_t distance_locked(int clip_index, int64_t src_pts) const {
-        const int64_t tl = timeline_pts_locked(clip_index, src_pts);
-        if (tl == INT64_MIN) return 0;
-        return std::llabs(tl - eviction_center_ns_);
+        return scrub_eviction_distance(timeline_pts_locked(clip_index, src_pts),
+                                       eviction_center_ns_);
     }
 
     // map_mu held. ADR-0015: while over budget, drop the entry with the
@@ -348,11 +345,11 @@ struct ScrubCache::Impl {
                                  pkv.second.seq});
             }
         }
-        // Worst eviction candidate first: largest distance, then smallest seq.
+        // Worst eviction candidate first: largest distance, then smallest seq
+        // (ADR-0015 ranking, core/scrub_cache_policy).
         std::sort(cands.begin(), cands.end(),
                   [](const Cand& a, const Cand& b) {
-                      if (a.dist != b.dist) return a.dist > b.dist;
-                      return a.seq < b.seq;
+                      return scrub_evict_before(a.dist, a.seq, b.dist, b.seq);
                   });
         for (const auto& c : cands) {
             if (resident_bytes_ <= budget_bytes) break;
