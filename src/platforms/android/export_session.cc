@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "avf/core/aspect_fit.h"
 #include "avf/core/buffer.h"
 #include "avf/core/error.h"
 #include "avf/core/logger.h"
@@ -150,10 +151,15 @@ struct ExportSession::Impl {
 
     void render_frame(const CachedFrame& f, int64_t pts_ns) {
         make_export_current();
+        // Clear the whole encoder surface first so aspect-fit bars are black.
         glViewport(0, 0, cfg.width, cfg.height);
         glClearColor(0.f, 0.f, 0.f, 1.f);
         glClear(GL_COLOR_BUFFER_BIT);
         if (!f.black && f.texture != 0) {
+            // Fit the composited canvas into the (possibly differently-shaped)
+            // export resolution without distorting it — same policy as preview.
+            const FitRect r = aspect_fit(f.width, f.height, cfg.width, cfg.height);
+            glViewport(r.x, r.y, r.w, r.h);
             glUseProgram(prog);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, f.texture);
@@ -161,6 +167,7 @@ struct ExportSession::Impl {
             glUniformMatrix4fv(u_xform, 1, GL_FALSE, kIdentity);
             quad.draw(a_pos, a_uv);
             glBindTexture(GL_TEXTURE_2D, 0);
+            glViewport(0, 0, cfg.width, cfg.height);
         }
         if (present_time) present_time(dpy, win, pts_ns);
         eglSwapBuffers(dpy, win);

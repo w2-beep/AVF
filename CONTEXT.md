@@ -104,6 +104,16 @@ clip's source dimensions when not set explicitly.
 _Avoid_: project size, output size (ambiguous — say Project Resolution for the
 canvas, encoder resolution for the export file size), canvas size.
 
+**Aspect-Fit**:
+The one rule for drawing a frame into a differently-shaped surface: scale to the
+largest centered rectangle that keeps the source aspect ratio, filling the rest
+with black bars (letterbox top/bottom or pillarbox left/right) — never stretch,
+never crop. Implemented once as the pure `aspect_fit()` (`core/aspect_fit.h`) and
+used identically by Preview (window surface) and Export (encoder surface) so a
+clip never distorts regardless of view or export resolution. See ADR-0020.
+_Avoid_: letterbox/pillarbox (those name only one orientation; "Aspect-Fit" is
+the policy), stretch, fit-to-screen.
+
 **VideoTrack**:
 A video track's clip sequencer: it serves the timeline-time video pull tree for
 one track, selecting the active clip, emitting black across gaps, and feeding the

@@ -272,8 +272,10 @@ private:
     // the live OES path and the external-2D (VideoTrackSource/scrub) path funnel
     // through here so a clip's effects render identically whether playing or
     // scrubbing. Runs on the render thread. Returns false on a GL error.
+    // vid_w/vid_h are the source video's pixel dimensions, used to letterbox
+    // the final window draw so the video keeps its aspect ratio (<=0 => fill).
     bool draw_chain_(const EffectPass& root, uint32_t input_tex,
-                     const float* root_xform);
+                     const float* root_xform, int vid_w, int vid_h);
 
     // Per-frame draw of the live decode path: OES root → shared effect tail.
     // assumes updateTexImage just succeeded and oes_texture_ holds the frame.

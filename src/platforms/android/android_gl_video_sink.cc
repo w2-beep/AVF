@@ -18,6 +18,7 @@
 #include <cstring>
 #include <thread>
 
+#include "avf/core/aspect_fit.h"
 #include "avf/core/event.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
@@ -976,7 +977,7 @@ void identity_matrix(float* m16) noexcept {
 }  // namespace
 
 bool AndroidGLVideoSink::draw_chain_(const EffectPass& root, uint32_t input_tex,
-                                     const float* root_xform) {
+                                     const float* root_xform, int vid_w, int vid_h) {
     if (!root.program || !input_tex) return false;
 
     // The shared effect tail is effect_passes_[1..N] (pass 0 is the live OES
@@ -1018,11 +1019,24 @@ bool AndroidGLVideoSink::draw_chain_(const EffectPass& root, uint32_t input_tex,
         glDisableVertexAttribArray(p.a_uv);
     };
 
+    // Bind the window and set an aspect-preserving viewport. The quad is full
+    // NDC (-1..1) and the UVs cover the whole frame, so a viewport that matches
+    // the video aspect inside the surface yields letterbox/pillarbox bars rather
+    // than stretching. The surface is cleared to black first so the bars are clean.
+    auto bind_window_viewport = [&]() {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        // Clear the whole surface first so aspect-fit bars are clean black.
+        glViewport(0, 0, surface_w_, surface_h_);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const FitRect r = aspect_fit(vid_w, vid_h, surface_w_, surface_h_);
+        glViewport(r.x, r.y, r.w, r.h);
+    };
+
     int ping = 0;
     if (total_passes == 1) {
         // Root only (no effects) → straight to the window.
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, surface_w_, surface_h_);
+        bind_window_viewport();
         draw_pass(root, input_tex, root_xform);
     } else {
         // Root → FBO[0].
@@ -1040,8 +1054,7 @@ bool AndroidGLVideoSink::draw_chain_(const EffectPass& root, uint32_t input_tex,
         }
 
         // Final tail pass → window.
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, surface_w_, surface_h_);
+        bind_window_viewport();
         draw_pass(effect_passes_.back(), fbo_tex_[ping], identity);
     }
 
@@ -1056,7 +1069,8 @@ bool AndroidGLVideoSink::draw_chain_(const EffectPass& root, uint32_t input_tex,
 bool AndroidGLVideoSink::draw_one_frame_(const float oes_xform_4x4[16]) {
     // Live decode path: the OES root is always effect_passes_[0].
     if (effect_passes_.empty()) return false;
-    return draw_chain_(effect_passes_[0], oes_texture_, oes_xform_4x4);
+    return draw_chain_(effect_passes_[0], oes_texture_, oes_xform_4x4,
+                       caps_width_, caps_height_);
 }
 
 bool AndroidGLVideoSink::draw_external_2d_(uint32_t texture) {
@@ -1068,7 +1082,9 @@ bool AndroidGLVideoSink::draw_external_2d_(uint32_t texture) {
         1.f, 0.f, 0.f, 0.f,  0.f, 1.f, 0.f, 0.f,
         0.f, 0.f, 1.f, 0.f,  0.f, 0.f, 0.f, 1.f,
     };
-    return draw_chain_(present2d_root_, texture, kIdentity);
+    return draw_chain_(present2d_root_, texture, kIdentity,
+                       scrub_w_.load(std::memory_order_acquire),
+                       scrub_h_.load(std::memory_order_acquire));
 }
 
 bool AndroidGLVideoSink::maybe_present_scrub_() {
