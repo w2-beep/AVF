@@ -27,7 +27,8 @@ add_executable(avf_unit_tests
     test_scrub_fill_plan.cc
     test_segment_running_time.cc
     test_audio_pll.cc
-    test_audio_block_math.cc)
+    test_audio_block_math.cc
+    test_track_source.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE

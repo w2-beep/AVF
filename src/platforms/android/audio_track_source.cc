@@ -19,6 +19,7 @@
 #include "avf/core/memory.h"
 #include "avf/core/pad.h"
 #include "avf/core/pipeline.h"
+#include "avf/core/track_source.h"
 #include "avf/platforms/android/android_audio_decoder.h"
 #include "avf/platforms/ffmpeg/ffmpeg_demux.h"
 
@@ -476,12 +477,11 @@ Result<void> AudioTrackSource::get_block_at(ClockTime source_time, AudioBlock& o
     auto& I = *impl_;
     if (!I.opened) return fail(ErrorCode::InvalidState, "AudioTrackSource: not open");
 
-    int64_t target_ns = source_time.is_valid() ? source_time.nanoseconds() : 0;
-    if (target_ns < 0) target_ns = 0;
-    if (I.duration.is_valid() && I.duration.nanoseconds() > 0 &&
-        target_ns >= I.duration.nanoseconds()) {
-        target_ns = I.duration.nanoseconds() - 1;
-    }
+    const int64_t dur_ns =
+        (I.duration.is_valid() && I.duration.nanoseconds() > 0) ? I.duration.nanoseconds()
+                                                                : 0;
+    const int64_t target_ns = clamp_source_time_ns(
+        source_time.is_valid() ? source_time.nanoseconds() : 0, dur_ns);
 
     if (!I.has_audio) {  // silent clip: report a silent block anchored at T
         out.samples.clear();

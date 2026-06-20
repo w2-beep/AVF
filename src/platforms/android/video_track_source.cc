@@ -25,6 +25,7 @@
 #include "avf/core/pad.h"
 #include "avf/core/pipeline.h"
 #include "avf/core/structure.h"
+#include "avf/core/track_source.h"
 #include "avf/platforms/android/android_jvm.h"
 #include "avf/platforms/android/android_video_decoder.h"
 #include "avf/platforms/android/gl_surface_texture.h"
@@ -884,12 +885,12 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     impl_->gl->make_current();  // bind our context (may have been displaced)
 
     // Clamp the requested time into [0, duration).
-    int64_t target_ns = source_time.is_valid() ? source_time.nanoseconds() : 0;
-    if (target_ns < 0) target_ns = 0;
-    if (impl_->duration.is_valid() && impl_->duration.nanoseconds() > 0 &&
-        target_ns >= impl_->duration.nanoseconds()) {
-        target_ns = impl_->duration.nanoseconds() - 1;
-    }
+    const int64_t dur_ns =
+        (impl_->duration.is_valid() && impl_->duration.nanoseconds() > 0)
+            ? impl_->duration.nanoseconds()
+            : 0;
+    const int64_t target_ns = clamp_source_time_ns(
+        source_time.is_valid() ? source_time.nanoseconds() : 0, dur_ns);
 
     // 快速路径：缓存命中，直接返回，无需解码。force_decode 跳过此路径：调用者
     // 已知缓存在 target 附近有空洞（lookup 命中的 floor 帧并非紧邻 target 的真实
@@ -945,10 +946,10 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     // 收集器，收集 post-seek 帧，并将其缓存（keyframe..T）。
     // 停止一旦一个帧超过 T（前一个缓存的帧覆盖 T）或 at EOS。
     // 每个 popped 缓存的 codec 槽被返回 exactly once。
+    SeekLanding landing;
     uint32_t target_tex = 0, first_tex = 0;
     std::shared_ptr<TextureLease> target_lease;
     std::shared_ptr<TextureLease> first_lease;
-    int64_t  target_pts = INT64_MIN, first_pts = INT64_MIN;
     int      budget = 1200;   // 防止无限循环
     // SurfaceTexture can still hold a pre-seek image even after the codec /
     // collector flush has completed. After release_slot(render=true), the
@@ -964,15 +965,11 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
 
         const int64_t pts = item.pts_ns;
         if (auto cached_lease = impl_->gl->lookup_exact_lease(pts)) {
-            const uint32_t cached = cached_lease->tex;
             release_slot(item.buffer, false);            // already have it
-            if (!first_tex) {
-                first_tex = cached; first_pts = pts; first_lease = cached_lease;
-            }
-            if (pts <= target_ns && pts > target_pts) {
-                target_pts = pts; target_tex = cached; target_lease = cached_lease;
-            }
-            if (pts > target_ns) break;
+            const SeekLandingStep st = seek_landing_observe(landing, pts, target_ns);
+            if (st.is_first)  { first_tex  = cached_lease->tex; first_lease  = cached_lease; }
+            if (st.is_target) { target_tex = cached_lease->tex; target_lease = cached_lease; }
+            if (st.stop) break;
             continue;
         }
 
@@ -980,25 +977,20 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         int64_t latched = 0;
         auto lease = impl_->gl->capture_current_lease(latched);
         if (!lease || !lease->tex) continue;              // missed the latch; skip
-        const uint32_t tex = lease->tex;
-        const int64_t delta = (latched >= pts) ? (latched - pts) : (pts - latched);
-        if (delta > kSurfacePtsToleranceNs) {
+        if (seek_frame_is_stale(pts, latched, kSurfacePtsToleranceNs)) {
             AVF_WARN(TAG,
                      "get_frame_at %lldus: skip stale SurfaceTexture frame "
                      "item_pts=%lldus latched=%lldus delta=%lldus",
                      (long long)(target_ns / 1000),
                      (long long)(pts / 1000),
                      (long long)(latched / 1000),
-                     (long long)(delta / 1000));
+                     (long long)((latched >= pts ? latched - pts : pts - latched) / 1000));
             continue;
         }
-        if (!first_tex) {
-            first_tex = tex; first_pts = latched; first_lease = lease;
-        }
-        if (latched <= target_ns && latched > target_pts) {
-            target_pts = latched; target_tex = tex; target_lease = lease;
-        }
-        if (latched > target_ns) break;                  // overshot
+        const SeekLandingStep st = seek_landing_observe(landing, latched, target_ns);
+        if (st.is_first)  { first_tex  = lease->tex; first_lease  = lease; }
+        if (st.is_target) { target_tex = lease->tex; target_lease = lease; }
+        if (st.stop) break;                              // overshot
     }
 
     // 停止读取，因为我们已经获取了帧。
@@ -1026,29 +1018,34 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
 
     uint32_t chosen = 0;
     int64_t  chosen_pts = INT64_MIN;
-    if (target_tex) {
-        chosen = target_tex;
-        chosen_pts = target_pts;
+    switch (seek_landing_choose(landing, target_ns, kSurfacePtsToleranceNs)) {
+    case SeekLandingPick::Target:
+        chosen     = target_tex;
+        chosen_pts = landing.target_pts;
         if (!target_lease) target_lease = impl_->gl->lease_for(target_tex);
-    } else if (first_tex && first_pts >= target_ns &&
-               first_pts - target_ns <= kSurfacePtsToleranceNs) {
-        // If the target falls before the first decoded frame but that first
-        // frame is nearby (e.g. after a sparse/keyframe seek), use it as a
-        // pragmatic preview frame. Do NOT accept a frame far in the future:
-        // that was the root cause of paused backward-seek showing the wrong
-        // full-screen track (e.g. target 2.6s returning 9.0s).
-        chosen = first_tex;
-        chosen_pts = first_pts;
+        break;
+    case SeekLandingPick::NearFutureFirst:
+        // The target falls before the first decoded frame but that first frame
+        // is nearby (e.g. after a sparse/keyframe seek): use it as a pragmatic
+        // preview frame. A frame far in the future is rejected (None) — that was
+        // the root cause of paused backward-seek showing the wrong full-screen
+        // track (e.g. target 2.6s returning 9.0s).
+        chosen       = first_tex;
+        chosen_pts   = landing.first_pts;
         target_lease = first_lease ? first_lease : impl_->gl->lease_for(first_tex);
         AVF_WARN(TAG,
                  "get_frame_at %lldus: using near-future first frame pts=%lldus",
                  (long long)(target_ns / 1000),
                  (long long)(chosen_pts / 1000));
-    } else if (first_tex) {
-        AVF_WARN(TAG,
-                 "get_frame_at %lldus: reject distant first frame pts=%lldus",
-                 (long long)(target_ns / 1000),
-                 (long long)(first_pts / 1000));
+        break;
+    case SeekLandingPick::None:
+        if (first_tex) {
+            AVF_WARN(TAG,
+                     "get_frame_at %lldus: reject distant first frame pts=%lldus",
+                     (long long)(target_ns / 1000),
+                     (long long)(landing.first_pts / 1000));
+        }
+        break;
     }
     if (!chosen) {
         AVF_WARN(TAG, "get_frame_at %lldus: no frame decoded (budget=%d)",
