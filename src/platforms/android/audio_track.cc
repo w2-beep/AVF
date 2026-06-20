@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "avf/core/audio_block_math.h"
 #include "avf/core/audio_time.h"
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
@@ -114,13 +115,12 @@ struct AudioTrack::Impl {
 
         // Pre-roll source region [real_start, P); silence-pad the front when
         // fewer than L real frames exist before P (clip near the source start).
-        const int64_t P_ns        = source_time_for(ci, cursor_ns).nanoseconds();
-        int64_t       real_start  = P_ns - frames_to_ns(L);
-        if (real_start < 0) real_start = 0;
-        int64_t real_frames = ns_to_frames(P_ns - real_start);
-        if (real_frames > L) real_frames = L;
-        if (real_frames < 0) real_frames = 0;
-        const int64_t silence_pad = L - real_frames;
+        const int64_t P_ns = source_time_for(ci, cursor_ns).nanoseconds();
+        // Pre-roll region geometry (core/audio_block_math, host-tested).
+        const AudioPrerollPlan pp = audio_preroll_plan(P_ns, L, kAudioRate);
+        const int64_t real_start  = pp.real_start_ns;
+        const int64_t real_frames = pp.real_frames;
+        const int64_t silence_pad = pp.silence_pad;
 
         std::vector<float> buf(static_cast<size_t>(L) * kAudioChannels, 0.0f);
 
@@ -171,8 +171,7 @@ struct AudioTrack::Impl {
     void stretch_into(int ci, const AudioBlock& src, AudioBlock& tl) {
         const double spd = clips[ci].placed.speed_at_timeline(ClockTime(cursor_ns));
         if (src.silent || src.samples.empty()) {
-            const int64_t out_frames =
-                std::max<int64_t>(0, std::lround(src.frames / (spd > 0 ? spd : 1.0)));
+            const int64_t out_frames = audio_speed_scaled_frames(src.frames, spd);
             tl.samples.clear();
             tl.frames = out_frames;
             tl.silent = true;
@@ -248,19 +247,20 @@ struct AudioTrack::Impl {
     // 1.0 here only erodes headroom, never wraps.
     bool stamp_active(int ci, AudioBlock& blk, AudioBlock& out, bool src_eos) {
         const auto& c = clips[ci];
-        int64_t remaining =
+        // Clip-boundary trim (core/audio_block_math, host-tested).
+        const int64_t remaining =
             ns_to_frames(c.placed.timeline_end().nanoseconds() - cursor_ns);
-        if (remaining < 0) remaining = 0;
-        int64_t n = blk.frames;
-        bool ended = src_eos;
-        bool at_boundary = false;
-        if (n >= remaining) { n = remaining; ended = true; at_boundary = true; }
+        const AudioBlockTrim trim =
+            audio_block_trim(blk.frames, remaining, src_eos);
+        const int64_t n          = trim.frames;
+        const bool    ended      = trim.ended;
+        const bool    at_boundary = trim.at_boundary;
         // A source can legitimately deliver a silent block (clip with no audio
         // stream, or a gap) where frames > 0 but samples is empty. Copying from
         // such a block dereferences a null buffer (assign/gain memcpy from
         // begin()==nullptr). Treat it — and a muted clip (gain 0) — as silence:
         // emit an empty payload while still advancing frame count and pts.
-        if (blk.silent || blk.samples.empty() || c.gain == 0.0f) {
+        if (blk.silent || blk.samples.empty() || audio_gain_is_silent(c.gain)) {
             out.samples.clear();
             out.frames = n;
             out.pts    = ClockTime(cursor_ns);
@@ -271,15 +271,12 @@ struct AudioTrack::Impl {
         }
         const auto first = blk.samples.begin();
         const auto last  = blk.samples.begin() + n * kAudioChannels;
-        if (c.gain == 1.0f) {
+        if (audio_gain_is_unity(c.gain)) {
             out.samples.assign(first, last);
         } else {
-            out.samples.resize(static_cast<size_t>(n) * kAudioChannels);
-            const float g = c.gain;
-            const size_t total = out.samples.size();
-            for (size_t i = 0; i < total; ++i) {
-                out.samples[i] = first[i] * g;
-            }
+            const size_t total = static_cast<size_t>(n) * kAudioChannels;
+            out.samples.resize(total);
+            audio_apply_gain(&*first, out.samples.data(), total, c.gain);
         }
         out.frames = n;
         out.pts    = ClockTime(cursor_ns);
