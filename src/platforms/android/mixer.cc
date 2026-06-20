@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "avf/core/audio_mix_plan.h"
+#include "avf/core/audio_time.h"
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
 #include "avf/platforms/android/audio_stretch.h"
@@ -22,9 +23,7 @@ namespace android {
 namespace {
 const char* const TAG = "avf::Mixer";
 
-inline int64_t frames_to_ns(int64_t frames) {
-    return frames * 1'000'000'000LL / kAudioRate;
-}
+inline int64_t frames_to_ns(int64_t frames) { return avf::frames_to_ns(frames, kAudioRate); }
 
 inline float soft_limit(float x) {
     const float ax = x < 0 ? -x : x;

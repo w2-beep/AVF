@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "avf/core/audio_time.h"
 #include "avf/core/buffer.h"
 #include "avf/core/element.h"
 #include "avf/core/event.h"
@@ -33,15 +34,9 @@ namespace android {
 namespace {
 const char* const TAG = "avf::AudioTrackSource";
 
-// Nanoseconds spanned by `frames` canonical (48 kHz) audio frames.
-inline int64_t frames_to_ns(int64_t frames) {
-    return frames * 1'000'000'000LL / kAudioRate;
-}
-
-// Canonical (48 kHz) frames spanned by `ns` nanoseconds (truncates).
-inline int64_t ns_to_frames(int64_t ns) {
-    return ns * kAudioRate / 1'000'000'000LL;
-}
+// Canonical (48 kHz) wrappers over the rate-parameterized core helpers.
+inline int64_t frames_to_ns(int64_t frames) { return avf::frames_to_ns(frames, kAudioRate); }
+inline int64_t ns_to_frames(int64_t ns)     { return avf::ns_to_frames(ns, kAudioRate); }
 
 // Bounded, blocking PCM collector (the audio analog of VideoTrackSource's
 // CollectorSink). Decoded S16 buffers arrive on the decoder's src-pad streaming

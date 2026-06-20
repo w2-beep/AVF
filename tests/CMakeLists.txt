@@ -19,7 +19,8 @@ add_executable(avf_unit_tests
     test_placed_clip_map.cc
     test_audio_mix_plan.cc
     test_aspect_fit.cc
-    test_pcm_convert.cc)
+    test_pcm_convert.cc
+    test_audio_time.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE

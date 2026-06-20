@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "avf/core/audio_time.h"
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
 #include "avf/platforms/android/audio_stretch.h"
@@ -18,12 +19,8 @@ namespace android {
 namespace {
 const char* const TAG = "avf::AudioTrack";
 
-inline int64_t frames_to_ns(int64_t frames) {
-    return frames * 1'000'000'000LL / kAudioRate;
-}
-inline int64_t ns_to_frames(int64_t ns) {
-    return ns * kAudioRate / 1'000'000'000LL;
-}
+inline int64_t frames_to_ns(int64_t frames) { return avf::frames_to_ns(frames, kAudioRate); }
+inline int64_t ns_to_frames(int64_t ns)     { return avf::ns_to_frames(ns, kAudioRate); }
 }  // namespace
 
 struct AudioTrack::Impl {
