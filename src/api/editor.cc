@@ -215,6 +215,11 @@ struct Editor::Impl {
     std::atomic<int64_t>                  clk_pending_media_ns{0};
     std::atomic<int64_t>                  clk_grace_deadline_ns{0};
 
+    // Throttle (monotonic ns) for the [avsync] log line in timeline_loop, which
+    // prints the just-presented VIDEO frame pts vs the AUDIO master clock so A/V
+    // drift is observable from logcat. Touched only by the timeline worker.
+    int64_t                               avsync_log_last_mono_ns = 0;
+
     bool                                  tl_audio_dirty = false;
 
     // Count of frames decoded but skipped (not presented) because they fell too
@@ -761,6 +766,28 @@ void Editor::Impl::timeline_loop() {
         }
 
         present_frame(f);
+
+        // A/V-sync probe (logcat only): the just-presented VIDEO frame pts vs the
+        // AUDIO master clock, throttled to ~250ms. Video paces to audio so the
+        // delta stays small in steady state; a growing delta flags drift. Read
+        // the last line before a pause to see where each side stopped.
+        {
+            const int64_t mono = monotonic_now_ns();
+            if (mono - avsync_log_last_mono_ns >= 250'000'000LL) {
+                avsync_log_last_mono_ns = mono;
+                const int64_t v_ms = f.pts.is_valid() ? f.pts.nanoseconds() / 1'000'000 : -1;
+                const int64_t a_ns = master_now_ns();
+                if (a_ns >= 0) {
+                    const int64_t a_ms = a_ns / 1'000'000;
+                    AVF_INFO(TAG, "[avsync] V=%lldms A=%lldms d=%+lldms",
+                             (long long)v_ms, (long long)a_ms,
+                             (long long)(v_ms - a_ms));
+                } else {
+                    AVF_INFO(TAG, "[avsync] V=%lldms A=-- (audio not anchored)",
+                             (long long)v_ms);
+                }
+            }
+        }
     }
     tl_comp->close();
 }
@@ -1412,6 +1439,9 @@ Result<void> Editor::pause() {
     if (impl_->pipeline) {
         (void)impl_->pipeline->change_state(State::Paused);
     }
+    // Capture the audio master clock BEFORE reset_anchor() drops it, so the line
+    // below shows where audio actually stopped relative to the held video frame.
+    const int64_t pause_a_ns = impl_->master_now_ns();
     if (impl_->asink && impl_->asink->audio_clock()) {
         impl_->asink->audio_clock()->reset_anchor();
     }
@@ -1421,7 +1451,18 @@ Result<void> Editor::pause() {
         impl_->audio_prime   = false;  // no stale prime across this pause
         impl_->audio_cv.notify_all();
     }
-    AVF_INFO(TAG, "pause: advance stopped, holding frame");
+    const int64_t pause_v_ms =
+        impl_->tl_last_applied.is_valid()
+            ? impl_->tl_last_applied.nanoseconds() / 1'000'000
+            : -1;
+    if (pause_a_ns >= 0) {
+        AVF_INFO(TAG, "[avsync] paused V=%lldms A=%lldms d=%+lldms (holding frame)",
+                 (long long)pause_v_ms, (long long)(pause_a_ns / 1'000'000),
+                 (long long)(pause_v_ms - pause_a_ns / 1'000'000));
+    } else {
+        AVF_INFO(TAG, "[avsync] paused V=%lldms A=-- (holding frame)",
+                 (long long)pause_v_ms);
+    }
     return ok();
 }
 
