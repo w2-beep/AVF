@@ -29,10 +29,14 @@ namespace avf {
 
 // Accumulator for the post-seek decode sweep: the earliest decoded frame seen
 // and the latest one at/under the target. Seed with the defaults and fold each
-// decoded frame's pts through seek_landing_observe in decode order.
+// decoded frame's pts through seek_landing_observe in decode order. Presence is
+// tracked by explicit flags (not a pts sentinel) so a frame whose pts is itself
+// INT64_MIN cannot be mistaken for "none seen".
 struct SeekLanding {
-    int64_t first_pts  = INT64_MIN;  // earliest decoded pts in this sweep
-    int64_t target_pts = INT64_MIN;  // latest decoded pts <= target_ns
+    int64_t first_pts  = INT64_MIN;  // valid iff has_first
+    int64_t target_pts = INT64_MIN;  // valid iff has_target
+    bool    has_first  = false;      // any frame observed this sweep
+    bool    has_target = false;      // any frame at/under target_ns observed
 };
 
 // What folding one frame changed, so the caller can record the matching texture.

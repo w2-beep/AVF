@@ -73,20 +73,20 @@ TEST(SeekLanding, FirstFrameAlreadyPastTargetIsFirstAndStop) {
 
 TEST(SeekLandingChoose, PrefersTargetWhenPresent) {
     SeekLanding s;
-    s.target_pts = 480;
-    s.first_pts  = 100;
+    s.target_pts = 480; s.has_target = true;
+    s.first_pts  = 100; s.has_first  = true;
     EXPECT_EQ(seek_landing_choose(s, 500, 100), SeekLandingPick::Target);
 }
 
 TEST(SeekLandingChoose, NearFutureFirstWithinTolerance) {
     SeekLanding s;
-    s.first_pts = 520;  // no target (all decoded frames after T)
+    s.first_pts = 520; s.has_first = true;  // no target (all decoded after T)
     EXPECT_EQ(seek_landing_choose(s, 500, 100), SeekLandingPick::NearFutureFirst);
 }
 
 TEST(SeekLandingChoose, RejectsDistantFirst) {
     SeekLanding s;
-    s.first_pts = 900;  // far in the future
+    s.first_pts = 900; s.has_first = true;  // far in the future
     EXPECT_EQ(seek_landing_choose(s, 500, 100), SeekLandingPick::None);
 }
 
@@ -99,8 +99,21 @@ TEST(SeekLandingChoose, FirstBeforeTargetWithoutTargetIsRejected) {
     // first_pts < target but no target recorded shouldn't happen via observe,
     // but choose must not accept a past frame as near-future.
     SeekLanding s;
-    s.first_pts = 400;  // < target, target_pts still MIN
+    s.first_pts = 400; s.has_first = true;  // < target, no target recorded
     EXPECT_EQ(seek_landing_choose(s, 500, 100), SeekLandingPick::None);
+}
+
+TEST(SeekLanding, MinPtsFrameNotMistakenForNone) {
+    // A frame whose pts is the missing-pts sentinel must still count as observed
+    // (the flags, not the sentinel, track presence).
+    SeekLanding s;
+    auto r = seek_landing_observe(s, INT64_MIN, 500);
+    EXPECT_TRUE(r.is_first);
+    EXPECT_TRUE(r.is_target);   // INT64_MIN <= 500
+    EXPECT_TRUE(s.has_first);
+    EXPECT_TRUE(s.has_target);
+    auto r2 = seek_landing_observe(s, 100, 500);
+    EXPECT_FALSE(r2.is_first);  // first already recorded despite sentinel pts
 }
 
 // --- seek_frame_is_stale ---------------------------------------------------
