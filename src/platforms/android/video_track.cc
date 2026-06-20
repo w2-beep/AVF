@@ -14,6 +14,7 @@
 
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/scrub_fill_plan.h"
 #include "avf/platforms/android/scrub_cache.h"
 
 namespace avf {
@@ -140,6 +141,14 @@ struct VideoTrack::Impl {
                               scrub_coarse_interval_ns_};
     }
 
+    // The fill cadence/reseed geometry (core/scrub_fill_plan) carried by a
+    // window snapshot. The PlacedClipMap source<->timeline mapping stays here;
+    // the pure decisions on the mapped values live in core.
+    static ScrubFillWindow fill_window(const WindowSnapshot& w) {
+        return ScrubFillWindow{w.center_tl_ns, w.dense_span_ns, w.dense_int_ns,
+                               w.coarse_int_ns};
+    }
+
     // For a frame at clip `ci` source-pts `src_pts_ns`, choose dense_int when
     // its timeline-pts is within ±dense_span of the snapshot center, else
     // coarse_int. Both intervals must be > 0 (caller ensures defaults).
@@ -148,9 +157,9 @@ struct VideoTrack::Impl {
     // would scale the window by the speed factor.
     static int64_t pick_interval(const ClipRt& c, int64_t src_pts_ns,
                                  const WindowSnapshot& w) {
-        const int64_t tl_pts = c.placed.timeline_of_source(ClockTime{src_pts_ns}).nanoseconds();
-        const int64_t dist   = std::llabs(tl_pts - w.center_tl_ns);
-        return (dist <= w.dense_span_ns) ? w.dense_int_ns : w.coarse_int_ns;
+        const int64_t tl_pts =
+            c.placed.timeline_of_source(ClockTime{src_pts_ns}).nanoseconds();
+        return scrub_fill_interval(tl_pts, fill_window(w));
     }
 
     // Open a fresh fill-only VideoTrackSource for clip `ci`. Same configuration
@@ -320,16 +329,12 @@ struct VideoTrack::Impl {
             // All geometry is in TIMELINE-time and maps to source via the clip's
             // PlacedClipMap (ADR-0017), so a per-clip Speed never distorts the
             // window: a linear (src − in) mix would scale dense_span by speed.
-            const int64_t dense_lo_tl = w.center_tl_ns - w.dense_span_ns;
-            const int64_t dense_hi_tl = w.center_tl_ns + w.dense_span_ns;
-            // Only reseed when the dense window genuinely intersects THIS clip's
-            // timeline extent. When the center sits in another clip (multi-clip
-            // track) the window doesn't overlap and we fall through to the coarse
-            // streaming path — without this guard the distance check stays true
-            // forever and the sweep spins on a cache-HIT reseed (observed: 29k
-            // reseeds in ~1s).
-            const bool dense_overlaps_clip =
-                dense_lo_tl < te_ns && dense_hi_tl > ts_ns;
+            // Reseed geometry lives in core/scrub_fill_plan (host-tested): the
+            // dense-window/clip overlap guard (stops a 29k-reseed spin when the
+            // center sits in another clip), the 2x-dense_span hysteresis, and the
+            // front-past-in-point check. The PlacedClipMap mappings stay here.
+            const ScrubFillWindow fw = fill_window(w);
+            const int64_t dense_lo_tl = scrub_dense_bounds(fw).lo_ns;
             // Leading edge of the dense window in this clip's source-time,
             // clamped to the trim by source_at().
             const int64_t dense_front_src =
@@ -340,11 +345,8 @@ struct VideoTrack::Impl {
                 (cur_src_pts == INT64_MIN) ? in_ns : cur_src_pts;
             const int64_t cur_tl =
                 c.placed.timeline_of_source(ClockTime{cur_src_for_check}).nanoseconds();
-            const int64_t reseed_threshold = 2 * w.dense_span_ns;
             const bool need_reseed =
-                dense_overlaps_clip &&
-                std::llabs(w.center_tl_ns - cur_tl) > reseed_threshold &&
-                dense_front_src > in_ns;
+                scrub_need_reseed(fw, cur_tl, ts_ns, te_ns, dense_front_src, in_ns);
             if (need_reseed) {
                 ++reseeds;
                 AVF_INFO(TAG,
@@ -352,7 +354,7 @@ struct VideoTrack::Impl {
                          "(center_tl=%.3fs cur_tl=%.3fs thresh=%.3fs)",
                          name.c_str(), fill_ci, dense_front_src / 1e9,
                          w.center_tl_ns / 1e9, cur_tl / 1e9,
-                         reseed_threshold / 1e9);
+                         (2 * w.dense_span_ns) / 1e9);
                 CachedFrame jf;
                 if (auto rcs = src->get_frame_at(ClockTime{dense_front_src}, jf);
                     rcs && jf.texture_lease) {
@@ -368,8 +370,8 @@ struct VideoTrack::Impl {
                         const int64_t tl_pts =
                             c.placed.timeline_of_source(ClockTime{pts}).nanoseconds();
                         const int64_t interval = pick_interval(c, pts, w);
-                        next_sample_tl = tl_pts + (interval > 0 ? interval
-                                                                : kDefaultDenseIntervalNs);
+                        next_sample_tl = scrub_next_sample_tl(
+                            tl_pts, interval, kDefaultDenseIntervalNs);
                     } else {
                         AVF_WARN(TAG,
                                  "[%s] fill: reseed pts=%.3fs outside clip "
@@ -424,7 +426,8 @@ struct VideoTrack::Impl {
             const int64_t interval = pick_interval(c, pts, w);
             if (interval == w.dense_int_ns) ++enq_dense;
             else                             ++enq_coarse;
-            next_sample_tl = tl_pts + (interval > 0 ? interval : kDefaultDenseIntervalNs);
+            next_sample_tl =
+                scrub_next_sample_tl(tl_pts, interval, kDefaultDenseIntervalNs);
         }
 
         // Tear down the fill source before the worker parks. Critical for
