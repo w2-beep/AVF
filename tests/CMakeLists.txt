@@ -24,7 +24,8 @@ add_executable(avf_unit_tests
     test_decode_ahead_ring.cc
     test_preview_sample_policy.cc
     test_scrub_cache_policy.cc
-    test_scrub_fill_plan.cc)
+    test_scrub_fill_plan.cc
+    test_segment_running_time.cc)
 
 target_link_libraries(avf_unit_tests
     PRIVATE

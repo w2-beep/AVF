@@ -22,6 +22,7 @@
 #include "avf/core/event.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
+#include "avf/core/segment_running_time.h"
 #include "avf/platforms/android/android_jvm.h"
 #include "avf/platforms/android/android_video_frame_meta.h"
 #include "avf/platforms/android/gl_surface_texture.h"
@@ -46,19 +47,6 @@ constexpr int64_t kPllMaxSlewPerFrameNs  = 250'000;
 // EGL-thread handoff — anything larger just lets stale "now"-frames queue
 // up and re-introduces drift.
 constexpr size_t  kMaxQueueDepth         = 1;
-
-constexpr double kRateEpsilon = 1e-6;
-
-ClockTime running_time_for(const Segment& seg, ClockTime pts) noexcept {
-    if (!pts.is_valid()) return kClockTimeNone;
-    const ClockTime delta = seg.start.is_valid() ? (pts - seg.start) : pts;
-    const ClockTime base  = seg.base.is_valid() ? seg.base : ClockTime(0);
-    const double rate = (std::abs(seg.rate) < kRateEpsilon) ? 1.0 : seg.rate;
-    if (std::abs(rate - 1.0) < kRateEpsilon) {
-        return base + delta;
-    }
-    return base + ClockTime::from_seconds(delta.seconds() / rate);
-}
 
 // --- shader sources --------------------------------------------------------
 
@@ -492,7 +480,7 @@ FlowReturn AndroidGLVideoSink::render(const BufferPtr& buffer) {
         base_time_local = base_time_;
         segment_local   = segment_;
     }
-    const ClockTime running = running_time_for(segment_local, buffer->pts);
+    const ClockTime running = segment_running_time(segment_local, buffer->pts);
     if (!clk || !running.is_valid()) {
         // Nothing we can pace against — render ASAP.
         PendingFrame frame;
@@ -691,20 +679,8 @@ ClockTime AndroidGLVideoSink::current_position() const noexcept {
         segment_local   = segment_;
     }
     if (!base_time_local.is_valid()) return kClockTimeNone;
-    const ClockTime now_t   = clk->now();
-    const ClockTime running = now_t - base_time_local;
-    const ClockTime seg_base  = segment_local.base.is_valid()
-                                ? segment_local.base : ClockTime(0);
-    const ClockTime seg_start = segment_local.start.is_valid()
-                                ? segment_local.start : ClockTime(0);
-    if (running < seg_base) return seg_start;
-    const ClockTime running_in_seg = running - seg_base;
-    const double rate = (std::abs(segment_local.rate) < kRateEpsilon)
-                           ? 1.0 : segment_local.rate;
-    if (std::abs(rate - 1.0) < kRateEpsilon) {
-        return seg_start + running_in_seg;
-    }
-    return seg_start + ClockTime::from_seconds(running_in_seg.seconds() * rate);
+    // clock -> position (rate-aware inverse) lives in core/segment_running_time.
+    return segment_position(segment_local, base_time_local, clk->now());
 }
 
 // ---------------------------------------------------------------------------
@@ -1445,7 +1421,7 @@ bool AndroidGLVideoSink::build_render_frame_(const BufferPtr& buffer,
         base_time_local = base_time_;
         segment_local   = segment_;
     }
-    const ClockTime running = running_time_for(segment_local, buffer->pts);
+    const ClockTime running = segment_running_time(segment_local, buffer->pts);
     if (!clk || !running.is_valid()) {
         out.buffer      = buffer;
         out.wall_target = ClockTime(0);  // render ASAP
