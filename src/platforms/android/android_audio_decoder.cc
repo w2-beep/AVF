@@ -6,7 +6,9 @@
 #include <media/NdkMediaFormat.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "avf/core/allocator.h"
 #include "avf/core/buffer.h"
@@ -139,7 +141,49 @@ Result<void> AndroidAudioDecoder::set_format(const CapsPtr& caps) {
         AVF_WARN(TAG, "set_format: empty caps");
         return fail(ErrorCode::InvalidArgument, "empty caps");
     }
-    const auto& s    = caps->structure_at(0);
+    const auto& s = caps->structure_at(0);
+
+    // Uncompressed PCM: no MediaCodec. Record the source layout and switch to
+    // synchronous raw passthrough (see handle_raw_pcm).
+    if (s.name() == "audio/x-raw") {
+        raw_passthrough_ = true;
+        std::string fmt = "S16LE";
+        if (const auto* f = s.find("format"); f && f->is<std::string>()) {
+            fmt = f->as<std::string>();
+        }
+        if      (fmt == "S16LE") raw_format_ = RawFormat::S16LE;
+        else if (fmt == "S16BE") raw_format_ = RawFormat::S16BE;
+        else if (fmt == "S24LE") raw_format_ = RawFormat::S24LE;
+        else if (fmt == "S24BE") raw_format_ = RawFormat::S24BE;
+        else if (fmt == "S32LE") raw_format_ = RawFormat::S32LE;
+        else if (fmt == "S32BE") raw_format_ = RawFormat::S32BE;
+        else if (fmt == "F32LE") raw_format_ = RawFormat::F32LE;
+        else if (fmt == "U8")    raw_format_ = RawFormat::U8;
+        else {
+            AVF_WARN(TAG, "set_format: unsupported raw format '%s', assuming S16LE",
+                     fmt.c_str());
+        }
+        if (const auto* r = s.find("rate"); r && r->is<int64_t>()) {
+            sample_rate_ = static_cast<int32_t>(r->as<int64_t>());
+        }
+        if (const auto* c = s.find("channels"); c && c->is<int64_t>()) {
+            channels_ = static_cast<int32_t>(c->as<int64_t>());
+        }
+        AVF_INFO(TAG, "set_format: raw PCM passthrough fmt=%s rate=%d ch=%d",
+                 fmt.c_str(), sample_rate_, channels_);
+        if (src_pad_ && sample_rate_ > 0 && channels_ > 0 && !emitted_raw_caps_) {
+            Structure raw("audio/x-raw");
+            raw.set("format",   Value(std::string("S16LE")));
+            raw.set("rate",     Value(static_cast<int64_t>(sample_rate_)));
+            raw.set("channels", Value(static_cast<int64_t>(channels_)));
+            raw.set("layout",   Value(std::string("interleaved")));
+            src_pad_->set_current_caps(Caps::from_structure(std::move(raw)));
+            src_pad_->send_event(Event::make_caps(src_pad_->current_caps()));
+            emitted_raw_caps_ = true;
+        }
+        return ok();
+    }
+
     const auto* mime = caps_to_mime(s.name());
     AVF_INFO(TAG, "set_format: caps=%s -> mime=%s", s.name().c_str(),
              mime ? mime : "<unsupported>");
@@ -183,6 +227,7 @@ Result<void> AndroidAudioDecoder::set_format(const CapsPtr& caps) {
 }
 
 StateChangeReturn AndroidAudioDecoder::change_state_ready_to_paused() {
+    if (raw_passthrough_) return StateChangeReturn::Success;  // no MediaCodec
     if (mime_.empty()) return StateChangeReturn::Async;
     if (!create_codec()) return StateChangeReturn::Failure;
     return StateChangeReturn::Success;
@@ -200,6 +245,7 @@ FlowReturn AndroidAudioDecoder::handle_frame(const BufferPtr& packet) {
                  (unsigned long long)n, (void*)codec_, mime_.c_str(),
                  packet ? packet->total_size() : 0u);
     }
+    if (raw_passthrough_) return handle_raw_pcm(packet);
     if (!codec_ && !create_codec()) {
         AVF_WARN(TAG, "handle_frame: codec unavailable (mime=%s)", mime_.c_str());
         return FlowReturn::NotNegotiated;
@@ -217,7 +263,115 @@ FlowReturn AndroidAudioDecoder::handle_frame(const BufferPtr& packet) {
     return FlowReturn::Error;
 }
 
+void AndroidAudioDecoder::convert_to_s16le(const uint8_t* d, size_t n,
+                                           std::vector<int16_t>& out) const {
+    auto clampf = [](float x) -> int16_t {
+        if (x < -1.0f) x = -1.0f;
+        else if (x > 1.0f) x = 1.0f;
+        return static_cast<int16_t>(std::lrintf(x * 32767.0f));
+    };
+    switch (raw_format_) {
+        case RawFormat::S16LE: {
+            const size_t ns = n / 2;
+            out.resize(ns);
+            if (ns) std::memcpy(out.data(), d, ns * 2);
+            break;
+        }
+        case RawFormat::S16BE: {
+            const size_t ns = n / 2;
+            out.resize(ns);
+            for (size_t i = 0; i < ns; ++i)
+                out[i] = static_cast<int16_t>((d[2 * i] << 8) | d[2 * i + 1]);
+            break;
+        }
+        case RawFormat::S24LE: {  // keep the top 16 bits (b2,b1)
+            const size_t ns = n / 3;
+            out.resize(ns);
+            for (size_t i = 0; i < ns; ++i)
+                out[i] = static_cast<int16_t>((d[3 * i + 2] << 8) | d[3 * i + 1]);
+            break;
+        }
+        case RawFormat::S24BE: {
+            const size_t ns = n / 3;
+            out.resize(ns);
+            for (size_t i = 0; i < ns; ++i)
+                out[i] = static_cast<int16_t>((d[3 * i] << 8) | d[3 * i + 1]);
+            break;
+        }
+        case RawFormat::S32LE: {  // keep the top 16 bits (b3,b2)
+            const size_t ns = n / 4;
+            out.resize(ns);
+            for (size_t i = 0; i < ns; ++i)
+                out[i] = static_cast<int16_t>((d[4 * i + 3] << 8) | d[4 * i + 2]);
+            break;
+        }
+        case RawFormat::S32BE: {
+            const size_t ns = n / 4;
+            out.resize(ns);
+            for (size_t i = 0; i < ns; ++i)
+                out[i] = static_cast<int16_t>((d[4 * i] << 8) | d[4 * i + 1]);
+            break;
+        }
+        case RawFormat::F32LE: {
+            const size_t ns = n / 4;
+            out.resize(ns);
+            for (size_t i = 0; i < ns; ++i) {
+                float f;
+                std::memcpy(&f, d + 4 * i, 4);
+                out[i] = clampf(f);
+            }
+            break;
+        }
+        case RawFormat::U8: {
+            out.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                out[i] = static_cast<int16_t>((static_cast<int>(d[i]) - 128) << 8);
+            break;
+        }
+    }
+}
+
+FlowReturn AndroidAudioDecoder::handle_raw_pcm(const BufferPtr& packet) {
+    if (!packet || packet->memory_count() == 0) return FlowReturn::Ok;
+
+    // Gather the (possibly multi-memory) packet payload contiguously.
+    std::vector<uint8_t> src;
+    src.reserve(packet->total_size());
+    for (size_t i = 0; i < packet->memory_count(); ++i) {
+        auto& mem = packet->memory_at(i);
+        if (!mem) continue;
+        MapInfo info{};
+        if (!const_cast<Memory*>(mem.get())->map(MapMode::Read, &info)) continue;
+        const auto* b = static_cast<const uint8_t*>(info.data);
+        src.insert(src.end(), b, b + info.size);
+        const_cast<Memory*>(mem.get())->unmap(&info);
+    }
+    if (src.empty()) return FlowReturn::Ok;
+
+    std::vector<int16_t> pcm;
+    convert_to_s16le(src.data(), src.size(), pcm);
+    if (pcm.empty()) return FlowReturn::Ok;
+
+    const size_t nbytes = pcm.size() * sizeof(int16_t);
+    auto out = Buffer::create_allocated(nbytes);
+    if (!out || out->memory_count() == 0) return FlowReturn::Error;
+    MapInfo info{};
+    if (out->memory_at(0)->map(MapMode::Write, &info) && info.data) {
+        std::memcpy(info.data, pcm.data(), std::min<size_t>(info.size, nbytes));
+        out->memory_at(0)->unmap(&info);
+    }
+    out->pts = packet->pts;
+    (void)finish_frame(std::move(out));
+    return FlowReturn::Ok;
+}
+
 Result<void> AndroidAudioDecoder::drain() {
+    if (raw_passthrough_) {
+        // No codec to flush — all output was pushed synchronously in
+        // handle_raw_pcm. Just forward EOS so downstream can finish.
+        if (src_pad_) src_pad_->send_event(Event::make_eos());
+        return ok();
+    }
     if (!codec_) return ok();
     int32_t index = -1;
     {

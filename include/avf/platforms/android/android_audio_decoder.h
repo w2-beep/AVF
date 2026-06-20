@@ -72,6 +72,16 @@ private:
     bool feed_one_input(const BufferPtr& packet);
     void handle_flush_start();
 
+    // Raw-PCM passthrough. Containers like .mov/.wav can carry uncompressed PCM,
+    // which has no MediaCodec decoder — the samples are already decoded. In that
+    // case we bypass MediaCodec entirely and convert the source sample format to
+    // the canonical S16LE interleaved the rest of the audio path expects, doing
+    // it synchronously on the upstream thread inside handle_frame().
+    enum class RawFormat { S16LE, S16BE, S24LE, S24BE, S32LE, S32BE, F32LE, U8 };
+    FlowReturn handle_raw_pcm(const BufferPtr& packet);
+    void       convert_to_s16le(const uint8_t* src, size_t n,
+                                std::vector<int16_t>& out) const;
+
     AMediaCodec* codec_ = nullptr;
     std::atomic<bool> codec_started_{false};
 
@@ -96,6 +106,8 @@ private:
     std::unique_ptr<Task>      output_task_;
 
     std::string mime_;
+    bool        raw_passthrough_ = false;   // true => PCM, no MediaCodec
+    RawFormat   raw_format_      = RawFormat::S16LE;
     int32_t     sample_rate_ = 48000;
     int32_t     channels_    = 2;
     std::vector<uint8_t> codec_data_;  // CSD-0 for AAC (AudioSpecificConfig).

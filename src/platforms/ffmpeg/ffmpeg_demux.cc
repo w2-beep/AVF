@@ -162,8 +162,34 @@ const char* audio_codec_to_caps_name(AVCodecID id) noexcept {
         case AV_CODEC_ID_OPUS:        return "audio/x-opus";
         case AV_CODEC_ID_VORBIS:      return "audio/x-vorbis";
         case AV_CODEC_ID_FLAC:        return "audio/x-flac";
-        case AV_CODEC_ID_PCM_S16LE:   return "audio/x-raw";
+        // Uncompressed PCM (common in .mov/.wav). These carry already-decoded
+        // samples, so there is no MediaCodec for them — the audio decoder runs
+        // a raw passthrough that converts the source sample format to S16LE.
+        case AV_CODEC_ID_PCM_S16LE:
+        case AV_CODEC_ID_PCM_S16BE:
+        case AV_CODEC_ID_PCM_S24LE:
+        case AV_CODEC_ID_PCM_S24BE:
+        case AV_CODEC_ID_PCM_S32LE:
+        case AV_CODEC_ID_PCM_S32BE:
+        case AV_CODEC_ID_PCM_F32LE:
+        case AV_CODEC_ID_PCM_U8:      return "audio/x-raw";
         default:                       return nullptr;
+    }
+}
+
+// For raw-PCM streams, the exact source sample layout the downstream decoder
+// must convert from. nullptr for non-PCM codecs.
+const char* pcm_codec_to_raw_format(AVCodecID id) noexcept {
+    switch (id) {
+        case AV_CODEC_ID_PCM_S16LE: return "S16LE";
+        case AV_CODEC_ID_PCM_S16BE: return "S16BE";
+        case AV_CODEC_ID_PCM_S24LE: return "S24LE";
+        case AV_CODEC_ID_PCM_S24BE: return "S24BE";
+        case AV_CODEC_ID_PCM_S32LE: return "S32LE";
+        case AV_CODEC_ID_PCM_S32BE: return "S32BE";
+        case AV_CODEC_ID_PCM_F32LE: return "F32LE";
+        case AV_CODEC_ID_PCM_U8:    return "U8";
+        default:                    return nullptr;
     }
 }
 
@@ -523,6 +549,8 @@ void FfmpegDemux::create_src_pads_and_caps() {
             st.set("stream-format", Value(std::string("raw")));
         } else if (s->codecpar->codec_id == AV_CODEC_ID_MP3) {
             st.set("mpegversion", Value(static_cast<int64_t>(1)));
+        } else if (const char* pf = pcm_codec_to_raw_format(s->codecpar->codec_id)) {
+            st.set("format", Value(std::string(pf)));
         }
 
         if (s->codecpar->extradata && s->codecpar->extradata_size > 0) {
