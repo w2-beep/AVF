@@ -6,7 +6,6 @@
 #include <media/NdkMediaFormat.h>
 
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -151,18 +150,7 @@ Result<void> AndroidAudioDecoder::set_format(const CapsPtr& caps) {
         if (const auto* f = s.find("format"); f && f->is<std::string>()) {
             fmt = f->as<std::string>();
         }
-        if      (fmt == "S16LE") raw_format_ = RawFormat::S16LE;
-        else if (fmt == "S16BE") raw_format_ = RawFormat::S16BE;
-        else if (fmt == "S24LE") raw_format_ = RawFormat::S24LE;
-        else if (fmt == "S24BE") raw_format_ = RawFormat::S24BE;
-        else if (fmt == "S32LE") raw_format_ = RawFormat::S32LE;
-        else if (fmt == "S32BE") raw_format_ = RawFormat::S32BE;
-        else if (fmt == "F32LE") raw_format_ = RawFormat::F32LE;
-        else if (fmt == "U8")    raw_format_ = RawFormat::U8;
-        else {
-            AVF_WARN(TAG, "set_format: unsupported raw format '%s', assuming S16LE",
-                     fmt.c_str());
-        }
+        raw_format_ = pcm_format_from_string(fmt, PcmFormat::S16LE);
         if (const auto* r = s.find("rate"); r && r->is<int64_t>()) {
             sample_rate_ = static_cast<int32_t>(r->as<int64_t>());
         }
@@ -263,74 +251,6 @@ FlowReturn AndroidAudioDecoder::handle_frame(const BufferPtr& packet) {
     return FlowReturn::Error;
 }
 
-void AndroidAudioDecoder::convert_to_s16le(const uint8_t* d, size_t n,
-                                           std::vector<int16_t>& out) const {
-    auto clampf = [](float x) -> int16_t {
-        if (x < -1.0f) x = -1.0f;
-        else if (x > 1.0f) x = 1.0f;
-        return static_cast<int16_t>(std::lrintf(x * 32767.0f));
-    };
-    switch (raw_format_) {
-        case RawFormat::S16LE: {
-            const size_t ns = n / 2;
-            out.resize(ns);
-            if (ns) std::memcpy(out.data(), d, ns * 2);
-            break;
-        }
-        case RawFormat::S16BE: {
-            const size_t ns = n / 2;
-            out.resize(ns);
-            for (size_t i = 0; i < ns; ++i)
-                out[i] = static_cast<int16_t>((d[2 * i] << 8) | d[2 * i + 1]);
-            break;
-        }
-        case RawFormat::S24LE: {  // keep the top 16 bits (b2,b1)
-            const size_t ns = n / 3;
-            out.resize(ns);
-            for (size_t i = 0; i < ns; ++i)
-                out[i] = static_cast<int16_t>((d[3 * i + 2] << 8) | d[3 * i + 1]);
-            break;
-        }
-        case RawFormat::S24BE: {
-            const size_t ns = n / 3;
-            out.resize(ns);
-            for (size_t i = 0; i < ns; ++i)
-                out[i] = static_cast<int16_t>((d[3 * i] << 8) | d[3 * i + 1]);
-            break;
-        }
-        case RawFormat::S32LE: {  // keep the top 16 bits (b3,b2)
-            const size_t ns = n / 4;
-            out.resize(ns);
-            for (size_t i = 0; i < ns; ++i)
-                out[i] = static_cast<int16_t>((d[4 * i + 3] << 8) | d[4 * i + 2]);
-            break;
-        }
-        case RawFormat::S32BE: {
-            const size_t ns = n / 4;
-            out.resize(ns);
-            for (size_t i = 0; i < ns; ++i)
-                out[i] = static_cast<int16_t>((d[4 * i] << 8) | d[4 * i + 1]);
-            break;
-        }
-        case RawFormat::F32LE: {
-            const size_t ns = n / 4;
-            out.resize(ns);
-            for (size_t i = 0; i < ns; ++i) {
-                float f;
-                std::memcpy(&f, d + 4 * i, 4);
-                out[i] = clampf(f);
-            }
-            break;
-        }
-        case RawFormat::U8: {
-            out.resize(n);
-            for (size_t i = 0; i < n; ++i)
-                out[i] = static_cast<int16_t>((static_cast<int>(d[i]) - 128) << 8);
-            break;
-        }
-    }
-}
-
 FlowReturn AndroidAudioDecoder::handle_raw_pcm(const BufferPtr& packet) {
     if (!packet || packet->memory_count() == 0) return FlowReturn::Ok;
 
@@ -349,7 +269,7 @@ FlowReturn AndroidAudioDecoder::handle_raw_pcm(const BufferPtr& packet) {
     if (src.empty()) return FlowReturn::Ok;
 
     std::vector<int16_t> pcm;
-    convert_to_s16le(src.data(), src.size(), pcm);
+    pcm_to_s16le(raw_format_, src.data(), src.size(), pcm);
     if (pcm.empty()) return FlowReturn::Ok;
 
     const size_t nbytes = pcm.size() * sizeof(int16_t);
