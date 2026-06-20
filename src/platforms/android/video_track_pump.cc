@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <chrono>
 #include <utility>
+#include <vector>
 
+#include "avf/core/decode_ahead_ring.h"
 #include "avf/core/logger.h"
 
 namespace avf {
@@ -30,6 +32,9 @@ constexpr int64_t kAheadNs        = 500'000'000LL;  // 预读 500ms timeline
 constexpr size_t  kRingMaxFrames  = 24;             // 内存上限（纹理数）
 // 保持一小段历史在播放头之后，以便在composition tick有小幅度后退时，仍然命中缓存的帧而不是冷样本。
 constexpr int64_t kEvictMarginNs  = 120'000'000LL;  // 120ms
+
+// 预读门控/驱逐/选帧的纯策略（core/decode_ahead_ring，host 可测）。
+constexpr DecodeAheadPolicy kRingPolicy{kAheadNs, kRingMaxFrames, kEvictMarginNs};
 }  // namespace
 
 struct VideoTrackPump::Impl {
@@ -102,15 +107,11 @@ struct VideoTrackPump::Impl {
     // 解码是否需要。预读量按 timeline 时长（kAheadNs）衡量，ring 帧数仅作内存上限
     // （kRingMaxFrames）——见文件头常量注释。
     bool decode_wanted() {
-        if (eos.load(std::memory_order_relaxed)) return false;
+        const bool e = eos.load(std::memory_order_relaxed);
         const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
         size_t size; int64_t mx;
         ring_stats(size, mx);
-        // timeline 缓冲深度 = 最远帧 pts - playhead（无帧/全落后则为 0）。
-        const int64_t ahead_ns = (mx == INT64_MIN || mx <= ph) ? 0 : (mx - ph);
-        const bool ring_full  = size >= kRingMaxFrames;   // memory ceiling
-        const bool ahead_full = ahead_ns >= kAheadNs;     // timeline-depth ceiling
-        return !(ring_full || ahead_full);
+        return ring_decode_wanted(e, ph, size, mx, kRingPolicy);
     }
 
     // 移除过时的帧，但始终保留当前覆盖播放头的帧（最新的pts <= ph的帧）以及它之后的所有帧。ring_mu由调用者持有。
@@ -118,15 +119,12 @@ struct VideoTrackPump::Impl {
     // 都会调用它，二者任一推进都能回收落后帧——这正是 ring-full 自锁的解药。
     void evict_locked() {
         const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
-        while (ring.size() > 1) {
-            const auto& second = ring[1];
-            const int64_t s_ns = second.pts.is_valid() ? second.pts.nanoseconds()
-                                                        : INT64_MIN;
-            // 如果下一个帧的pts仍然在播放头之前（ph - margin），则移除最早的帧。
-            if (s_ns <= ph - kEvictMarginNs) ring.pop_front();
-            else break;
-        }
-        while (ring.size() > kRingMaxFrames) ring.pop_front();
+        std::vector<int64_t> pts;
+        pts.reserve(ring.size());
+        for (const auto& e : ring)
+            pts.push_back(e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN);
+        size_t drop = ring_evict_count(pts.data(), pts.size(), ph, kRingPolicy);
+        while (drop-- > 0) ring.pop_front();
     }
 
     void push_frame(const CachedFrame& f) {
@@ -473,31 +471,16 @@ bool VideoTrackPump::sample(ClockTime t, CachedFrame& out, bool* bracketed) {
     std::lock_guard<std::mutex> lk(impl_->ring_mu);
     if (bracketed) *bracketed = false;
     if (impl_->ring.empty()) return false;
-    const CachedFrame* best = nullptr;
-    bool has_after = false;   // a decoded frame strictly after t is resident
-    for (const auto& e : impl_->ring) {
-        const int64_t e_ns = e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN;
-        if (e_ns <= tn) {
-            if (!best || e_ns > best->pts.nanoseconds()) best = &e;
-        } else {
-            has_after = true;
-        }
-    }
-    // None at/before t (t precedes everything we have): hold the earliest frame
-    // rather than flashing black.
-    if (!best) {
-        best = &impl_->ring.front();
-    } else if (bracketed) {
-        // best.pts <= t AND a frame > t exists ⇒ t falls strictly inside the
-        // decoded ring's covered span. `best` is then *exactly* the frame that
-        // should be on screen at t (it holds until the next decoded frame),
-        // regardless of how far t is from best.pts — which is what makes the
-        // exact-vs-proxy decision speed-agnostic (slow-mo frames legitimately
-        // sit >100s of ms apart in timeline). Only an unbracketed sample (t at
-        // or beyond ring max) is a possible underrun where a tolerance applies.
-        *bracketed = has_after;
-    }
-    out = *best;
+    // hold-last pick + bracketed exactness flag live in core/decode_ahead_ring
+    // (speed-agnostic; see ring_pick). The ring is deque<CachedFrame>, so snapshot
+    // the timestamps and let the pure policy choose the slot.
+    std::vector<int64_t> pts;
+    pts.reserve(impl_->ring.size());
+    for (const auto& e : impl_->ring)
+        pts.push_back(e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN);
+    const RingPick pick = ring_pick(pts.data(), pts.size(), tn);
+    if (bracketed) *bracketed = pick.bracketed;
+    out = impl_->ring[pick.index];
     return true;
 }
 
