@@ -14,6 +14,7 @@
 
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
+#include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
@@ -1324,11 +1325,12 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
         const bool    got = pt.pump->sample(t, f, &bracketed);
         const int64_t fn  = (got && f.pts.is_valid()) ? f.pts.nanoseconds()
                                                       : INT64_MIN;
-        const int64_t diff = (fn == INT64_MIN) ? INT64_MAX
-                                               : (tn >= fn ? tn - fn : fn - tn);
-        const bool exact_close =
-            got && (bracketed || pt.pump->reached_eos() ||
-                    diff <= kExactToleranceNs);
+        // exact-vs-underrun decision (bracketed / EOS / tolerance) lives in
+        // core/preview_sample_policy (host-tested, ADR-0017).
+        const int64_t diff = preview_pts_distance(tn, fn);
+        const bool exact_close = preview_is_exact(got, bracketed,
+                                                  pt.pump->reached_eos(), diff,
+                                                  kExactToleranceNs);
 
         // Diagnostic for issue 2 (preview flicker): log path on transition
         // only. Pattern to look for is e.g. exact→hold→exact within a few
@@ -1342,32 +1344,41 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
             frames[i]     = f;
             path = SP::kExact;
         } else {
+            // Proxy is consulted lazily (a non-blocking Scrub-Cache read) only
+            // when not exact; the fallback priority itself is the pure policy.
             CachedFrame proxy;
-            if (allow_proxy &&
-                pt.pump->scrub_sample(t, impl_->scrub_prefer_after, proxy)) {
-                // Don't promote the proxy to has_last — has_last tracks the
-                // latest EXACT frame, so a later tick can replace the on-
-                // screen proxy when the (slow) decode lands (R2 convergence).
-                frames[i] = proxy;
-                path = SP::kProxy;
-            } else if (pt.has_last) {
-                frames[i] = pt.last_frame;     // hold-last on underrun
-                path = SP::kHoldLast;
-            } else if (got) {
-                // No proxy AND no hold-last yet: rather than flash black,
-                // accept whatever the pump returned (typically the cold-
-                // start frame from the very first do_seek).
-                pt.last_frame = f;
-                pt.has_last   = true;
-                frames[i]     = f;
-                path = SP::kColdAccept;
-            } else {
-                // Cold: nothing decoded yet AND no proxy yet → black.
-                frames[i].texture = 0;
-                frames[i].width = frames[i].height = 0;
-                frames[i].pts   = t;
-                frames[i].black = true;
-                path = SP::kBlack;
+            const bool have_proxy =
+                allow_proxy &&
+                pt.pump->scrub_sample(t, impl_->scrub_prefer_after, proxy);
+            switch (preview_fallback(have_proxy, pt.has_last, got)) {
+                case PreviewFallback::kProxy:
+                    // Don't promote the proxy to has_last — has_last tracks the
+                    // latest EXACT frame, so a later tick can replace the on-
+                    // screen proxy when the (slow) decode lands (R2 convergence).
+                    frames[i] = proxy;
+                    path = SP::kProxy;
+                    break;
+                case PreviewFallback::kHoldLast:
+                    frames[i] = pt.last_frame;     // hold-last on underrun
+                    path = SP::kHoldLast;
+                    break;
+                case PreviewFallback::kColdAccept:
+                    // No proxy AND no hold-last yet: rather than flash black,
+                    // accept whatever the pump returned (typically the cold-
+                    // start frame from the very first do_seek).
+                    pt.last_frame = f;
+                    pt.has_last   = true;
+                    frames[i]     = f;
+                    path = SP::kColdAccept;
+                    break;
+                case PreviewFallback::kBlack:
+                    // Cold: nothing decoded yet AND no proxy yet → black.
+                    frames[i].texture = 0;
+                    frames[i].width = frames[i].height = 0;
+                    frames[i].pts   = t;
+                    frames[i].black = true;
+                    path = SP::kBlack;
+                    break;
             }
         }
 
