@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "avf/core/aspect_fit.h"
+#include "avf/core/audio_pll.h"
 #include "avf/core/event.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
@@ -562,8 +563,8 @@ ClockTime AndroidGLVideoSink::apply_audio_pll_(ClockTime base, ClockTime running
     int32_t a_rate = 0;
     if (!clk->sync_anchor(&a_sys, &a_pos, &a_rate) || a_rate <= 0) return base;
 
-    const int64_t audio_elapsed_ns = (a_pos * 1'000'000'000LL) / a_rate;
-    const int64_t audio_origin_ns  = a_sys - audio_elapsed_ns;
+    // PLL control law (origin / grace / slew-vs-resync) lives in core/audio_pll.
+    const int64_t audio_origin_ns = audio_pll_origin_ns(a_sys, a_pos, a_rate);
     const int64_t cur_base_ns      = base.nanoseconds();
 
     // PLL re-anchor grace window.
@@ -588,8 +589,7 @@ ClockTime AndroidGLVideoSink::apply_audio_pll_(ClockTime base, ClockTime running
     // resume.
     const int64_t now_ns    = clk->now().nanoseconds();
     const int64_t rebase_ns = rebase_time_ns_.load(std::memory_order_acquire);
-    const bool    in_grace  = rebase_ns != 0 &&
-                              (now_ns - rebase_ns) < kRebaseGraceNs;
+    const bool    in_grace  = audio_pll_in_grace(rebase_ns, now_ns, kRebaseGraceNs);
 
     if (!pll_initialised_ || in_grace) {
         pll_base_offset_ns_ = cur_base_ns - audio_origin_ns;
@@ -597,26 +597,19 @@ ClockTime AndroidGLVideoSink::apply_audio_pll_(ClockTime base, ClockTime running
         return base;
     }
 
-    const int64_t expected_base_ns = audio_origin_ns + pll_base_offset_ns_;
-    const int64_t drift_ns         = cur_base_ns - expected_base_ns;
-    int64_t       new_base_ns      = cur_base_ns;
-    if (drift_ns >  kPllHardResyncNs ||
-        drift_ns < -kPllHardResyncNs) {
+    const AudioPllCorrection corr = audio_pll_correct(
+        cur_base_ns, audio_origin_ns, pll_base_offset_ns_,
+        {kPllHardResyncNs, kPllMaxSlewPerFrameNs});
+    if (corr.hard_resync) {
         // Outside the grace window a >80ms jump is suspicious — log it so
         // we can spot lingering anchor glitches in steady-state playback.
         AVF_WARN(TAG,
-                 "PLL hard resync: drift=%lld ms (cur_base=%lld audio_origin=%lld)",
-                 (long long)(drift_ns / 1'000'000),
-                 (long long)cur_base_ns,
-                 (long long)audio_origin_ns);
-        new_base_ns = expected_base_ns;
-    } else if (drift_ns > 0) {
-        new_base_ns -= std::min<int64_t>(drift_ns, kPllMaxSlewPerFrameNs);
-    } else if (drift_ns < 0) {
-        new_base_ns += std::min<int64_t>(-drift_ns, kPllMaxSlewPerFrameNs);
+                 "PLL hard resync: cur_base=%lld audio_origin=%lld -> %lld",
+                 (long long)cur_base_ns, (long long)audio_origin_ns,
+                 (long long)corr.new_base_ns);
     }
-    if (new_base_ns != cur_base_ns) {
-        ClockTime new_base = ClockTime(new_base_ns);
+    if (corr.new_base_ns != cur_base_ns) {
+        ClockTime new_base = ClockTime(corr.new_base_ns);
         std::lock_guard<std::mutex> lk(pos_mu_);
         base_time_ = new_base;
         return new_base;
