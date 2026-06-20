@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "avf/core/logger.h"
+#include "avf/core/layout_rect.h"                         // ADR-0024 dst_rect -> viewport
 #include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
@@ -163,22 +164,16 @@ public:
         // Defensive clamp: a malformed rect should be a no-op rather than
         // a GL error 50ms later inside drawArrays.
         if (dst_w <= 0.0f || dst_h <= 0.0f) return BlitResult::kSkipBadRect;
-        if (dst_x < 0.0f) { dst_w += dst_x; dst_x = 0.0f; }
-        if (dst_y < 0.0f) { dst_h += dst_y; dst_y = 0.0f; }
-        if (dst_x + dst_w > 1.0f) dst_w = 1.0f - dst_x;
-        if (dst_y + dst_h > 1.0f) dst_h = 1.0f - dst_y;
-        if (dst_w <= 0.0f || dst_h <= 0.0f) return BlitResult::kSkipClampedAway;
+        const ClampedRect rect = clamp_dst_rect(dst_x, dst_y, dst_w, dst_h);
+        if (!rect.visible) return BlitResult::kSkipClampedAway;
 
-        const bool is_full = (dst_x == 0.0f && dst_y == 0.0f &&
-                              dst_w == 1.0f && dst_h == 1.0f);
+        const bool is_full = dst_rect_is_full(rect.x, rect.y, rect.w, rect.h);
         if (!is_full) {
             // GL viewport origin is bottom-left; the public API uses top-left
-            // origin (UI / CapCut convention). Flip y.
-            const int vx = static_cast<int>(dst_x * out_w_ + 0.5f);
-            const int vw = static_cast<int>(dst_w * out_w_ + 0.5f);
-            const int vh = static_cast<int>(dst_h * out_h_ + 0.5f);
-            const int vy = static_cast<int>(out_h_ - (dst_y * out_h_) - vh + 0.5f);
-            glViewport(vx, vy, vw, vh);
+            // origin (UI / CapCut convention). The core helper flips y.
+            const PixelViewport vp =
+                dst_rect_to_viewport(rect.x, rect.y, rect.w, rect.h, out_w_, out_h_);
+            glViewport(vp.x, vp.y, vp.w, vp.h);
         }
         glUseProgram(program_);
         glActiveTexture(GL_TEXTURE0);
