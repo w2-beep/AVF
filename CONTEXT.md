@@ -102,17 +102,37 @@ the track's total length is unchanged. Within the window the track has two
 contributing pictures, but only ONE is live at a time: in the lead-in half the
 outgoing clip plays its real frames while the incoming clip is pinned to its
 FIRST frame (frozen); in the lag half the incoming clip plays its real frames
-while the outgoing clip is pinned to its LAST frame (frozen). The Transition's
-rule (e.g. a dissolve or wipe) animates from 0 to 1 across the whole window.
+while the outgoing clip is pinned to its LAST frame (frozen). A Transition Instance
+names the Transition Definition (the rule, e.g. a dissolve or wipe) whose progress
+animates from 0 to 1 across the whole window.
 Because each clip's real content only ever plays on its own side of the boundary,
 audio simply hard-cuts at the boundary — a Transition is a picture concept and
 does not itself crossfade audio. Distinct from an Effect Track span (re-processes
 already-composited pixels, doesn't blend two source clips) and from Opacity
 (weights one clip against LOWER tracks, not its own track neighbour).
-_Avoid_: crossfade / dissolve / wipe (those name one KIND of Transition, not the
+_Avoid_: crossfade / dissolve / wipe (those name one Transition Definition, not the
 concept), overlap (the clips do NOT overlap in placement — the window borrows a
 frozen boundary frame instead), cut (a Transition of duration 0 is just an
 ordinary clip boundary, not a Transition).
+
+**Transition Definition**:
+The template that names and parameterises a kind of Transition: `{name, shader,
+param schema}` — the same shape as an Effect Definition, because a Transition is a
+two-input effect (it samples the outgoing picture `from` and the incoming picture
+`to` and combines them by a scalar progress). Definitions are referenced by name;
+instances supply argument values. Built-ins (`dissolve`, `fade`, `wipe-right`,
+`slide-left`, …) follow the gl-transitions contract so new rules are pure data — a
+GLSL snippet, no executor change (ADR-0030).
+_Avoid_: TransitionKind / kind enum (retired — a Transition is named, not an
+ordinal), bare "transition" (say Transition Definition or Transition Instance).
+
+**Transition Instance**:
+A particular *use* of a Transition Definition at one clip boundary: the
+definition's name plus argument values for its parameters and the window duration D.
+Mirrors Effect Instance; the boundary is identified by the track and the outgoing
+clip it follows.
+_Avoid_: bare "transition" when the placement vs the rule matters (say Transition
+Instance for the placed use, Transition Definition for the rule).
 
 **Project Resolution**:
 The fixed pixel dimensions of the timeline's output canvas, independent of any
