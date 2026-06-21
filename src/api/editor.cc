@@ -73,6 +73,18 @@ struct Editor::Impl {
     };
     std::vector<EffectSpanDesc>  effect_spans;
 
+    // Boundary Transitions (ADR-0029). Each sits on the boundary between clip
+    // `after_clip_index` and the next clip on `track_id` (per-track order by
+    // timeline_start). Validated against the clips at prepare()/start_export()
+    // (the clips may not all be added yet when add_transition() is called).
+    struct TransitionDesc {
+        std::string    track_id;
+        std::size_t    after_clip_index = 0;
+        TransitionKind kind = TransitionKind::kDissolve;
+        ClockTime      duration{0};
+    };
+    std::vector<TransitionDesc>  transitions;
+
     // Normalise a clip/track id (see core normalize_track_id): an empty id is
     // the implicit "track-0" so single-track callers share one stable track.
     static std::string norm_track_id(const std::string& id) {
@@ -133,6 +145,18 @@ struct Editor::Impl {
     // placement validation so export refuses the same malformed timelines.
     Result<void> build_timeline_inputs(std::vector<android::TrackClip>& out_clips,
                                        std::vector<std::string>& out_z) const;
+
+    // Flatten the authored Effect Track spans into the Compositor's EffectSpan
+    // descriptor. Shared by preview prepare() and modal export so both apply
+    // the SAME timeline effects (otherwise export silently drops them).
+    std::vector<android::EffectSpan> build_effect_spans() const;
+
+    // Flatten the authored Transitions into the Compositor's input descriptor
+    // (ADR-0029). Shared by preview prepare() and modal export so both blend
+    // the SAME transitions. Validation (against the clips) lives in
+    // build_timeline_inputs so a malformed transition is rejected before any
+    // graph is built.
+    std::vector<android::Transition> build_transitions() const;
 
     std::thread                           audio_thread;
     std::mutex                            audio_mu;
@@ -440,6 +464,26 @@ Result<void> Editor::add_effect_span(const std::string& effect_track_id,
 
     impl_->effect_spans.push_back(
         {nid, target_nid, std::move(effect), start, end});
+    return ok();
+}
+
+Result<void> Editor::add_transition(const std::string& track_id,
+                                    std::size_t after_clip_index,
+                                    TransitionKind kind,
+                                    ClockTime duration) {
+    if (kind == TransitionKind::kNone) {
+        return fail(ErrorCode::InvalidArgument,
+                    "transition kind must not be kNone");
+    }
+    if (!duration.is_valid() || duration.nanoseconds() <= 0) {
+        return fail(ErrorCode::InvalidArgument,
+                    "transition duration must be positive");
+    }
+    // Boundary/abut/overrun checks need the full clip set and run at
+    // prepare()/start_export() (validate_timeline_transitions); here we only
+    // reject obviously-bad arguments and stash the descriptor.
+    impl_->transitions.push_back(
+        {Impl::norm_track_id(track_id), after_clip_index, kind, duration});
     return ok();
 }
 
@@ -1097,6 +1141,34 @@ void Editor::Impl::teardown_timeline() {
     pace_pts_base_ns  = -1;
 }
 
+std::vector<android::EffectSpan> Editor::Impl::build_effect_spans() const {
+    std::vector<android::EffectSpan> spans;
+    spans.reserve(effect_spans.size());
+    for (const auto& s : effect_spans) {
+        android::EffectSpan span;
+        span.effect          = s.effect;
+        span.start           = s.start;
+        span.end             = s.end;
+        span.target_track_id = s.target_track_id;
+        spans.push_back(std::move(span));
+    }
+    return spans;
+}
+
+std::vector<android::Transition> Editor::Impl::build_transitions() const {
+    std::vector<android::Transition> out;
+    out.reserve(transitions.size());
+    for (const auto& t : transitions) {
+        android::Transition tr;
+        tr.track_id         = t.track_id;
+        tr.after_clip_index = t.after_clip_index;
+        tr.kind             = t.kind;
+        tr.duration         = t.duration;
+        out.push_back(std::move(tr));
+    }
+    return out;
+}
+
 Result<void> Editor::Impl::build_timeline_inputs(
     std::vector<android::TrackClip>& out_clips,
     std::vector<std::string>&        out_z) const {
@@ -1143,8 +1215,23 @@ Result<void> Editor::Impl::build_timeline_inputs(
             specs.push_back({tc.track_id, tc.source_in, tc.source_out, tc.speed,
                              tc.timeline_start});
         }
-        if (auto v = validate_timeline_clips(std::move(specs)); !v.ok) {
+        if (auto v = validate_timeline_clips(specs); !v.ok) {
             return fail(ErrorCode::InvalidArgument, v.error.c_str());
+        }
+        // Transitions (ADR-0029): adjacency / abut / fits-each-half / no
+        // shared-clip overrun — Speed-aware, host-tested in core.
+        if (!transitions.empty()) {
+            std::vector<TimelineTransitionSpec> tspecs;
+            tspecs.reserve(transitions.size());
+            for (const auto& t : transitions) {
+                tspecs.push_back({Impl::norm_track_id(t.track_id),
+                                  t.after_clip_index, t.duration});
+            }
+            if (auto v = validate_timeline_transitions(std::move(specs),
+                                                       std::move(tspecs));
+                !v.ok) {
+                return fail(ErrorCode::InvalidArgument, v.error.c_str());
+            }
         }
     }
 
@@ -1201,19 +1288,19 @@ Result<void> Editor::prepare() {
 
     // 全局效果Track跨度（issue 0017）：对于这个切片，每个跨度都是全局范围，所以它们直接平铺到Compositor的复合传递中。
     if (!impl_->effect_spans.empty()) {
-        std::vector<android::EffectSpan> spans;
-        spans.reserve(impl_->effect_spans.size());
-        for (const auto& s : impl_->effect_spans) {
-            android::EffectSpan span;
-            span.effect          = s.effect;
-            span.start           = s.start;
-            span.end             = s.end;
-            span.target_track_id = s.target_track_id;
-            spans.push_back(std::move(span));
-        }
+        auto spans = impl_->build_effect_spans();
         const size_t n = spans.size();
         impl_->tl_comp->set_effect_spans(std::move(spans));
         AVF_INFO(TAG, "prepare: %zu global effect span(s)", n);
+    }
+
+    // Boundary Transitions (ADR-0029): blended by the Compositor at composite
+    // time. Validated above in build_timeline_inputs.
+    if (!impl_->transitions.empty()) {
+        auto txns = impl_->build_transitions();
+        const size_t n = txns.size();
+        impl_->tl_comp->set_transitions(std::move(txns));
+        AVF_INFO(TAG, "prepare: %zu transition(s)", n);
     }
     impl_->tl_comp->set_shared_egl_context(impl_->vsink->egl_display(),
                                            impl_->vsink->egl_context(),
@@ -1537,6 +1624,14 @@ Result<void> Editor::start_export(ExportConfig config,
     auto session = std::make_unique<android::ExportSession>(
         std::move(config), std::move(track_clips), std::move(z_order),
         impl_->proj_w_, impl_->proj_h_);
+
+    // Mirror preview's timeline effects onto the export Compositor, otherwise
+    // the exported mp4 silently drops every Effect Track span (issue 0017).
+    session->set_effect_spans(impl_->build_effect_spans());
+
+    // Mirror preview's transitions onto the export Compositor (ADR-0029) so the
+    // exported mp4 blends identically; without this export silently drops them.
+    session->set_transitions(impl_->build_transitions());
 
     // Dispatch user callbacks on the notify thread so handlers can call back
     // into the Editor without re-entering the export worker.

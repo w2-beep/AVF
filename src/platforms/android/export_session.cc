@@ -78,6 +78,8 @@ struct ExportSession::Impl {
     ExportConfig             cfg;
     std::vector<TrackClip>   clips;
     std::vector<std::string> z_order;
+    std::vector<EffectSpan>  effect_spans;  // timeline effects, mirror of preview
+    std::vector<Transition>  transitions;   // boundary transitions, mirror of preview
     int                      proj_w = 0;  // Project Resolution (0 = default), ADR-0016
     int                      proj_h = 0;
 
@@ -205,6 +207,14 @@ ExportSession::ExportSession(ExportConfig cfg, std::vector<TrackClip> clips,
 ExportSession::~ExportSession() {
     cancel_.store(true, std::memory_order_release);
     if (worker_.joinable()) worker_.join();
+}
+
+void ExportSession::set_effect_spans(std::vector<EffectSpan> spans) {
+    impl_->effect_spans = std::move(spans);
+}
+
+void ExportSession::set_transitions(std::vector<Transition> transitions) {
+    impl_->transitions = std::move(transitions);
 }
 
 Result<void> ExportSession::start() {
@@ -359,11 +369,16 @@ void ExportSession::run_() {
     impl_->comp->set_clips(impl_->clips);
     impl_->comp->set_track_order(impl_->z_order);
     impl_->comp->set_project_resolution(impl_->proj_w, impl_->proj_h);  // ADR-0016
+    impl_->comp->set_effect_spans(impl_->effect_spans);  // mirror preview (issue 0017)
+    impl_->comp->set_transitions(impl_->transitions);    // mirror preview (ADR-0029)
     impl_->comp->set_shared_egl_context(impl_->dpy, impl_->ctx, impl_->egl_cfg);
     if (auto rc = impl_->comp->open(); !rc) {
         finish(false, "export: compositor open failed: " + rc.error().message());
         return;
     }
+    // Snapshot Transition boundary frames once, up front, so the export
+    // advance_to loop only reads them (ADR-0029) — same model as preview.
+    impl_->comp->prewarm_transitions();
 
     // --- dedicated Mixer (audio mirror of the Compositor) ------------------
     // It receives ALL clips — audio-less video clips contribute silent blocks,

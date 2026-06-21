@@ -87,6 +87,14 @@ in favour of a fixed default because source dims are not known without decoding
   selection (latest≤T / exact / after / has-after) and capacity + texture-reuse
   (FIFO-front eviction). Was inline in `GlFrameCache`, which now keeps only GL
   texture/SurfaceTexture lifecycle (P3; ADR-0002/0004).
+- `core/render_plan_synth` — the per-frame *what-contributes* policy behind
+  `Compositor::Impl::synthesise_plan`: gate order (black/empty → gap/past-end →
+  zero-opacity), active-clip scan, opacity clamp, Effect Track span time+scope
+  matching, and canvas sizing. Returns index picks + per-track gate reasons from
+  a neutral snapshot (clip placements + opacity, span timings, Project
+  Resolution), free of GL/`CachedFrame`. `Compositor` is now the Adapter that
+  hydrates `FramePlan` by index and logs gate transitions. This also subsumed the
+  compositor's own `active_clip_at` scan (see Tier C). ADR-0016.
 
 Confirm-only (no extraction warranted — pure logic already covered or genuinely
 platform-bound): **0005** per-clip A/V demux (FFmpeg/MediaCodec-bound; the
@@ -118,11 +126,13 @@ merge is GL-coupled and below the bar); and the **Tier-A-covered** features
 ## Tier C — registered, not done (low value)
 
 - **`find_clip_at` / `next_clip_after`** — the same linear "first clip whose
-  `placed.contains(t)`" / "first clip starting after t" scan is duplicated in
-  `video_track.cc`, `audio_track.cc`, and `compositor.cc`. A DRY helper would
-  need to operate over each file's own `ClipRt`/`PerTrack` type (or a small
-  projected view), so the consolidation is awkward for little payoff. Revisit if
-  a third behaviour (e.g. clip-at-or-before) is needed.
+  `placed.contains(t)`" / "first clip starting after t" scan was duplicated in
+  `video_track.cc`, `audio_track.cc`, and `compositor.cc`. `compositor.cc`'s copy
+  (`active_clip_at`) is now gone — folded into `core/render_plan_synth`'s
+  `active_clip_index`. The remaining `video_track.cc` / `audio_track.cc` copies
+  still operate over each file's own `ClipRt` type (or a small projected view), so
+  consolidating those two is awkward for little payoff. Revisit if a third
+  behaviour (e.g. clip-at-or-before) is needed.
 
 ## Explicitly kept in the platform layer (with rationale)
 

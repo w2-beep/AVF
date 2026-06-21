@@ -43,4 +43,93 @@ TimelineValidation validate_timeline_clips(std::vector<TimelineClipSpec> clips) 
     return {true, {}};
 }
 
+TimelineValidation validate_timeline_transitions(
+    std::vector<TimelineClipSpec> clips,
+    std::vector<TimelineTransitionSpec> transitions) {
+    // Order clips exactly as validate_timeline_clips / the tracks do, so an
+    // authored after_clip_index addresses the same boundary everywhere.
+    std::sort(clips.begin(), clips.end(),
+              [](const TimelineClipSpec& a, const TimelineClipSpec& b) {
+                  if (a.track_id != b.track_id) return a.track_id < b.track_id;
+                  return a.timeline_start < b.timeline_start;
+              });
+
+    // Per track: the ordered PlacedClipMaps (the single source of truth for
+    // each clip's timeline placement + duration under Speed, ADR-0017).
+    std::map<std::string, std::vector<PlacedClipMap>> by_track;
+    for (const auto& c : clips) {
+        by_track[normalize_track_id(c.track_id)].emplace_back(
+            c.source_in, c.source_out, c.speed, c.timeline_start);
+    }
+
+    // Half-window each clip lends to a transition on each side, in ns; used for
+    // rule (6) — a middle clip cannot give more than it has.
+    std::map<std::string, std::vector<int64_t>> head_lent;  // to the left boundary
+    std::map<std::string, std::vector<int64_t>> tail_lent;  // to the right boundary
+    std::map<std::string, std::vector<bool>>    boundary_used;
+
+    for (const auto& t : transitions) {
+        const std::string tid = normalize_track_id(t.track_id);
+        auto it = by_track.find(tid);
+        if (it == by_track.end()) {
+            return {false, "transition references an unknown track"};
+        }
+        const auto& placed = it->second;
+        const size_t n = placed.size();
+        if (t.after_clip_index + 1 >= n) {
+            return {false, "transition boundary is out of range"};
+        }
+        const size_t a = t.after_clip_index;
+        const size_t b = a + 1;
+
+        if (placed[a].timeline_end() != placed[b].timeline_start()) {
+            return {false, "transition requires the two clips to abut"};
+        }
+        if (t.duration.nanoseconds() <= 0) {
+            return {false, "transition duration must be positive"};
+        }
+
+        const int64_t dur_a = placed[a].duration().nanoseconds();
+        const int64_t dur_b = placed[b].duration().nanoseconds();
+        const int64_t d     = t.duration.nanoseconds();
+        const int64_t half  = d / 2;
+        if (d > 2 * std::min(dur_a, dur_b)) {
+            return {false,
+                    "transition duration exceeds twice the shorter clip"};
+        }
+
+        auto& used = boundary_used[tid];
+        if (used.empty()) used.assign(n, false);
+        if (used[a]) {
+            return {false, "more than one transition on the same boundary"};
+        }
+        used[a] = true;
+
+        // Lead-in half eats clip a's tail; lag half eats clip b's head.
+        auto& tail = tail_lent[tid];
+        auto& head = head_lent[tid];
+        if (tail.empty()) tail.assign(n, 0);
+        if (head.empty()) head.assign(n, 0);
+        tail[a] += half;
+        head[b] += half;
+    }
+
+    // Rule (6): a clip shared by two transitions must outlast both halves.
+    for (const auto& [tid, placed] : by_track) {
+        auto tit = tail_lent.find(tid);
+        auto hit = head_lent.find(tid);
+        for (size_t i = 0; i < placed.size(); ++i) {
+            const int64_t lent =
+                (hit != head_lent.end() ? hit->second[i] : 0) +
+                (tit != tail_lent.end() ? tit->second[i] : 0);
+            if (lent > placed[i].duration().nanoseconds()) {
+                return {false,
+                        "adjacent transitions overrun a shared clip"};
+            }
+        }
+    }
+
+    return {true, {}};
+}
+
 }  // namespace avf

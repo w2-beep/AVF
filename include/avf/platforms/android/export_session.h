@@ -37,6 +37,7 @@
 
 #include "avf/api/editor.h"        // ExportConfig
 #include "avf/core/result.h"
+#include "avf/platforms/android/compositor.h"   // EffectSpan
 #include "avf/platforms/android/track_clip.h"
 
 namespace avf {
@@ -60,6 +61,17 @@ public:
 
     void set_progress_callback(ProgressCallback cb) { progress_cb_ = std::move(cb); }
     void set_done_callback(DoneCallback cb)         { done_cb_ = std::move(cb); }
+
+    // Global / per-track Effect Track spans (issue 0017/0018, ADR-0010). Export
+    // must apply the SAME timeline effects as preview (preview sets these on its
+    // own Compositor via Editor::prepare); without this the exported mp4 silently
+    // drops every timeline effect. Call before start().
+    void set_effect_spans(std::vector<EffectSpan> spans);
+
+    // Boundary Transitions (ADR-0029). Export must blend the SAME transitions as
+    // preview; without this the exported mp4 hard-cuts where preview dissolves.
+    // Call before start().
+    void set_transitions(std::vector<Transition> transitions);
 
     // Spawns the export worker thread and returns immediately. Completion is
     // reported via the done callback. Returns an error only if a worker is

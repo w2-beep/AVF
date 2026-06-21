@@ -18,6 +18,7 @@
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
 #include "avf/core/project_resolution.h"                  // ADR-0016 Project Resolution
+#include "avf/core/render_plan_synth.h"                   // ADR-0016 plan synthesis policy
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
@@ -281,6 +282,134 @@ public:
         return dst;
     }
 
+    // Cross-dissolve a clip pair into the dedicated transition target over
+    // transparent black, kept as three steps so the executor can run each
+    // clip's effect chain in between (ADR-0029). Usage, [outgoing, incoming]:
+    //   transition_begin();
+    //   <run outgoing effects>;  transition_blit(outgoing, op_out, layout);
+    //   <run incoming effects>;  transition_resume();
+    //                            transition_blit(incoming, op_in * p, layout);
+    //   uint32_t mixed = transition_end();
+    // The outgoing clip is the full opaque base; the incoming is blended "over"
+    // at weight (op_in * p), so for fully-opaque clips the result is
+    // out*(1-p) + in*p — a true dissolve — with alpha 1 so it composites onto
+    // the canvas as one opaque picture. Interleaving the blits with the effect
+    // passes matters: apply_effect ping-pongs effect_tex_, so the outgoing
+    // result must be consumed (blitted) BEFORE the incoming effect chain runs,
+    // or the two would alias. Each clip keeps its own aspect-fitted layout.
+    //
+    // Isolation over black (a separate target) is also required: a naive blit
+    // straight into the shared accumulator would leak the lower tracks into the
+    // mix (the second "over" would see the first blit AND whatever was beneath).
+    bool transition_begin() {
+        if (!ensure_transition_target()) return false;
+        glBindFramebuffer(GL_FRAMEBUFFER, trans_fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, trans_tex_, 0);
+        glViewport(0, 0, out_w_, out_h_);
+        // Transparent black base so the premultiplied "over" blends compose a
+        // clean weighted sum (alpha accumulates to 1 for opaque clips).
+        glDisable(GL_BLEND);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        return true;
+    }
+    // Re-bind the transition target after an effect pass bounced the FB
+    // binding (apply_effect leaves FBO 0); does NOT clear.
+    void transition_resume() {
+        glBindFramebuffer(GL_FRAMEBUFFER, trans_fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, trans_tex_, 0);
+        glViewport(0, 0, out_w_, out_h_);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    // Blit one clip into the transition target at `weight` (opacity<=0 is a
+    // no-op, so p==0 / p==1 naturally drop a side). Mirrors blit_2d_to_rect.
+    void transition_blit(uint32_t tex, float weight, float x, float y,
+                         float w, float h, int sw, int sh) {
+        blit_2d_to_rect(tex, weight, x, y, w, h, sw, sh);
+    }
+    // Like transition_blit, but reveal only a fraction of the canvas through a
+    // scissor box that grows with progress p — the hard-edged Wipe kinds
+    // (ADR-0029). The outgoing clip is expected to have been drawn as the full
+    // base first; this draws the incoming inside the revealed region only, so
+    // the wipe line marches across exposing the incoming over the outgoing. The
+    // reveal direction is chosen by `kind` (GL window coords have y up, so the
+    // "down" wipe reveals from the high-y top edge):
+    //   kWipeRight: left→right   kWipeLeft: right→left
+    //   kWipeUp:    bottom→top    kWipeDown: top→bottom
+    void transition_blit_wiped(uint32_t tex, float weight, float x, float y,
+                               float w, float h, int sw, int sh,
+                               TransitionKind kind, float p) {
+        if (p <= 0.0f) return;  // nothing revealed yet
+        int rx = 0, ry = 0, rw = out_w_, rh = out_h_;
+        const int pw = static_cast<int>(p * out_w_ + 0.5f);
+        const int ph = static_cast<int>(p * out_h_ + 0.5f);
+        switch (kind) {
+            case TransitionKind::kWipeRight: rx = 0;            rw = pw; break;
+            case TransitionKind::kWipeLeft:  rx = out_w_ - pw;  rw = pw; break;
+            case TransitionKind::kWipeUp:    ry = 0;            rh = ph; break;
+            case TransitionKind::kWipeDown:  ry = out_h_ - ph;  rh = ph; break;
+            default: break;  // not a wipe — fall back to full canvas
+        }
+        if (rw <= 0 || rh <= 0) return;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(rx, ry, rw, rh);
+        blit_2d_to_rect(tex, weight, x, y, w, h, sw, sh);
+        glDisable(GL_SCISSOR_TEST);
+    }
+    uint32_t transition_end() {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_BLEND);
+        return trans_tex_;
+    }
+
+    // Copy an external (e.g. decoder-owned) 2D texture into a NEW texture this
+    // FBO owns and keeps alive until teardown (ADR-0029 frozen-frame cache).
+    // Used to snapshot a Transition's static boundary frame so it survives the
+    // decode source's destruction (a decoded frame's lease dies with its
+    // VideoTrackSource). Samples through the same passthrough comp program the
+    // per-frame blit uses — proven cross-context against shared decoder
+    // textures — into a native-size (w×h) target, so the dissolve aspect-fits
+    // it identically to a live clip. Returns 0 on failure. ctx_ must be current.
+    uint32_t copy_to_owned(uint32_t src, int w, int h) {
+        if (!src || w <= 0 || h <= 0) return 0;
+        GLuint dst = 0;
+        glGenTextures(1, &dst);
+        if (!dst) return 0;
+        glBindTexture(GL_TEXTURE_2D, dst);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        if (!copy_fbo_) glGenFramebuffers(1, &copy_fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, dst, 0);
+        glViewport(0, 0, w, h);
+        glDisable(GL_BLEND);
+        glUseProgram(program_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src);
+        glUniform1i(u_tex_, 0);
+        if (u_opacity_ >= 0) glUniform1f(u_opacity_, 1.0f);
+        quad_.draw(a_pos_, a_uv_);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        // Same-context consumption later (the dissolve), so no cross-context
+        // barrier is needed; the snapshot is complete on this context's stream.
+        glFlush();
+
+        owned_copies_.push_back(dst);
+        return dst;
+    }
+
     void teardown() {
         if (!initialised_) return;
         ctx_.make_current();
@@ -297,6 +426,16 @@ public:
         if (effect_tex_[0]) glDeleteTextures(1, &effect_tex_[0]);
         if (effect_tex_[1]) glDeleteTextures(1, &effect_tex_[1]);
         effect_fbo_ = effect_tex_[0] = effect_tex_[1] = 0;
+        if (trans_fbo_) glDeleteFramebuffers(1, &trans_fbo_);
+        if (trans_tex_) glDeleteTextures(1, &trans_tex_);
+        trans_fbo_ = trans_tex_ = 0;
+        if (!owned_copies_.empty()) {
+            glDeleteTextures(static_cast<GLsizei>(owned_copies_.size()),
+                             owned_copies_.data());
+            owned_copies_.clear();
+        }
+        if (copy_fbo_) glDeleteFramebuffers(1, &copy_fbo_);
+        copy_fbo_ = 0;
         fbo_ = program_ = 0;
         ctx_.teardown();
         initialised_ = false;
@@ -355,9 +494,36 @@ private:
         return effect_fbo_ != 0 && effect_tex_[0] != 0 && effect_tex_[1] != 0;
     }
 
+    // Lazily create the transition target (one canvas-sized texture + FBO) used
+    // by composite_dissolve to mix a clip pair over black before it is
+    // composited onto the accumulator (ADR-0029). Distinct from the effect
+    // ping-pong textures so a track_fx pass on the mixed result never aliases.
+    bool ensure_transition_target() {
+        if (trans_fbo_ && trans_tex_) return true;
+        if (!trans_tex_) {
+            glGenTextures(1, &trans_tex_);
+            glBindTexture(GL_TEXTURE_2D, trans_tex_);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        if (!trans_fbo_) glGenFramebuffers(1, &trans_fbo_);
+        return trans_fbo_ != 0 && trans_tex_ != 0;
+    }
+
     std::unordered_map<std::string, EffectProg> effect_progs_;
     GLuint     effect_fbo_ = 0;
     GLuint     effect_tex_[2] = {0, 0};
+    GLuint     trans_fbo_ = 0;
+    GLuint     trans_tex_ = 0;
+    // Owned snapshots of static Transition boundary frames (ADR-0029), plus the
+    // FBO used to render the copies. Freed at teardown.
+    GLuint              copy_fbo_ = 0;
+    std::vector<GLuint> owned_copies_;
 
     bool              initialised_ = false;
     GlHeadlessContext ctx_;        // shared pbuffer ES3 context (issue 0023)
@@ -493,6 +659,28 @@ struct Compositor::Impl {
     // while timeline-time is inside a span.
     std::vector<EffectSpan>         effect_spans;
 
+    // Boundary Transitions (ADR-0029). Resolved to track indices + SynthTransition
+    // inputs in synthesise_plan; the executor blends the 2-clip TrackRenderItem.
+    std::vector<Transition>         transitions;
+
+    // Frozen boundary-frame cache (ADR-0029). A Transition's partner is a STATIC
+    // frame (incoming clip's first / outgoing clip's last); we snapshot it ONCE
+    // into a Compositor-owned GL texture (CompositorFbo::copy_to_owned) at a
+    // non-realtime point (prewarm_transitions, before pumps start / before the
+    // export loop) and only ever READ it from the composite path. So play / seek
+    // / step / export never decode on the composite thread — no stall, ever.
+    // A miss (e.g. prewarm failed, or after a resolution rebuild dropped the
+    // textures) degrades to a hard cut, never a block. Key packs
+    // (track_index, clip_index, first-edge); textures are owned by CompositorFbo.
+    struct FrozenEntry { uint32_t tex = 0; int w = 0; int h = 0; };
+    std::unordered_map<int64_t, FrozenEntry> frozen_cache;
+
+    static int64_t frozen_key(int track_index, int clip_index, bool first) {
+        return (static_cast<int64_t>(track_index) << 40) |
+               (static_cast<int64_t>(clip_index) << 8) |
+               (first ? 1 : 0);
+    }
+
     // Find the first ACTIVE effect span at timeline-time `t` whose target
     // track id matches `target_track_id` (empty = global scope, ADR-0010 /
     // issue 0018). Returns nullptr if no span matches.
@@ -516,6 +704,11 @@ struct Compositor::Impl {
             fbo->output_height() == cs.height) {
             return true;
         }
+        // Rebuilding (resolution change) destroys the old FBO's GL context and
+        // with it the owned frozen-frame snapshots (ADR-0029); drop the cache so
+        // we never sample a dangling texture. Transitions degrade to a hard cut
+        // until re-prewarmed (rare; resolution rarely changes mid-prepared).
+        if (fbo) frozen_cache.clear();
         fbo = std::make_unique<CompositorFbo>();
         if (!fbo->init(egl_display, egl_share, egl_config, cs.width, cs.height)) {
             fbo.reset();
@@ -538,109 +731,266 @@ struct Compositor::Impl {
         return grid_t >= placed.back().timeline_end();
     }
 
-    // Active TrackClip (if any) covering timeline-time `t` on the given track.
-    // The synthesiser's only entry point for "which clip is live now" — Layout,
-    // opacity and Clip Effects all read off this single lookup. Returns nullptr
-    // for an out-of-range index, an empty track, or a gap in coverage.
-    const TrackClip* active_clip_at(int track_idx, ClockTime t) const noexcept {
-        if (track_idx < 0 || track_idx >= (int)tracks.size()) return nullptr;
-        const auto& pt = tracks[track_idx];
-        for (size_t i = 0; i < pt.clips.size(); ++i) {
-            if (pt.placed[i].contains(t)) return &pt.clips[i];
+    // Non-blocking lookup of a prewarmed frozen boundary frame (ADR-0029). Pure
+    // cache read — NEVER decodes — so it is safe on the realtime composite
+    // thread (play / seek / step). A miss returns false and the caller renders
+    // the live clip only (a hard cut), never a stall. The texture is owned by
+    // CompositorFbo for the session.
+    bool fetch_frozen_frame(int track_index, int clip_index, bool first,
+                            CachedFrame& out) const {
+        const auto it = frozen_cache.find(frozen_key(track_index, clip_index,
+                                                      first));
+        if (it == frozen_cache.end() || it->second.tex == 0) return false;
+        out = CachedFrame{};
+        out.texture = it->second.tex;
+        out.width   = it->second.w;
+        out.height  = it->second.h;
+        out.black   = false;
+        return true;
+    }
+
+    // Decode every Transition's static boundary frames ONCE and snapshot them
+    // into Compositor-owned textures (ADR-0029). Runs at a NON-realtime point
+    // (before preview pumps start / before the export loop), so the realtime
+    // composite never has to decode. Blocking here is fine — it is one-time
+    // setup, before the first presented frame. Idempotent per (track,clip,edge).
+    void prewarm_transitions() {
+        if (transitions.empty()) return;
+        if (!ensure_fbo() || !fbo->make_current()) return;
+
+        // WHICH frames to prewarm is a pure decision — delegated to the
+        // host-tested core (plan_prewarm_targets); the executor only resolves
+        // authored track ids to indices, then decodes + snapshots each target.
+        std::vector<SynthTransition> resolved;
+        resolved.reserve(transitions.size());
+        for (const auto& t : transitions) {
+            const std::string tid = normalize_track_id(t.track_id);
+            int ti = -1;
+            for (size_t i = 0; i < tracks.size(); ++i) {
+                if (tracks[i].id == tid) { ti = static_cast<int>(i); break; }
+            }
+            if (ti < 0) continue;
+            SynthTransition s;
+            s.track_index      = ti;
+            s.after_clip_index = static_cast<int>(t.after_clip_index);
+            s.duration         = t.duration;
+            s.kind             = t.kind;
+            resolved.push_back(s);
         }
-        return nullptr;
+        std::vector<int> clip_counts(tracks.size());
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            clip_counts[i] = static_cast<int>(tracks[i].clips.size());
+        }
+        for (const auto& tgt : plan_prewarm_targets(resolved, clip_counts)) {
+            prewarm_one(tgt.track_index, tgt.clip_index, tgt.first);
+        }
+    }
+
+    // Decode one clip's edge frame with a throwaway source and snapshot it into
+    // an owned texture. The source is destroyed at scope exit; the snapshot
+    // (copy_to_owned) keeps the pixels in a Compositor-owned texture. ADR-0029.
+    void prewarm_one(int track_index, int clip_index, bool first) {
+        const int64_t key = frozen_key(track_index, clip_index, first);
+        if (frozen_cache.count(key)) return;  // already warmed
+        auto& pt = tracks[track_index];
+        if (clip_index < 0 || clip_index >= (int)pt.clips.size()) return;
+
+        VideoTrackSource src(name + ".frozen[" + std::to_string(track_index) +
+                             "." + std::to_string(clip_index) + "]");
+        src.set_source_url(pt.clips[clip_index].source_uri);
+        src.set_shared_egl_context(egl_display, egl_share, egl_config);
+        if (auto rc = src.open(); !rc) {
+            AVF_WARN(TAG, "[%s] prewarm: open clip %d failed: %s", name.c_str(),
+                     clip_index, rc.error().message().c_str());
+            return;
+        }
+        const TrackClip& c = pt.clips[clip_index];
+        // Last in-range frame: get_frame_at returns the floor frame (pts <= t),
+        // and a clip's frames have pts < source_out, so source_out lands on it.
+        const ClockTime at = first
+                                 ? c.source_in
+                                 : (c.source_out.is_valid() ? c.source_out
+                                                            : c.source_in);
+        CachedFrame f;
+        if (auto rc = src.get_frame_at(at, f); !rc || f.texture == 0) {
+            AVF_WARN(TAG, "[%s] prewarm: decode clip %d edge %s failed",
+                     name.c_str(), clip_index, first ? "first" : "last");
+            return;
+        }
+        // Re-assert our context (the source decoded on its own) before the copy.
+        if (!fbo->make_current()) return;
+        const uint32_t owned = fbo->copy_to_owned(f.texture, f.width, f.height);
+        if (owned) {
+            frozen_cache[key] = FrozenEntry{owned, f.width, f.height};
+            AVF_INFO(TAG, "[%s] prewarm: clip %d edge %s -> tex %u (%dx%d)",
+                     name.c_str(), clip_index, first ? "first" : "last",
+                     owned, f.width, f.height);
+        }
     }
 
     // Build a FramePlan from the already-pulled per-track frames. ADR-0016.
     //
-    // Index-aligned with `tracks`: frames[i] is the fetched frame for
-    // tracks[i]. The synthesiser:
-    //   - skips fully-black frames (no ClipRenderItem produced)
-    //   - copies each active TrackClip's effects + dst_rect + opacity into
-    //     the ClipRenderItem (Layout + Clip Effects, ADR-0012 / ADR-0016)
-    //   - attaches the track-scoped Effect Track span (if any) to track_fx
-    //   - attaches the global Effect Track span (if any) to global_fx
-    //   - sets out_w/out_h from the canvas-size policy (top-most non-black)
+    // Index-aligned with `tracks`: frames[i] is the fetched frame for tracks[i].
+    // The branchy "what contributes" policy (black/empty gate, gap/past-end
+    // gate, zero-opacity gate, span time+scope matching, canvas size) lives in
+    // the host-tested core (synthesise_render_plan). This method is the Android
+    // Adapter around it: it builds the neutral inputs, runs the policy, logs
+    // gate transitions for the preview-flicker diagnostic, then hydrates the
+    // FramePlan by attaching the real GL textures (CachedFrame), Layouts, Clip
+    // Effects and EffectInstances by the indices the core returned.
     //
-    // Pure data assembly: no GL calls. The executor is the only place that
-    // dispatches shaders.
+    // No GL calls here either — the executor is the only place that dispatches
+    // shaders.
     FramePlan synthesise_plan(ClockTime grid_t,
-                              const std::vector<CachedFrame>& frames) const {
-        FramePlan plan;
-        plan.grid_t = grid_t;
-        const CanvasSize cs = resolve_project_resolution(proj_set_w_, proj_set_h_);
-        plan.out_w = cs.width;
-        plan.out_h = cs.height;
-
-        plan.tracks.reserve(tracks.size());
+                              const std::vector<CachedFrame>& frames) {
+        // --- neutral inputs for the core policy --------------------------------
+        std::vector<SynthTrack> synth_tracks;
+        synth_tracks.reserve(tracks.size());
         for (size_t i = 0; i < tracks.size(); ++i) {
             const auto& pt = tracks[i];
             const CachedFrame& src =
                 (i < frames.size()) ? frames[i] : CachedFrame{};
 
-            // Diagnostic helper: log only on transition (kept↔dropped reason
-            // changes). Issue 2 (preview flicker) traces back to here when
-            // a track gets dropped between two otherwise-stable frames.
-            auto note_gate = [&](PerTrack::PlanGate g, const char* why) {
-                if (pt.last_plan_gate != g) {
-                    AVF_INFO(TAG,
-                             "[%s] plan track[%zu/%s] %s @ t=%.3fs",
-                             name.c_str(), i, pt.id.c_str(), why,
-                             grid_t.is_valid() ? grid_t.nanoseconds() / 1e9
-                                               : -1.0);
-                    pt.last_plan_gate = g;
-                }
-            };
-
-            if (src.black || src.texture == 0 || src.width <= 0 ||
-                src.height <= 0) {
-                note_gate(PerTrack::PlanGate::kDroppedBlack, "dropped: src black/empty");
-                continue;
+            SynthTrack st;
+            st.id = pt.id;
+            st.sample_black = (src.black || src.texture == 0 ||
+                               src.width <= 0 || src.height <= 0);
+            st.clips.reserve(pt.clips.size());
+            for (size_t j = 0; j < pt.clips.size(); ++j) {
+                SynthClip sc;
+                sc.placed  = pt.placed[j];
+                sc.opacity = pt.clips[j].opacity;
+                st.clips.push_back(std::move(sc));
             }
+            synth_tracks.push_back(std::move(st));
+        }
 
-            // Drop the track entirely when grid_t lands in a gap or past the
-            // last clip's end. Without this guard a non-black hold-last frame
-            // from sample_composite (preview) would render at the default
-            // {0,0,1,1} layout — fullscreen, masking lower tracks. The pre-
-            // 0016 path had the same gate buried inside `opacity_at`, which
-            // returned 0.0 (skip-blit) for the same case.
-            const TrackClip* c = active_clip_at((int)i, grid_t);
-            if (!c) {
-                note_gate(PerTrack::PlanGate::kDroppedNoClip,
-                          "dropped: no active clip");
-                continue;
+        std::vector<SynthSpan> synth_spans;
+        synth_spans.reserve(effect_spans.size());
+        for (const auto& s : effect_spans) {
+            synth_spans.push_back(SynthSpan{s.start, s.end, s.target_track_id});
+        }
+
+        // Transitions (ADR-0029): resolve each authored track_id to its z-order
+        // index, then hand the core neutral SynthTransitions. after_clip_index
+        // is per-track (clips sorted by timeline_start), matching pt.clips.
+        std::vector<SynthTransition> synth_transitions;
+        synth_transitions.reserve(transitions.size());
+        for (const auto& t : transitions) {
+            const std::string tid = normalize_track_id(t.track_id);
+            int ti = -1;
+            for (size_t i = 0; i < tracks.size(); ++i) {
+                if (tracks[i].id == tid) { ti = static_cast<int>(i); break; }
             }
+            if (ti < 0) continue;
+            SynthTransition st;
+            st.track_index      = ti;
+            st.after_clip_index = static_cast<int>(t.after_clip_index);
+            st.duration         = t.duration;
+            st.kind             = t.kind;
+            synth_transitions.push_back(st);
+        }
+
+        const RenderPlanPick pick = synthesise_render_plan(
+            grid_t, synth_tracks, synth_spans, synth_transitions,
+            proj_set_w_, proj_set_h_);
+
+        // --- preview-flicker diagnostic: log only on gate transition -----------
+        // Issue 2 (preview flicker) traces back to here when a track gets
+        // dropped between two otherwise-stable frames.
+        for (size_t i = 0; i < tracks.size() && i < pick.gates.size(); ++i) {
+            PerTrack::PlanGate g;
+            const char* why;
+            switch (pick.gates[i]) {
+                case PlanGate::kDroppedBlack:
+                    g = PerTrack::PlanGate::kDroppedBlack;
+                    why = "dropped: src black/empty"; break;
+                case PlanGate::kDroppedNoClip:
+                    g = PerTrack::PlanGate::kDroppedNoClip;
+                    why = "dropped: no active clip"; break;
+                case PlanGate::kDroppedZeroOpacity:
+                    g = PerTrack::PlanGate::kDroppedZeroOpacity;
+                    why = "dropped: opacity 0"; break;
+                case PlanGate::kKept:
+                default:
+                    g = PerTrack::PlanGate::kKept; why = "kept"; break;
+            }
+            const auto& pt = tracks[i];
+            if (pt.last_plan_gate != g) {
+                AVF_INFO(TAG, "[%s] plan track[%zu/%s] %s @ t=%.3fs",
+                         name.c_str(), i, pt.id.c_str(), why,
+                         grid_t.is_valid() ? grid_t.nanoseconds() / 1e9 : -1.0);
+                pt.last_plan_gate = g;
+            }
+        }
+
+        // --- hydrate the FramePlan from the core's index picks -----------------
+        FramePlan plan;
+        plan.grid_t = grid_t;
+        plan.out_w  = pick.out_w;
+        plan.out_h  = pick.out_h;
+        plan.tracks.reserve(pick.tracks.size());
+        for (const auto& tp : pick.tracks) {
+            auto& pt = tracks[tp.track_index];
 
             TrackRenderItem tr;
             tr.track_id = pt.id;
 
-            ClipRenderItem item;
-            item.source  = src;
-            item.effects = c->effects;
-            item.layout  = DstRect{c->dst_x, c->dst_y, c->dst_w, c->dst_h};
-            float a = c->opacity;
-            if (a < 0.0f) a = 0.0f;
-            if (a > 1.0f) a = 1.0f;
-            item.opacity = a;
-            if (item.opacity <= 0.0f) {
-                note_gate(PerTrack::PlanGate::kDroppedZeroOpacity,
-                          "dropped: opacity 0");
-                continue;
-            }
-            note_gate(PerTrack::PlanGate::kKept, "kept");
-            tr.clips.push_back(std::move(item));
+            auto make_item = [&](int clip_idx, const CachedFrame& src,
+                                 float op) {
+                const TrackClip& c = pt.clips[clip_idx];
+                ClipRenderItem item;
+                item.source  = src;
+                item.effects = c.effects;
+                item.layout  = DstRect{c.dst_x, c.dst_y, c.dst_w, c.dst_h};
+                item.opacity = op;
+                return item;
+            };
 
-            if (const EffectSpan* s =
-                    active_effect_span_for(grid_t, pt.id)) {
-                tr.track_fx.push_back(s->effect);
+            const CachedFrame& live = frames[tp.track_index];  // kept ⇒ valid
+
+            // Transition (ADR-0029): hydrate the live clip + the frozen
+            // neighbour, ordered [outgoing, incoming] for the executor's
+            // dissolve. If the frozen frame can't be decoded, fall through to
+            // the plain single-clip path (a hard cut at the boundary).
+            bool as_transition = false;
+            if (tp.transition_kind != TransitionKind::kNone &&
+                tp.partner_clip_index >= 0) {
+                CachedFrame frozen;
+                const bool first =
+                    (tp.partner_freeze == FreezeEdge::kFirstFrame);
+                if (fetch_frozen_frame(tp.track_index, tp.partner_clip_index,
+                                       first, frozen)) {
+                    ClipRenderItem live_item =
+                        make_item(tp.clip_index, live, tp.opacity);
+                    ClipRenderItem frozen_item = make_item(
+                        tp.partner_clip_index, frozen, tp.partner_opacity);
+                    // first-frame frozen ⇒ partner is the INCOMING clip (live
+                    // is outgoing); last-frame frozen ⇒ partner is OUTGOING.
+                    if (first) {
+                        tr.clips.push_back(std::move(live_item));    // outgoing
+                        tr.clips.push_back(std::move(frozen_item));  // incoming
+                    } else {
+                        tr.clips.push_back(std::move(frozen_item));  // outgoing
+                        tr.clips.push_back(std::move(live_item));    // incoming
+                    }
+                    tr.transition          = tp.transition_kind;
+                    tr.transition_progress = tp.transition_progress;
+                    as_transition = true;
+                }
+            }
+            if (!as_transition) {
+                tr.clips.push_back(make_item(tp.clip_index, live, tp.opacity));
             }
 
+            if (tp.track_fx_span >= 0) {
+                tr.track_fx.push_back(effect_spans[tp.track_fx_span].effect);
+            }
             plan.tracks.push_back(std::move(tr));
         }
 
-        if (const EffectSpan* gs =
-                active_effect_span_for(grid_t, /*target=*/"")) {
-            plan.global_fx.push_back(gs->effect);
+        if (pick.global_fx_span >= 0) {
+            plan.global_fx.push_back(effect_spans[pick.global_fx_span].effect);
         }
         return plan;
     }
@@ -704,10 +1054,105 @@ struct Compositor::Impl {
         for (const auto& tr : plan.tracks) {
             if (tr.clips.empty()) continue;
 
-            // Single contributing clip is the common case. Multi-clip
-            // (Transitions) lands in a follow-up; for now we assert size==1
-            // by drawing only the first — synthesise_plan currently emits
-            // exactly one ClipRenderItem per track.
+            // Transition (ADR-0029): two clips ([outgoing, incoming]) blended
+            // by kind + progress into the dedicated transition target over
+            // black, then composited as one opaque picture (clip opacities are
+            // applied inside the dissolve, so it composites at opacity 1).
+            if (tr.transition != TransitionKind::kNone && tr.clips.size() == 2) {
+                CachedFrame fa = tr.clips[0].source;  // outgoing
+                CachedFrame fb = tr.clips[1].source;  // incoming
+                if (fa.texture == 0 && fb.texture == 0) continue;
+
+                // Degenerate: only one side decoded — draw it straight (a hard
+                // cut) rather than dropping the track. Run its effects first.
+                if (fa.texture == 0 || fb.texture == 0) {
+                    const bool a_ok = (fa.texture != 0);
+                    const ClipRenderItem& only = a_ok ? tr.clips[0] : tr.clips[1];
+                    CachedFrame& f = a_ok ? fa : fb;
+                    run_effect_chain(f, only.effects);
+                    fbo->bind_for_blend();
+                    fbo->blit_2d_to_rect(f.texture, only.opacity,
+                                         only.layout.x, only.layout.y,
+                                         only.layout.w, only.layout.h,
+                                         f.width, f.height);
+                    any_drawn = true;
+                    continue;
+                }
+
+                float p = tr.transition_progress;
+                if (p < 0.0f) p = 0.0f;
+                if (p > 1.0f) p = 1.0f;
+                const DstRect& la = tr.clips[0].layout;
+                const DstRect& lb = tr.clips[1].layout;
+
+                // Per-kind mix recipe over the transparent-black target. Every
+                // kind derives from the SAME scalar progress p (ADR-0029), so
+                // the core stays kind-agnostic and this switch is the ONLY place
+                // a transition kind needs executor code:
+                //   - Dissolve:          incoming blended "over" at weight p.
+                //   - FadeThroughBlack:  each side weighted so both vanish at
+                //     p=0.5 (out 1→0 over [0,0.5], in 0→1 over [0.5,1]).
+                //   - Wipe*:             incoming drawn opaque but scissored to
+                //     a region that grows with p; outgoing stays the full base.
+                const float op_a = tr.clips[0].opacity;
+                const float op_b = tr.clips[1].opacity;
+                float w_out = op_a;
+                float w_in  = op_b * p;  // Dissolve (default)
+                bool  wipe  = false;
+                switch (tr.transition) {
+                    case TransitionKind::kFadeThroughBlack:
+                        w_out = op_a * std::max(0.0f, 1.0f - 2.0f * p);
+                        w_in  = op_b * std::max(0.0f, 2.0f * p - 1.0f);
+                        break;
+                    case TransitionKind::kWipeRight:
+                    case TransitionKind::kWipeLeft:
+                    case TransitionKind::kWipeDown:
+                    case TransitionKind::kWipeUp:
+                        w_in = op_b;  // full opacity; the reveal is via scissor
+                        wipe = true;
+                        break;
+                    case TransitionKind::kDissolve:
+                    default:
+                        break;  // w_out / w_in already set for the dissolve
+                }
+
+                // Interleave effects with blits so the outgoing result is
+                // consumed before the incoming effect chain reuses effect_tex_.
+                if (fbo->transition_begin()) {
+                    run_effect_chain(fa, tr.clips[0].effects);
+                    fbo->transition_resume();
+                    fbo->transition_blit(fa.texture, w_out,
+                                         la.x, la.y, la.w, la.h,
+                                         fa.width, fa.height);
+                    run_effect_chain(fb, tr.clips[1].effects);
+                    fbo->transition_resume();
+                    if (wipe) {
+                        fbo->transition_blit_wiped(fb.texture, w_in,
+                                                   lb.x, lb.y, lb.w, lb.h,
+                                                   fb.width, fb.height,
+                                                   tr.transition, p);
+                    } else {
+                        fbo->transition_blit(fb.texture, w_in,
+                                             lb.x, lb.y, lb.w, lb.h,
+                                             fb.width, fb.height);
+                    }
+                    const uint32_t mixed = fbo->transition_end();
+
+                    CachedFrame mf;
+                    mf.texture = mixed;
+                    mf.width   = fbo->output_width();
+                    mf.height  = fbo->output_height();
+                    mf.black   = false;
+                    // track_fx (ADR-0010) on the unified, post-dissolve output.
+                    run_effect_chain(mf, tr.track_fx);
+                    fbo->bind_for_blend();
+                    fbo->blit_2d(mf.texture, 1.0f);
+                    any_drawn = true;
+                }
+                continue;
+            }
+
+            // Single contributing clip — the common case.
             CachedFrame f = tr.clips.front().source;
             const float opacity = tr.clips.front().opacity;
             const DstRect& layout = tr.clips.front().layout;
@@ -795,6 +1240,14 @@ void Compositor::set_project_resolution(int width, int height) noexcept {
 
 void Compositor::set_effect_spans(std::vector<EffectSpan> spans) {
     impl_->effect_spans = std::move(spans);
+}
+
+void Compositor::set_transitions(std::vector<Transition> transitions) {
+    impl_->transitions = std::move(transitions);
+}
+
+void Compositor::prewarm_transitions() {
+    impl_->prewarm_transitions();
 }
 
 void Compositor::set_shared_egl_context(void* display, void* share_context,
@@ -1004,9 +1457,9 @@ Result<void> Compositor::advance_to(ClockTime grid_t, CachedFrame& out,
                     // the previous loop iteration may have just promoted a
                     // valid look→held that is still due at the current grid
                     // time. The plan synthesiser drops the track from the
-                    // plan once active_clip_at returns nullptr (i.e. once
-                    // grid_t actually moves past the track's last clip end),
-                    // which is the right boundary; clearing have_held here
+                    // plan once no clip covers grid_t (the kDroppedNoClip gate,
+                    // i.e. once grid_t actually moves past the track's last clip
+                    // end), which is the right boundary; clearing have_held here
                     // makes the track go black ONE GRID TOO EARLY (the same
                     // grid as its last frame's pts).
                     pt.grid_eos = true;
@@ -1101,6 +1554,12 @@ Result<void> Compositor::start_pumps() {
         return fail(ErrorCode::InvalidState, "Compositor: not open");
     }
     if (impl_->tracks.front().pump) return ok();  // idempotent
+
+    // Snapshot Transition boundary frames now, on the worker thread, while the
+    // VideoTracks are still owned here and BEFORE the first sampled frame — so
+    // the realtime sample_composite path never decodes (ADR-0029). One-time.
+    impl_->prewarm_transitions();
+
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         auto& pt = impl_->tracks[i];
         if (!pt.track) {

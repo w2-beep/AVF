@@ -57,17 +57,30 @@ struct ClipRenderItem {
 
 // One Track's contribution to a FramePlan.
 //
-// `clips` is normally size 1. ≥2 reserved for Transitions: the executor
-// renders each clip into a track-scoped FBO, blends them per the transition
-// rule (future), then runs `track_fx` on the unified track output.
+// `clips` is normally size 1. It is exactly 2 inside a Transition window
+// (ADR-0029): the outgoing + incoming clip, one playing real frames and the
+// other pinned to a frozen boundary frame (first/last) per which half of the
+// window the frame is in. The executor renders each clip into a track-scoped
+// FBO, blends them by the transition kind + a scalar progress p∈[0,1] computed
+// in core (`render_plan_synth`), then runs `track_fx` on the unified output.
 //
 // `track_fx` are Effect Track spans with `target_track_id == this->track_id`,
 // applied to the track's UNIFIED output (after all clips are rendered),
 // BEFORE the track is composited with other tracks. See ADR-0010.
+//
+// `transition` / `transition_progress` (ADR-0029): kNone for the common
+// single-clip case. When non-kNone, `clips` holds exactly 2 items ordered
+// [outgoing, incoming] (index 0 is the OUTGOING clip, index 1 the INCOMING
+// clip), one carrying a real frame and the other its frozen boundary frame.
+// The executor blends them by `transition` + `transition_progress`
+// (p∈[0,1], 0 = fully outgoing, 1 = fully incoming) into the track's unified
+// output before track_fx and compositing.
 struct TrackRenderItem {
     std::string                  track_id;
     std::vector<ClipRenderItem>  clips;
     std::vector<EffectInstance>  track_fx;
+    TransitionKind               transition = TransitionKind::kNone;
+    float                        transition_progress = 0.0f;
 };
 
 // The per-frame IR. Bottom-up: synthesise → execute.

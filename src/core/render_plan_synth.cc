@@ -1,0 +1,171 @@
+#include "avf/core/render_plan_synth.h"
+
+#include "avf/core/project_resolution.h"
+
+namespace avf {
+
+namespace {
+
+// First span whose Scope matches `target` and whose [start, end) covers `t`.
+// Mirrors the legacy Compositor::Impl::active_effect_span_for: half-open range,
+// first match wins. Returns the span index or -1.
+int active_span_index(const std::vector<SynthSpan>& spans, ClockTime t,
+                      const std::string& target) {
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        const SynthSpan& s = spans[i];
+        if (s.target_track_id != target) continue;
+        if (t >= s.start && t < s.end) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// First clip covering `t` on the track. Mirrors active_clip_at: first
+// placed.contains(t) wins; -1 for a gap or past the last clip's end.
+int active_clip_index(const SynthTrack& tr, ClockTime t) {
+    for (std::size_t j = 0; j < tr.clips.size(); ++j) {
+        if (tr.clips[j].placed.contains(t)) return static_cast<int>(j);
+    }
+    return -1;
+}
+
+float clamp01(float a) {
+    if (a < 0.0f) return 0.0f;
+    if (a > 1.0f) return 1.0f;
+    return a;
+}
+
+// The Transition (if any) whose window covers `t` on track `ti` (ADR-0029).
+// The window straddles the outgoing clip's placement end: [T0 - D/2, T0 + D/2].
+// First match wins; nullptr when no transition is active here.
+const SynthTransition* active_transition(
+    const std::vector<SynthTransition>& transitions, int ti,
+    const SynthTrack& tr, ClockTime t) {
+    for (const auto& x : transitions) {
+        if (x.track_index != ti) continue;
+        const int after = x.after_clip_index;
+        if (after < 0 || after + 1 >= static_cast<int>(tr.clips.size())) continue;
+        const int64_t t0 = tr.clips[static_cast<std::size_t>(after)]
+                               .placed.timeline_end().nanoseconds();
+        const int64_t half = x.duration.nanoseconds() / 2;
+        const int64_t tn = t.nanoseconds();
+        if (tn >= t0 - half && tn < t0 + half) return &x;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+RenderPlanPick synthesise_render_plan(
+    ClockTime grid_t,
+    const std::vector<SynthTrack>&      tracks,
+    const std::vector<SynthSpan>&       spans,
+    const std::vector<SynthTransition>& transitions,
+    int proj_w, int proj_h) {
+    RenderPlanPick out;
+    const CanvasSize cs = resolve_project_resolution(proj_w, proj_h);
+    out.out_w = cs.width;
+    out.out_h = cs.height;
+    out.gates.assign(tracks.size(), PlanGate::kKept);
+    out.tracks.reserve(tracks.size());
+
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        const SynthTrack& tr = tracks[i];
+
+        // Gate order is observable (matches legacy synthesise_plan): a black /
+        // empty sample drops the track even if a clip is active here.
+        if (tr.sample_black) {
+            out.gates[i] = PlanGate::kDroppedBlack;
+            continue;
+        }
+
+        const int ci = active_clip_index(tr, grid_t);
+        if (ci < 0) {
+            // Gap or past the last clip's end: dropping (rather than holding the
+            // last frame at fullscreen) keeps a stale frame from masking lower
+            // tracks.
+            out.gates[i] = PlanGate::kDroppedNoClip;
+            continue;
+        }
+
+        const float a = clamp01(tr.clips[static_cast<std::size_t>(ci)].opacity);
+        if (a <= 0.0f) {
+            out.gates[i] = PlanGate::kDroppedZeroOpacity;
+            continue;
+        }
+
+        out.gates[i] = PlanGate::kKept;
+        TrackPick pick;
+        pick.track_index   = static_cast<int>(i);
+        pick.clip_index    = ci;
+        pick.opacity       = a;
+        pick.track_fx_span = active_span_index(spans, grid_t, tr.id);
+
+        // Transition (ADR-0029): if grid_t is inside a transition window, attach
+        // the frozen partner clip + progress. The LIVE clip is `ci` (the normal
+        // active-clip scan already returns the outgoing clip in the lead-in half
+        // and the incoming clip in the lag half, since placements don't overlap).
+        if (const SynthTransition* x =
+                active_transition(transitions, static_cast<int>(i), tr, grid_t)) {
+            const int after = x->after_clip_index;
+            const int64_t t0 = tr.clips[static_cast<std::size_t>(after)]
+                                   .placed.timeline_end().nanoseconds();
+            const int64_t d  = x->duration.nanoseconds();
+            const bool lead_in = grid_t.nanoseconds() < t0;  // [T0-D/2, T0)
+            const int partner  = lead_in ? after + 1 : after;
+
+            pick.transition_kind = x->kind;
+            pick.partner_clip_index = partner;
+            pick.partner_opacity =
+                clamp01(tr.clips[static_cast<std::size_t>(partner)].opacity);
+            pick.partner_freeze =
+                lead_in ? FreezeEdge::kFirstFrame : FreezeEdge::kLastFrame;
+            pick.transition_progress =
+                d > 0 ? clamp01(static_cast<float>(grid_t.nanoseconds() -
+                                                   (t0 - d / 2)) /
+                                static_cast<float>(d))
+                      : 0.0f;
+        }
+
+        out.tracks.push_back(pick);
+    }
+
+    out.global_fx_span = active_span_index(spans, grid_t, /*target=*/"");
+    return out;
+}
+
+std::vector<PrewarmTarget> plan_prewarm_targets(
+    const std::vector<SynthTransition>& transitions,
+    const std::vector<int>&             clip_counts) {
+    std::vector<PrewarmTarget> out;
+    out.reserve(transitions.size() * 2);
+
+    const auto already_listed = [&out](int ti, int ci, bool first) {
+        for (const auto& t : out) {
+            if (t.track_index == ti && t.clip_index == ci && t.first == first) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto add = [&](int ti, int ci, bool first) {
+        if (!already_listed(ti, ci, first)) {
+            out.push_back(PrewarmTarget{ti, ci, first});
+        }
+    };
+
+    for (const auto& x : transitions) {
+        const int ti    = x.track_index;
+        const int after = x.after_clip_index;
+        if (ti < 0 || ti >= static_cast<int>(clip_counts.size())) continue;
+        // Need both the outgoing clip and a real successor (the incoming clip);
+        // otherwise the window is degenerate and contributes no frozen frame.
+        if (after < 0 || after + 1 >= clip_counts[static_cast<std::size_t>(ti)]) {
+            continue;
+        }
+        add(ti, after + 1, /*first=*/true);   // incoming clip's first frame
+        add(ti, after, /*first=*/false);       // outgoing clip's last frame
+    }
+    return out;
+}
+
+}  // namespace avf

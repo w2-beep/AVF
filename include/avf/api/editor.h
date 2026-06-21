@@ -1,12 +1,15 @@
 // Editor — minimal timeline + compositor facade. Not a full NLE; scope is
 // limited to "multiple clips per track + simple transitions + export".
 //
-// Current scope: single video track, MULTIPLE sequential clips (issue 0012)
-// previewed through the AndroidGLVideoSink (MediaCodec → SurfaceTexture →
-// effects → display) with the Compositor pull-tree root (ADR-0003/0008). Clips
-// are placed on the timeline by timeline_start, trimmed by [source_in,
-// source_out); gaps render black; per-clip audio plays sequentially. Multi-track
-// compositing (0013) and start_export (0015) are stubbed (NotSupported).
+// Current scope: MULTIPLE video tracks composited in z-order (issue 0013/0016),
+// each sequencing multiple clips (issue 0012), previewed through the
+// AndroidGLVideoSink (MediaCodec → SurfaceTexture → effects → display) with the
+// Compositor pull-tree root (ADR-0003/0008). Clips are placed on the timeline by
+// timeline_start, trimmed by [source_in, source_out); gaps render black; per-clip
+// audio is mixed. Effect Track spans re-process the composite or one track
+// (issue 0017/0018, ADR-0010). Modal export (issue 0015, ADR-0009) reuses the
+// same Compositor + effects via start_export. The whole Editor surface is
+// Android-only; the host build returns NotSupported.
 #pragma once
 
 #include <array>
@@ -20,6 +23,7 @@
 
 #include "avf/core/clock_time.h"
 #include "avf/core/result.h"
+#include "avf/core/transition.h"  // TransitionKind (ADR-0029)
 
 namespace avf {
 
@@ -154,13 +158,16 @@ struct ClipDescriptor {
     //   - top-right 30% PIP with 5% margins: {0.65f, 0.05f, 0.30f, 0.30f}
     //   - lower third caption strip:        {0.00f, 0.80f, 1.00f, 0.20f}
     //
-    // The clip's source picture is STRETCHED into the rect (no aspect
-    // preservation in MVP). Letterbox / cover modes and rotation are out of
-    // scope for 0024 and tracked separately.
+    // The clip's source picture is aspect-FITTED into the rect: it is scaled to
+    // fit while preserving the source's own aspect ratio, then centered with
+    // letterbox/pillarbox inside the rect (core fit_clip_viewport, ADR-0016/
+    // 0024). This is why a full-screen clip whose aspect differs from the
+    // Project Resolution canvas is not distorted. Cover mode and rotation are
+    // out of scope and tracked separately.
     //
-    // Single-track preview (one declared track) bypasses the Compositor and
-    // ignores this rect — the surface stays full-screen. Multi-track preview
-    // and Export honour it. No-op for audio.
+    // Honoured uniformly by Preview and Export, single- and multi-track alike —
+    // every path composites through the Compositor FBO (ADR-0016), so Preview
+    // and Export agree pixel-for-pixel. No-op for audio.
     struct DstRect {
         float x = 0.0f;  // top-left X in [0..1]
         float y = 0.0f;  // top-left Y in [0..1]   (top-down)
@@ -232,6 +239,26 @@ class Editor {
                                  EffectInstance effect,
                                  ClockTime start, ClockTime end,
                                  const std::string& target_track_id = "");
+
+    // Add a boundary Transition between two adjacent clips on one track
+    // (ADR-0029, 剪映-style). The window of width `duration` (D) straddles the
+    // boundary symmetrically — [T0 - D/2, T0 + D/2] — and does NOT ripple: the
+    // total timeline length is unchanged. In the lead-in half the outgoing clip
+    // plays real frames while the incoming clip's FIRST frame is frozen; in the
+    // lag half the incoming clip plays while the outgoing clip's LAST frame is
+    // frozen. Audio is a hard cut at the boundary (no crossfade).
+    //
+    // `track_id` names the track (empty = the implicit "track-0"); identified
+    // the same way as clips. `after_clip_index` is the OUTGOING clip's index
+    // within that track's clips ordered by timeline_start — the transition sits
+    // on the boundary between it and the next clip. `kind` selects the blend
+    // (v1: Dissolve). `duration` must be > 0 and is validated at prepare() /
+    // start_export() against the two clips (it must fit each half, and adjacent
+    // transitions must not overrun a shared clip). Call before prepare().
+    Result<void> add_transition(const std::string& track_id,
+                                std::size_t after_clip_index,
+                                TransitionKind kind,
+                                ClockTime duration);
 
     Result<void> set_preview_surface(void* native_surface);
 

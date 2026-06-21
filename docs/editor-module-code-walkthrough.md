@@ -171,14 +171,12 @@ paused frame step 的 forward 路径通过 `advance_to(grid_t)` 同步命令执�
 - 用显式 `track_order` 决定 bottom-to-top 顺序；未出现在 order 里的 clip track 会追加到最上方。
 - 为每个非空 track 创建并打开 `VideoTrack`。
 
-合成前，`Compositor::Impl::synthesise_plan()` 每帧生成 `FramePlan`：
+合成前，`Compositor::Impl::synthesise_plan()` 每帧生成 `FramePlan`。其中“哪些 track/clip 入选”的纯判定逻辑下沉到 host-testable core `core/render_plan_synth`（`synthesise_render_plan`），`Compositor` 只作 GL Adapter：
 
-- 逐 track 检查当前 grid time 是否有 active clip。
-- black/empty frame、无 active clip、opacity 为 0 的 track 不进入 plan。
-- 对 active clip 读取 `effects`、`dst_rect`、`opacity`。
-- 加入 track-scoped Effect Track span。
-- 加入 global Effect Track span。
-- 画布尺寸目前由 top-down 扫描到的第一个非黑 frame 决定；这是 Project Resolution API 落地前的过渡策略。
+- 纯判定（core）：逐 track 决定是否入选——gate 顺序为 black/empty → 无 active clip（gap/past-end） → opacity≤0；返回入选 track/clip 的索引、clamp 后的 opacity、命中的 track/global Effect Track span 索引，以及每 track 的 gate 原因。画布尺寸由 `resolve_project_resolution` 给出（未设置时固定默认 720×1280，与任何 source 尺寸无关，ADR-0016）。
+- Adapter（`Compositor`）：把 pulled 的 `CachedFrame`、`dst_rect`、Clip `effects`、`EffectInstance` 按 core 返回的索引回填进 `FramePlan`；并按 gate 原因的“跳变”打印预览闪烁诊断日志。
+
+core 的判定分支由 `tests/test_render_plan_synth.cc` 在 host 上覆盖（black/no-clip/zero-opacity gate、gate 顺序、span 半开区间与 scope 匹配、索引保序等）。
 
 `execute_plan()` 执行 GL 合成。单 track 也走同一条 IR 路径，因此 Clip Effects、Layout、Effect Track 在单轨和多轨上逻辑一致。
 
@@ -374,7 +372,7 @@ Layout / dst_rect：
 
 - 每个 clip 有 `dst_rect`，归一化 [0..1]，top-left origin。
 - `Compositor::synthesise_plan()` 将其转成 render item layout。
-- 当前实现会把画面 stretch 到目标矩形；没有 aspect preservation。
+- 当前实现把画面 aspect-fit 进目标矩形（保持 source 宽高比，居中加 letterbox/pillarbox），由 core `fit_clip_viewport` 计算（ADR-0016/0024）；不再 stretch 变形。
 
 Opacity：
 

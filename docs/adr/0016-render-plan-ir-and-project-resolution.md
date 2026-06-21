@@ -161,6 +161,16 @@ out to the encoder/sink; the Compositor's executor produces one
   `synthesise_plan` + `execute_plan`. The behavioural baseline for `execute_plan`
   is "exactly what `composite()` did, plus Layout/opacity in the
   formerly-single-track case".
+
+  > **Implementation note (landed).** The branchy *what-contributes* part of
+  > `synthesise_plan` (black/empty gate, gap/past-end gate, zero-opacity gate,
+  > Effect Track span time+scope matching, canvas sizing) is a host-tested core
+  > Module: `core/render_plan_synth` (`synthesise_render_plan`). It consumes a
+  > neutral snapshot (per-track clip placements + opacity, span timings, Project
+  > Resolution) and returns index picks + per-track gate reasons, free of GL and
+  > `CachedFrame`. The Android `Compositor` is the Adapter: it builds the inputs,
+  > runs the policy, then hydrates the `FramePlan` by attaching textures / Layouts
+  > / `EffectInstance`s by index. Tests: `tests/test_render_plan_synth.cc`.
 - **Layouts authored before this ADR change meaning** when project resolution
   differs from source resolution. Migration: there is no persisted timeline
   format yet; demo callers re-run.

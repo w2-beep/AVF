@@ -17,6 +17,14 @@ TimelineClipSpec clip(std::string track, int64_t in_ns, int64_t out_ns,
     c.timeline_start = ClockTime(start_ns);
     return c;
 }
+
+TimelineTransitionSpec txn(std::string track, size_t after, int64_t dur_ns) {
+    TimelineTransitionSpec t;
+    t.track_id         = std::move(track);
+    t.after_clip_index = after;
+    t.duration         = ClockTime(dur_ns);
+    return t;
+}
 }  // namespace
 
 TEST(NormalizeTrackId, EmptyBecomesTrack0) {
@@ -80,4 +88,123 @@ TEST(TimelineValidate, OrderIndependent) {
         clip("t", 0, 1000, 1.0, 0),
     });
     EXPECT_FALSE(r.ok);
+}
+
+// --- Transitions (ADR-0029) -------------------------------------------------
+
+TEST(TimelineTransitions, NoneIsOk) {
+    EXPECT_TRUE(validate_timeline_transitions(
+                    {clip("t", 0, 1000, 1.0, 0)}, {})
+                    .ok);
+}
+
+TEST(TimelineTransitions, WindowWithinBothClipsOk) {
+    // Two abutting 1000ns clips, a 400ns window straddling the boundary: each
+    // half (200ns) fits inside its clip.
+    EXPECT_TRUE(validate_timeline_transitions(
+                    {clip("t", 0, 1000, 1.0, 0),
+                     clip("t", 0, 1000, 1.0, 1000)},
+                    {txn("t", 0, 400)})
+                    .ok);
+}
+
+TEST(TimelineTransitions, OutOfRangeBoundaryRejected) {
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 1000, 1.0, 1000)},
+        {txn("t", 1, 400)});  // boundary after the last clip
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("range"), std::string::npos);
+}
+
+TEST(TimelineTransitions, UnknownTrackRejected) {
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 1000, 1.0, 1000)},
+        {txn("other", 0, 400)});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("unknown track"), std::string::npos);
+}
+
+TEST(TimelineTransitions, GapBetweenClipsRejected) {
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 1000, 1.0, 1500)},  // 500ns gap after the first clip
+        {txn("t", 0, 400)});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("abut"), std::string::npos);
+}
+
+TEST(TimelineTransitions, ZeroDurationRejected) {
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 1000, 1.0, 1000)},
+        {txn("t", 0, 0)});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("positive"), std::string::npos);
+}
+
+TEST(TimelineTransitions, DurationExceedsTwiceShorterClipRejected) {
+    // Shorter clip is 500ns, so the max window is 1000ns; 1200ns overruns.
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 500, 1.0, 1000)},
+        {txn("t", 0, 1200)});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("twice"), std::string::npos);
+}
+
+TEST(TimelineTransitions, DurationEqualsTwiceShorterClipOk) {
+    EXPECT_TRUE(validate_timeline_transitions(
+                    {clip("t", 0, 1000, 1.0, 0),
+                     clip("t", 0, 500, 1.0, 1000)},
+                    {txn("t", 0, 1000)})  // exactly 2*500
+                    .ok);
+}
+
+TEST(TimelineTransitions, TwoTransitionsOnSameBoundaryRejected) {
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 1000, 1.0, 1000)},
+        {txn("t", 0, 400), txn("t", 0, 200)});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("same boundary"), std::string::npos);
+}
+
+TEST(TimelineTransitions, AdjacentTransitionsShareMiddleClipOk) {
+    // Middle clip is 1000ns; it lends 200ns (head) + 200ns (tail) = 400ns < 1000.
+    EXPECT_TRUE(validate_timeline_transitions(
+                    {clip("t", 0, 1000, 1.0, 0),
+                     clip("t", 0, 1000, 1.0, 1000),
+                     clip("t", 0, 1000, 1.0, 2000)},
+                    {txn("t", 0, 400), txn("t", 1, 400)})
+                    .ok);
+}
+
+TEST(TimelineTransitions, AdjacentTransitionsOverrunSharedClipRejected) {
+    // Middle clip is 600ns. Each window is 800ns (<=2*600 individually, ok),
+    // but it must lend 400ns head + 400ns tail = 800ns > 600ns.
+    auto r = validate_timeline_transitions(
+        {clip("t", 0, 1000, 1.0, 0),
+         clip("t", 0, 600, 1.0, 1000),
+         clip("t", 0, 1000, 1.0, 1600)},
+        {txn("t", 0, 800), txn("t", 1, 800)});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("overrun"), std::string::npos);
+}
+
+TEST(TimelineTransitions, SpeedAwareDurationUsesTimelineLength) {
+    // 2x speed: source 1000ns -> timeline 500ns. So clip[0] timeline length is
+    // 500ns and ends at 500; clip[1] abuts at 500. Shorter clip = 500ns, max
+    // window = 1000ns. A 1000ns window is exactly allowed; 1200ns is not.
+    EXPECT_TRUE(validate_timeline_transitions(
+                    {clip("t", 0, 1000, 2.0, 0),
+                     clip("t", 0, 1000, 1.0, 500)},
+                    {txn("t", 0, 1000)})
+                    .ok);
+    auto bad = validate_timeline_transitions(
+        {clip("t", 0, 1000, 2.0, 0),
+         clip("t", 0, 1000, 1.0, 500)},
+        {txn("t", 0, 1200)});
+    EXPECT_FALSE(bad.ok);
 }

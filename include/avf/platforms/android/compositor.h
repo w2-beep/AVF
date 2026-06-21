@@ -5,12 +5,16 @@
 // timeline-time -> source-time per active track, fans out to the per-clip
 // VideoTrackSources, and blends them in z-order into one output frame.
 //
-// Rollout (ADR-0008):
+// Rollout (ADR-0008, all landed):
 //   - issue 0011: the Compositor is the pull-tree root.
-//   - issue 0012 (current): the Compositor drives ONE VideoTrack that sequences
-//     multiple clips (clip activation budget, gaps render black). Still a single
-//     track, so the Compositor is a pass-through over that VideoTrack.
-//   - issue 0013: fan out to N tracks, z-order "over" + per-clip opacity.
+//   - issue 0012: each VideoTrack sequences multiple clips (clip activation
+//     budget, gaps render black).
+//   - issue 0013/0016: fan out to N Tracks blended in explicit z-order ("over"
+//     + per-clip opacity), each clip placed via its dst_rect Layout (ADR-0024).
+//   - issue 0017/0018: Effect Track spans re-process the composite or a single
+//     track. Every frame is synthesised into a FramePlan and executed through
+//     the Project Resolution FBO (ADR-0016) — single-track included — so Preview
+//     and Export composite identically.
 //
 // Like VideoTrackSource, the pull methods BLOCK (they drive the codec) and must be
 // called on a timeline worker thread, never the UI thread.
@@ -53,6 +57,20 @@ struct EffectSpan {
     std::string    target_track_id;
 };
 
+// A boundary Transition between two adjacent clips on one track (ADR-0029).
+// `track_id` selects the track (normalised like clips); `after_clip_index` is
+// the OUTGOING clip's index within that track's clips ordered by
+// timeline_start; the incoming clip is the next one. `duration` (D) is the full
+// window width centred on the boundary; `kind` selects the blend. The Editor
+// validates these against the clips before set_transitions(); the Compositor
+// resolves track_id to a track index and feeds the host-tested synthesis core.
+struct Transition {
+    std::string    track_id;
+    std::size_t    after_clip_index = 0;
+    TransitionKind kind = TransitionKind::kDissolve;
+    ClockTime      duration{0};
+};
+
 class Compositor {
 public:
     explicit Compositor(std::string name);
@@ -85,12 +103,29 @@ public:
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.
     void set_effect_spans(std::vector<EffectSpan> spans);
+
+    // Boundary Transitions (ADR-0029). Blended into the per-track contribution
+    // at composite time: inside a transition window the track renders its live
+    // clip plus the frozen boundary frame of its neighbour, cross-faded by the
+    // kind + a scalar progress. Empty = no transitions. Call before open();
+    // safe to mirror onto the export Compositor for Preview/Export parity.
+    void set_transitions(std::vector<Transition> transitions);
+
     void set_shared_egl_context(void* display, void* share_context,
                                 void* config) noexcept;
 
     // --- lifecycle ---------------------------------------------------------
     Result<void> open();
     void         close();
+
+    // Pre-decode every Transition's static boundary frames into Compositor-owned
+    // textures (ADR-0029), so the realtime composite (play / seek / step / the
+    // export loop) only ever READS them and never decodes — no stall, ever.
+    // One-time, blocking, NON-realtime: call after open() and before the first
+    // composite (preview: folded into start_pumps; export: before the loop).
+    // Requires the shared EGL context to be set. Safe to call more than once
+    // (idempotent per boundary frame).
+    void prewarm_transitions();
 
     // --- by-time pull tree (ADR-0003) --------------------------------------
     // Synchronous pull (export / future lockstep, and the building block the

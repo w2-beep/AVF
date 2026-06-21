@@ -1,0 +1,302 @@
+#include "avf/core/render_plan_synth.h"
+
+#include <gtest/gtest.h>
+
+#include "avf/core/clock_time.h"
+#include "avf/core/placed_clip_map.h"
+#include "avf/core/project_resolution.h"
+
+using namespace avf;
+
+namespace {
+
+constexpr int64_t kSec = 1'000'000'000LL;
+
+ClockTime ns(int64_t v) { return ClockTime(v); }
+
+// A clip placed at [start, start+dur) on the timeline at unity Speed (so the
+// timeline extent equals the source trim). `source_in` is irrelevant to the
+// synthesis gates; only the placement window matters for `contains`.
+SynthClip clip_at(int64_t start_ns, int64_t dur_ns, float opacity = 1.0f) {
+    SynthClip c;
+    c.placed  = PlacedClipMap(ns(0), ns(dur_ns), /*speed=*/1.0, ns(start_ns));
+    c.opacity = opacity;
+    return c;
+}
+
+SynthTrack track(std::string id, std::vector<SynthClip> clips,
+                 bool sample_black = false) {
+    SynthTrack t;
+    t.id           = std::move(id);
+    t.clips        = std::move(clips);
+    t.sample_black = sample_black;
+    return t;
+}
+
+// Most tests have no Transitions; this wrapper keeps their calls terse.
+RenderPlanPick synth(ClockTime t, const std::vector<SynthTrack>& tracks,
+                     const std::vector<SynthSpan>& spans, int w, int h) {
+    return synthesise_render_plan(t, tracks, spans, /*transitions=*/{}, w, h);
+}
+
+}  // namespace
+
+TEST(RenderPlanSynth, KeptSingleTrackFullScreen) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 1 * kSec)})};
+    auto p = synth(ns(kSec / 2), tracks, {}, 0, 0);
+
+    EXPECT_EQ(p.out_w, kDefaultProjectWidth);
+    EXPECT_EQ(p.out_h, kDefaultProjectHeight);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_EQ(p.tracks[0].track_index, 0);
+    EXPECT_EQ(p.tracks[0].clip_index, 0);
+    EXPECT_FLOAT_EQ(p.tracks[0].opacity, 1.0f);
+    EXPECT_EQ(p.tracks[0].track_fx_span, -1);
+    EXPECT_EQ(p.global_fx_span, -1);
+    ASSERT_EQ(p.gates.size(), 1u);
+    EXPECT_EQ(p.gates[0], PlanGate::kKept);
+}
+
+TEST(RenderPlanSynth, ExplicitProjectResolution) {
+    auto p = synth(ns(0), {}, {}, 1920, 1080);
+    EXPECT_EQ(p.out_w, 1920);
+    EXPECT_EQ(p.out_h, 1080);
+    EXPECT_TRUE(p.tracks.empty());
+    EXPECT_TRUE(p.gates.empty());
+}
+
+TEST(RenderPlanSynth, BlackSampleDroppedEvenWithActiveClip) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 1 * kSec)}, /*sample_black=*/true)};
+    auto p = synth(ns(kSec / 2), tracks, {}, 0, 0);
+    EXPECT_TRUE(p.tracks.empty());
+    ASSERT_EQ(p.gates.size(), 1u);
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedBlack);
+}
+
+TEST(RenderPlanSynth, NoActiveClipInGap) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 1 * kSec)})};
+    auto p = synth(ns(2 * kSec), tracks, {}, 0, 0);  // past end
+    EXPECT_TRUE(p.tracks.empty());
+    ASSERT_EQ(p.gates.size(), 1u);
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedNoClip);
+}
+
+TEST(RenderPlanSynth, ZeroOpacityDropped) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 1 * kSec, /*opacity=*/0.0f)})};
+    auto p = synth(ns(kSec / 2), tracks, {}, 0, 0);
+    EXPECT_TRUE(p.tracks.empty());
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedZeroOpacity);
+}
+
+TEST(RenderPlanSynth, NegativeOpacityClampsToZeroAndDrops) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 1 * kSec, /*opacity=*/-0.5f)})};
+    auto p = synth(ns(kSec / 2), tracks, {}, 0, 0);
+    EXPECT_TRUE(p.tracks.empty());
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedZeroOpacity);
+}
+
+TEST(RenderPlanSynth, HighOpacityClampsToOneAndKeeps) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 1 * kSec, /*opacity=*/2.0f)})};
+    auto p = synth(ns(kSec / 2), tracks, {}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_FLOAT_EQ(p.tracks[0].opacity, 1.0f);
+}
+
+// Gate order is observable: a black sample wins even when grid_t is also in a
+// gap (no active clip).
+TEST(RenderPlanSynth, BlackGateBeatsNoClipGate) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 1 * kSec)}, /*sample_black=*/true)};
+    auto p = synth(ns(5 * kSec), tracks, {}, 0, 0);  // gap + black
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedBlack);
+}
+
+TEST(RenderPlanSynth, MultiTrackKeepsInputOrder) {
+    std::vector<SynthTrack> tracks{
+        track("bottom", {clip_at(0, 2 * kSec)}),
+        track("top", {clip_at(0, 2 * kSec)})};
+    auto p = synth(ns(kSec), tracks, {}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 2u);
+    EXPECT_EQ(p.tracks[0].track_index, 0);
+    EXPECT_EQ(p.tracks[1].track_index, 1);
+}
+
+// A dropped middle track does not shift the kept tracks' track_index.
+TEST(RenderPlanSynth, DroppedTrackPreservesIndices) {
+    std::vector<SynthTrack> tracks{
+        track("a", {clip_at(0, 2 * kSec)}),
+        track("b", {clip_at(0, 2 * kSec)}, /*sample_black=*/true),  // dropped
+        track("c", {clip_at(0, 2 * kSec)})};
+    auto p = synth(ns(kSec), tracks, {}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 2u);
+    EXPECT_EQ(p.tracks[0].track_index, 0);
+    EXPECT_EQ(p.tracks[1].track_index, 2);
+    EXPECT_EQ(p.gates[1], PlanGate::kDroppedBlack);
+}
+
+TEST(RenderPlanSynth, SecondClipBecomesActive) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 1 * kSec), clip_at(1 * kSec, 1 * kSec)})};
+    auto p = synth(ns(kSec + kSec / 2), tracks, {}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_EQ(p.tracks[0].clip_index, 1);
+}
+
+TEST(RenderPlanSynth, TrackScopedSpanMatchesOnlyItsTrack) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 2 * kSec)}),
+        track("B", {clip_at(0, 2 * kSec)})};
+    std::vector<SynthSpan> spans{SynthSpan{ns(0), ns(2 * kSec), "A"}};
+    auto p = synth(ns(kSec), tracks, spans, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 2u);
+    EXPECT_EQ(p.tracks[0].track_fx_span, 0);   // track A
+    EXPECT_EQ(p.tracks[1].track_fx_span, -1);  // track B
+    EXPECT_EQ(p.global_fx_span, -1);
+}
+
+TEST(RenderPlanSynth, GlobalSpanMatchesEmptyTarget) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 2 * kSec)})};
+    std::vector<SynthSpan> spans{SynthSpan{ns(0), ns(2 * kSec), ""}};
+    auto p = synth(ns(kSec), tracks, spans, 0, 0);
+    EXPECT_EQ(p.global_fx_span, 0);
+    EXPECT_EQ(p.tracks[0].track_fx_span, -1);
+}
+
+TEST(RenderPlanSynth, SpanIsHalfOpen) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 4 * kSec)})};
+    std::vector<SynthSpan> spans{SynthSpan{ns(kSec), ns(2 * kSec), ""}};
+
+    // start is inclusive.
+    EXPECT_EQ(synth(ns(kSec), tracks, spans, 0, 0).global_fx_span, 0);
+    // end is exclusive.
+    EXPECT_EQ(synth(ns(2 * kSec), tracks, spans, 0, 0).global_fx_span, -1);
+    // just before end matches.
+    EXPECT_EQ(synth(ns(2 * kSec - 1), tracks, spans, 0, 0).global_fx_span, 0);
+}
+
+TEST(RenderPlanSynth, SpanFirstMatchWins) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 4 * kSec)})};
+    std::vector<SynthSpan> spans{
+        SynthSpan{ns(0), ns(4 * kSec), ""},
+        SynthSpan{ns(0), ns(4 * kSec), ""}};
+    auto p = synth(ns(kSec), tracks, spans, 0, 0);
+    EXPECT_EQ(p.global_fx_span, 0);
+}
+
+TEST(RenderPlanSynth, EmptyTimeline) {
+    auto p = synth(ns(0), {}, {}, 0, 0);
+    EXPECT_TRUE(p.tracks.empty());
+    EXPECT_TRUE(p.gates.empty());
+    EXPECT_EQ(p.global_fx_span, -1);
+    EXPECT_EQ(p.out_w, kDefaultProjectWidth);
+}
+
+// ---- Transitions (ADR-0029) ------------------------------------------------
+
+namespace {
+
+// Two abutting 4s clips on track A; boundary at T0 = 4s. A 2s Dissolve straddles
+// it (window [3s, 5s]).
+std::vector<SynthTrack> two_clip_track() {
+    return {track("A", {clip_at(0, 4 * kSec), clip_at(4 * kSec, 4 * kSec)})};
+}
+SynthTransition dissolve_after0(int64_t dur_ns) {
+    SynthTransition x;
+    x.track_index      = 0;
+    x.after_clip_index = 0;
+    x.duration         = ns(dur_ns);
+    x.kind             = TransitionKind::kDissolve;
+    return x;
+}
+
+}  // namespace
+
+TEST(RenderPlanSynth, NoTransitionWhenWindowNotEntered) {
+    auto tracks = two_clip_track();
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};  // window [3,5]
+    auto p = synthesise_render_plan(ns(kSec), tracks, {}, txns, 0, 0);  // t=1s
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_EQ(p.tracks[0].clip_index, 0);
+    EXPECT_EQ(p.tracks[0].transition_kind, TransitionKind::kNone);
+    EXPECT_EQ(p.tracks[0].partner_clip_index, -1);
+}
+
+TEST(RenderPlanSynth, LeadInHalfOutgoingLiveIncomingFrozenFirst) {
+    auto tracks = two_clip_track();
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};  // window [3,5], T0=4
+    auto p = synthesise_render_plan(ns(3 * kSec + kSec / 2), tracks, {}, txns, 0, 0);  // t=3.5s < T0
+    ASSERT_EQ(p.tracks.size(), 1u);
+    const auto& tp = p.tracks[0];
+    EXPECT_EQ(tp.clip_index, 0);                       // outgoing is LIVE
+    EXPECT_EQ(tp.transition_kind, TransitionKind::kDissolve);
+    EXPECT_EQ(tp.partner_clip_index, 1);               // incoming is frozen
+    EXPECT_EQ(tp.partner_freeze, FreezeEdge::kFirstFrame);
+    EXPECT_FLOAT_EQ(tp.transition_progress, 0.25f);    // (3.5-3)/2
+}
+
+TEST(RenderPlanSynth, LagHalfIncomingLiveOutgoingFrozenLast) {
+    auto tracks = two_clip_track();
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};  // window [3,5], T0=4
+    auto p = synthesise_render_plan(ns(4 * kSec + kSec / 2), tracks, {}, txns, 0, 0);  // t=4.5s >= T0
+    ASSERT_EQ(p.tracks.size(), 1u);
+    const auto& tp = p.tracks[0];
+    EXPECT_EQ(tp.clip_index, 1);                       // incoming is LIVE
+    EXPECT_EQ(tp.partner_clip_index, 0);               // outgoing is frozen
+    EXPECT_EQ(tp.partner_freeze, FreezeEdge::kLastFrame);
+    EXPECT_FLOAT_EQ(tp.transition_progress, 0.75f);    // (4.5-3)/2
+}
+
+TEST(RenderPlanSynth, ProgressIsZeroAtWindowStartHalfAtBoundary) {
+    auto tracks = two_clip_track();
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};  // window [3,5], T0=4
+    EXPECT_FLOAT_EQ(synthesise_render_plan(ns(3 * kSec), tracks, {}, txns, 0, 0)
+                        .tracks[0].transition_progress, 0.0f);
+    EXPECT_FLOAT_EQ(synthesise_render_plan(ns(4 * kSec), tracks, {}, txns, 0, 0)
+                        .tracks[0].transition_progress, 0.5f);
+}
+
+// Exactly at the boundary T0 the lag half owns the frame (incoming live).
+TEST(RenderPlanSynth, BoundaryBelongsToLagHalf) {
+    auto tracks = two_clip_track();
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};
+    auto p = synthesise_render_plan(ns(4 * kSec), tracks, {}, txns, 0, 0);  // t == T0
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_EQ(p.tracks[0].clip_index, 1);
+    EXPECT_EQ(p.tracks[0].partner_freeze, FreezeEdge::kLastFrame);
+}
+
+// A black LIVE sample still drops the whole track during a transition (the gate
+// keys off the live sample, ADR-0029).
+TEST(RenderPlanSynth, BlackLiveSampleDropsTrackInTransition) {
+    auto tracks = two_clip_track();
+    tracks[0].sample_black = true;
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};
+    auto p = synthesise_render_plan(ns(3 * kSec + kSec / 2), tracks, {}, txns, 0, 0);
+    EXPECT_TRUE(p.tracks.empty());
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedBlack);
+}
+
+// A transition referencing the last clip (no incoming) is ignored.
+TEST(RenderPlanSynth, TransitionPastLastClipIgnored) {
+    auto tracks = two_clip_track();
+    SynthTransition x = dissolve_after0(2 * kSec);
+    x.after_clip_index = 1;  // clip 1 has no successor
+    auto p = synthesise_render_plan(ns(4 * kSec + kSec / 2), tracks, {}, {x}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_EQ(p.tracks[0].transition_kind, TransitionKind::kNone);
+}
+
+TEST(RenderPlanSynth, PartnerOpacityClamped) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 4 * kSec, /*opacity=*/0.5f),
+                    clip_at(4 * kSec, 4 * kSec, /*opacity=*/2.0f)})};
+    std::vector<SynthTransition> txns{dissolve_after0(2 * kSec)};
+    auto p = synthesise_render_plan(ns(3 * kSec + kSec / 2), tracks, {}, txns, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_FLOAT_EQ(p.tracks[0].opacity, 0.5f);          // live (outgoing)
+    EXPECT_FLOAT_EQ(p.tracks[0].partner_opacity, 1.0f);  // incoming 2.0 clamped
+}

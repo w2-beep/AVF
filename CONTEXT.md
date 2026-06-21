@@ -94,13 +94,34 @@ rotate / translate / anchor).
 _Avoid_: dst_rect (implementation name), position (overloaded — timeline-time
 is also a "position"), frame, bounding box.
 
+**Transition**:
+A blend between two ADJACENT clips on the SAME track, animated over a window of
+duration D that STRADDLES their shared boundary (D/2 on each side). Adding a
+Transition does NOT move, trim, or ripple any clip — the boundary stays put and
+the track's total length is unchanged. Within the window the track has two
+contributing pictures, but only ONE is live at a time: in the lead-in half the
+outgoing clip plays its real frames while the incoming clip is pinned to its
+FIRST frame (frozen); in the lag half the incoming clip plays its real frames
+while the outgoing clip is pinned to its LAST frame (frozen). The Transition's
+rule (e.g. a dissolve or wipe) animates from 0 to 1 across the whole window.
+Because each clip's real content only ever plays on its own side of the boundary,
+audio simply hard-cuts at the boundary — a Transition is a picture concept and
+does not itself crossfade audio. Distinct from an Effect Track span (re-processes
+already-composited pixels, doesn't blend two source clips) and from Opacity
+(weights one clip against LOWER tracks, not its own track neighbour).
+_Avoid_: crossfade / dissolve / wipe (those name one KIND of Transition, not the
+concept), overlap (the clips do NOT overlap in placement — the window borrows a
+frozen boundary frame instead), cut (a Transition of duration 0 is just an
+ordinary clip boundary, not a Transition).
+
 **Project Resolution**:
 The fixed pixel dimensions of the timeline's output canvas, independent of any
 source's dimensions. Both Preview and Export render to this size; Export's
 encoder may then resample to a different file resolution, but Layouts and Effect
 geometry are always evaluated at Project Resolution — so Preview and Export are
-frame-identical regardless of encoder resolution. Defaults to the first added
-clip's source dimensions when not set explicitly.
+frame-identical regardless of encoder resolution. A project-level property set
+via `Editor::set_project_resolution`; when unset it defaults to a fixed 720×1280
+(portrait, mobile-first), NOT any source's dimensions (ADR-0016).
 _Avoid_: project size, output size (ambiguous — say Project Resolution for the
 canvas, encoder resolution for the export file size), canvas size.
 

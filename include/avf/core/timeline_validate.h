@@ -44,4 +44,33 @@ struct TimelineValidation {
 [[nodiscard]] TimelineValidation validate_timeline_clips(
     std::vector<TimelineClipSpec> clips);
 
+// One authored Transition, as far as integrity validation is concerned
+// (ADR-0029). A transition straddles the boundary between two adjacent clips on
+// one track: clip `after_clip_index` and the next clip, where the index is into
+// that track's clips ordered by timeline_start (the same order the editor and
+// VideoTrack sequence them). `duration` is D, the full window width centred on
+// the boundary; each half [D/2] reaches into one clip.
+struct TimelineTransitionSpec {
+    std::string track_id;
+    size_t      after_clip_index = 0;
+    ClockTime   duration;        // D > 0
+};
+
+// Validate authored transitions against the clips they straddle (ADR-0029).
+// Assumes `clips` already passed validate_timeline_clips. For every transition:
+//  (1) it must name an in-range boundary on a track with >1 clip (after_clip_index
+//      and the next clip both exist),
+//  (2) the two clips must abut exactly (no gap at the boundary) — a transition
+//      cannot blend across black,
+//  (3) D > 0,
+//  (4) D <= 2*min(durA, durB) — neither half may exceed its clip's length,
+//  (5) at most one transition per boundary,
+//  (6) where two transitions share a middle clip, the head half it lends to its
+//      left transition plus the tail half it lends to its right transition must
+//      not exceed the clip's own timeline duration.
+// Returns the first violation found.
+[[nodiscard]] TimelineValidation validate_timeline_transitions(
+    std::vector<TimelineClipSpec> clips,
+    std::vector<TimelineTransitionSpec> transitions);
+
 }  // namespace avf
