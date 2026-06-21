@@ -1,5 +1,9 @@
 # 0030 — Port fade-through-black to a Transition Definition
 
+Status: FOLDED INTO 0029 — retiring the `TransitionKind` enum deletes the old
+executor path in one slice, so the `fade` definition shipped together with the
+substrate in 0029. Kept for history; nothing to build here.
+
 Type: HITL (on-device parity is eye-verified)
 
 ## What to build

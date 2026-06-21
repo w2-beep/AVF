@@ -86,6 +86,16 @@ public:
     // playing).
     Result<void> advance_to(ClockTime grid_t);
 
+    // SYNCHRONOUS pre-warm on the pump thread: if the decoder is not already
+    // primed for contiguous forward play at `t` (a sparse cache-HIT landing),
+    // force-decode keyframe..t plus a lookahead run so a following play()
+    // streams forward without walking holes — then return. Blocks the caller
+    // until the prime completes (or is a no-op when already primed). Called
+    // from Editor::play() BEFORE the audio clock starts, so video is ready to
+    // stream the instant the clock anchors (no "freeze then catch-up jump").
+    // Must only be called while the pump is paused.
+    void prewarm(ClockTime t);
+
     // --- consumer side (read-only, no decode) ------------------------------
     // The playhead the consumer is at. Drives the pump's decode-ahead bound and
     // ring eviction. Cheap; call every composition tick.

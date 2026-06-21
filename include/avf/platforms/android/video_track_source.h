@@ -127,6 +127,19 @@ public:
     [[nodiscard]] ClockTime duration() const noexcept;
     [[nodiscard]] const std::string& name() const noexcept;
 
+    // True iff the decoder is parked for contiguous forward playback WITHOUT a
+    // reposition decode: the last positioning was a streaming step or a
+    // force/MISS get_frame_at (which leaves the demux parked at the decoded
+    // frontier). A cache-HIT get_frame_at leaves the
+    // surrounding cache sparse (scrub landing points) and clears this — resuming
+    // play from it would walk the holes and jump ahead. This says only "the demux
+    // free-runs forward from the decoded frontier"; WHERE that frontier sits
+    // relative to a resume point is the pump's call (it owns the decoded ring), so
+    // the pump combines this with its ring span via core::forward_resume_ready.
+    // Lock-free snapshot; call from the worker thread that drives
+    // get_frame_at/advance_next.
+    [[nodiscard]] bool is_forward_primed() const noexcept;
+
     // Returns true iff every cached lease in this source's GL pool has
     // use_count <= 1, i.e. nothing OUTSIDE this source still references one
     // of its textures. VideoTrack uses this as a GC predicate to decide

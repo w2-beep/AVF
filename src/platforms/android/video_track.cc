@@ -14,6 +14,7 @@
 
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/playback_clock.h"
 #include "avf/core/scrub_fill_plan.h"
 #include "avf/platforms/android/scrub_cache.h"
 
@@ -871,6 +872,23 @@ Result<void> VideoTrack::step_backward(CachedFrame& out) {
     I.active_ci   = prev;
     I.gap_next_ci = -1;
     return ok();
+}
+
+bool VideoTrack::forward_resume_ready_at(ClockTime timeline_time,
+                                         int64_t ring_min_ns, int64_t ring_max_ns,
+                                         int64_t tolerance_ns) const {
+    auto& I = *impl_;
+    const int ci = I.find_clip_at(timeline_time);
+    if (ci < 0) return true;  // gap: black needs no decode, always ready
+    // Only the clip currently mounted as active_src can be primed; a play resume
+    // that crosses into a different clip must (re)activate + decode anyway.
+    if (I.active_ci != ci || !I.active_src) return false;
+    // The ring is timeline-stamped, as is timeline_time — compare directly. The
+    // source only reports whether its demux free-runs forward; the ring decides
+    // coverage (core::forward_resume_ready).
+    const int64_t tn = timeline_time.is_valid() ? timeline_time.nanoseconds() : 0;
+    return forward_resume_ready(I.active_src->is_forward_primed(), ring_min_ns,
+                                ring_max_ns, tn, tolerance_ns);
 }
 
 ClockTime VideoTrack::duration() const noexcept {

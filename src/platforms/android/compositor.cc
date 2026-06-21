@@ -282,33 +282,20 @@ public:
         return dst;
     }
 
-    // Cross-dissolve a clip pair into the dedicated transition target over
-    // transparent black, kept as three steps so the executor can run each
-    // clip's effect chain in between (ADR-0029). Usage, [outgoing, incoming]:
-    //   transition_begin();
-    //   <run outgoing effects>;  transition_blit(outgoing, op_out, layout);
-    //   <run incoming effects>;  transition_resume();
-    //                            transition_blit(incoming, op_in * p, layout);
-    //   uint32_t mixed = transition_end();
-    // The outgoing clip is the full opaque base; the incoming is blended "over"
-    // at weight (op_in * p), so for fully-opaque clips the result is
-    // out*(1-p) + in*p — a true dissolve — with alpha 1 so it composites onto
-    // the canvas as one opaque picture. Interleaving the blits with the effect
-    // passes matters: apply_effect ping-pongs effect_tex_, so the outgoing
-    // result must be consumed (blitted) BEFORE the incoming effect chain runs,
-    // or the two would alias. Each clip keeps its own aspect-fitted layout.
+    // Two-sampler Transition substrate (ADR-0030, gl-transitions model). Each
+    // side is rendered to its OWN canvas texture — `from` = outgoing, `to` =
+    // incoming — premultiplied over transparent black with that side's effects
+    // and aspect-fit baked in; run_transition then combines them through the
+    // Definition's two-sampler shader. Because each side has a distinct target,
+    // the two effect chains never alias the effect_tex_ ping-pong, so no
+    // interleave dance is needed. Isolation over transparent black also keeps
+    // lower tracks out of the mix; the combined result composites at opacity 1.
     //
-    // Isolation over black (a separate target) is also required: a naive blit
-    // straight into the shared accumulator would leak the lower tracks into the
-    // mix (the second "over" would see the first blit AND whatever was beneath).
-    bool transition_begin() {
-        if (!ensure_transition_target()) return false;
-        glBindFramebuffer(GL_FRAMEBUFFER, trans_fbo_);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, trans_tex_, 0);
-        glViewport(0, 0, out_w_, out_h_);
-        // Transparent black base so the premultiplied "over" blends compose a
-        // clean weighted sum (alpha accumulates to 1 for opaque clips).
+    // begin_transition_side binds + clears the chosen side; resume_transition_
+    // side rebinds it after an effect pass bounced the FB binding to 0.
+    bool begin_transition_side(bool to) {
+        if (!ensure_transition_sides()) return false;
+        bind_side_(to);
         glDisable(GL_BLEND);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -316,54 +303,55 @@ public:
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         return true;
     }
-    // Re-bind the transition target after an effect pass bounced the FB
-    // binding (apply_effect leaves FBO 0); does NOT clear.
-    void transition_resume() {
+    void resume_transition_side(bool to) {
+        bind_side_(to);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
+
+    // Combine the two side textures through `def`'s two-sampler program into the
+    // dedicated transition target (trans_tex_), driven by `progress` ∈ [0,1] and
+    // the instance's params (falling back to the Definition's defaults). The
+    // shader writes every pixel, so blending is off. Returns the mixed texture,
+    // or 0 on failure (the caller degrades to a hard cut, never a stall).
+    uint32_t run_transition(const GLTransition& def, float progress,
+                            const std::map<std::string, ParamValue>& params) {
+        if (!ensure_transition_target()) return 0;
+        TransProg* tp = get_transition_prog(def);
+        if (!tp || !tp->program) return 0;
+
         glBindFramebuffer(GL_FRAMEBUFFER, trans_fbo_);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, trans_tex_, 0);
         glViewport(0, 0, out_w_, out_h_);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    }
-    // Blit one clip into the transition target at `weight` (opacity<=0 is a
-    // no-op, so p==0 / p==1 naturally drop a side). Mirrors blit_2d_to_rect.
-    void transition_blit(uint32_t tex, float weight, float x, float y,
-                         float w, float h, int sw, int sh) {
-        blit_2d_to_rect(tex, weight, x, y, w, h, sw, sh);
-    }
-    // Like transition_blit, but reveal only a fraction of the canvas through a
-    // scissor box that grows with progress p — the hard-edged Wipe kinds
-    // (ADR-0029). The outgoing clip is expected to have been drawn as the full
-    // base first; this draws the incoming inside the revealed region only, so
-    // the wipe line marches across exposing the incoming over the outgoing. The
-    // reveal direction is chosen by `kind` (GL window coords have y up, so the
-    // "down" wipe reveals from the high-y top edge):
-    //   kWipeRight: left→right   kWipeLeft: right→left
-    //   kWipeUp:    bottom→top    kWipeDown: top→bottom
-    void transition_blit_wiped(uint32_t tex, float weight, float x, float y,
-                               float w, float h, int sw, int sh,
-                               TransitionKind kind, float p) {
-        if (p <= 0.0f) return;  // nothing revealed yet
-        int rx = 0, ry = 0, rw = out_w_, rh = out_h_;
-        const int pw = static_cast<int>(p * out_w_ + 0.5f);
-        const int ph = static_cast<int>(p * out_h_ + 0.5f);
-        switch (kind) {
-            case TransitionKind::kWipeRight: rx = 0;            rw = pw; break;
-            case TransitionKind::kWipeLeft:  rx = out_w_ - pw;  rw = pw; break;
-            case TransitionKind::kWipeUp:    ry = 0;            rh = ph; break;
-            case TransitionKind::kWipeDown:  ry = out_h_ - ph;  rh = ph; break;
-            default: break;  // not a wipe — fall back to full canvas
+        glDisable(GL_BLEND);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glUseProgram(tp->program);
+        for (std::size_t i = 0; i < def.params.size(); ++i) {
+            const GLint loc = (i < tp->param_locations.size())
+                                  ? tp->param_locations[i] : -1;
+            if (loc < 0) continue;
+            const auto it = params.find(def.params[i].name);
+            const ParamValue& pv = (it != params.end())
+                                       ? it->second
+                                       : def.params[i].default_value;
+            gl_set_uniform(loc, pv);
         }
-        if (rw <= 0 || rh <= 0) return;
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(rx, ry, rw, rh);
-        blit_2d_to_rect(tex, weight, x, y, w, h, sw, sh);
-        glDisable(GL_SCISSOR_TEST);
-    }
-    uint32_t transition_end() {
+        if (tp->u_progress >= 0) glUniform1f(tp->u_progress, progress);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, from_tex_);
+        glUniform1i(tp->u_from, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, to_tex_);
+        glUniform1i(tp->u_to, 1);
+        quad_.draw(tp->a_pos, tp->a_uv);
+        glActiveTexture(GL_TEXTURE0);
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDisable(GL_BLEND);
+        glFlush();
         return trans_tex_;
     }
 
@@ -422,6 +410,10 @@ public:
             if (kv.second.program) glDeleteProgram(kv.second.program);
         }
         effect_progs_.clear();
+        for (auto& kv : trans_progs_) {
+            if (kv.second.program) glDeleteProgram(kv.second.program);
+        }
+        trans_progs_.clear();
         if (effect_fbo_) glDeleteFramebuffers(1, &effect_fbo_);
         if (effect_tex_[0]) glDeleteTextures(1, &effect_tex_[0]);
         if (effect_tex_[1]) glDeleteTextures(1, &effect_tex_[1]);
@@ -429,6 +421,10 @@ public:
         if (trans_fbo_) glDeleteFramebuffers(1, &trans_fbo_);
         if (trans_tex_) glDeleteTextures(1, &trans_tex_);
         trans_fbo_ = trans_tex_ = 0;
+        if (side_fbo_) glDeleteFramebuffers(1, &side_fbo_);
+        if (from_tex_) glDeleteTextures(1, &from_tex_);
+        if (to_tex_)   glDeleteTextures(1, &to_tex_);
+        side_fbo_ = from_tex_ = to_tex_ = 0;
         if (!owned_copies_.empty()) {
             glDeleteTextures(static_cast<GLsizei>(owned_copies_.size()),
                              owned_copies_.data());
@@ -473,6 +469,38 @@ private:
         return &effect_progs_.emplace(def.name, std::move(ep)).first->second;
     }
 
+    // One linked program per built-in Transition name (lazy, cached), mirroring
+    // EffectProg but with TWO samplers (u_from/u_to) + the scalar u_progress.
+    // param_locations is parallel to GLTransition::params (ADR-0030).
+    struct TransProg {
+        GLuint              program    = 0;
+        GLint               u_from     = -1;
+        GLint               u_to       = -1;
+        GLint               u_progress = -1;
+        GLint               a_pos      = -1;
+        GLint               a_uv       = -1;
+        std::vector<GLint>  param_locations;
+    };
+
+    TransProg* get_transition_prog(const GLTransition& def) {
+        auto it = trans_progs_.find(def.name);
+        if (it != trans_progs_.end()) return &it->second;
+        GLuint prog = gl_build_program(kCompVertexShader, def.fragment_shader);
+        if (!prog) return nullptr;
+        TransProg tp;
+        tp.program    = prog;
+        tp.u_from     = glGetUniformLocation(prog, "u_from");
+        tp.u_to       = glGetUniformLocation(prog, "u_to");
+        tp.u_progress = glGetUniformLocation(prog, "u_progress");
+        tp.a_pos      = glGetAttribLocation(prog, "a_pos");
+        tp.a_uv       = glGetAttribLocation(prog, "a_uv");
+        tp.param_locations.reserve(def.params.size());
+        for (const auto& d : def.params) {
+            tp.param_locations.push_back(glGetUniformLocation(prog, d.name));
+        }
+        return &trans_progs_.emplace(def.name, std::move(tp)).first->second;
+    }
+
     // Lazily create the two ping-pong effect textures + FBO, each sized to the
     // composite output (out_w_ × out_h_, fixed at init()). Two textures let a
     // chain of effects feed each other without a read/write feedback alias.
@@ -515,11 +543,43 @@ private:
         return trans_fbo_ != 0 && trans_tex_ != 0;
     }
 
+    // Lazily create the two transition side targets (from = outgoing, to =
+    // incoming), each canvas-sized and owned here, reused across frames. Distinct
+    // from the effect ping-pong and the transition output so nothing aliases.
+    bool ensure_transition_sides() {
+        if (side_fbo_ && from_tex_ && to_tex_) return true;
+        GLuint* texs[2] = {&from_tex_, &to_tex_};
+        for (auto* t : texs) {
+            if (*t) continue;
+            glGenTextures(1, t);
+            glBindTexture(GL_TEXTURE_2D, *t);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        if (!side_fbo_) glGenFramebuffers(1, &side_fbo_);
+        return side_fbo_ != 0 && from_tex_ != 0 && to_tex_ != 0;
+    }
+    void bind_side_(bool to) {
+        glBindFramebuffer(GL_FRAMEBUFFER, side_fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, to ? to_tex_ : from_tex_, 0);
+        glViewport(0, 0, out_w_, out_h_);
+    }
+
     std::unordered_map<std::string, EffectProg> effect_progs_;
+    std::unordered_map<std::string, TransProg>  trans_progs_;
     GLuint     effect_fbo_ = 0;
     GLuint     effect_tex_[2] = {0, 0};
     GLuint     trans_fbo_ = 0;
     GLuint     trans_tex_ = 0;
+    GLuint     from_tex_  = 0;
+    GLuint     to_tex_    = 0;
+    GLuint     side_fbo_  = 0;
     // Owned snapshots of static Transition boundary frames (ADR-0029), plus the
     // FBO used to render the copies. Freed at teardown.
     GLuint              copy_fbo_ = 0;
@@ -655,6 +715,10 @@ struct Compositor::Impl {
     // around where the user actually stopped (60s).
     int64_t  playhead_tl_ns           = 0;
 
+    // [DEBUG-stutter] transient: after play/resume, trace a small number of
+    // per-track samples so seek->play can be compared with pause->play.
+    int      debug_sample_n            = 0;
+
     // Global Effect Track spans (issue 0017). Applied to the composited frame
     // while timeline-time is inside a span.
     std::vector<EffectSpan>         effect_spans;
@@ -774,7 +838,6 @@ struct Compositor::Impl {
             s.track_index      = ti;
             s.after_clip_index = static_cast<int>(t.after_clip_index);
             s.duration         = t.duration;
-            s.kind             = t.kind;
             resolved.push_back(s);
         }
         std::vector<int> clip_counts(tracks.size());
@@ -874,8 +937,14 @@ struct Compositor::Impl {
         // Transitions (ADR-0029): resolve each authored track_id to its z-order
         // index, then hand the core neutral SynthTransitions. after_clip_index
         // is per-track (clips sorted by timeline_start), matching pt.clips.
-        std::vector<SynthTransition> synth_transitions;
+        // `synth_transitions` is the FILTERED list handed to the core; the core
+        // returns transition_index into THIS vector. `synth_src` is parallel and
+        // holds the originating Transition so the hydration can resolve its name
+        // + params by that index (the core stays identity-agnostic, ADR-0030).
+        std::vector<SynthTransition>   synth_transitions;
+        std::vector<const Transition*> synth_src;
         synth_transitions.reserve(transitions.size());
+        synth_src.reserve(transitions.size());
         for (const auto& t : transitions) {
             const std::string tid = normalize_track_id(t.track_id);
             int ti = -1;
@@ -887,8 +956,8 @@ struct Compositor::Impl {
             st.track_index      = ti;
             st.after_clip_index = static_cast<int>(t.after_clip_index);
             st.duration         = t.duration;
-            st.kind             = t.kind;
             synth_transitions.push_back(st);
+            synth_src.push_back(&t);
         }
 
         const RenderPlanPick pick = synthesise_render_plan(
@@ -954,7 +1023,7 @@ struct Compositor::Impl {
             // dissolve. If the frozen frame can't be decoded, fall through to
             // the plain single-clip path (a hard cut at the boundary).
             bool as_transition = false;
-            if (tp.transition_kind != TransitionKind::kNone &&
+            if (tp.transition_index >= 0 &&
                 tp.partner_clip_index >= 0) {
                 CachedFrame frozen;
                 const bool first =
@@ -974,7 +1043,10 @@ struct Compositor::Impl {
                         tr.clips.push_back(std::move(frozen_item));  // outgoing
                         tr.clips.push_back(std::move(live_item));    // incoming
                     }
-                    tr.transition          = tp.transition_kind;
+                    tr.in_transition       = true;
+                    tr.transition          =
+                        synth_src[static_cast<std::size_t>(tp.transition_index)]
+                            ->transition;
                     tr.transition_progress = tp.transition_progress;
                     as_transition = true;
                 }
@@ -999,6 +1071,15 @@ struct Compositor::Impl {
     const GLEffect* find_effect_def(const std::string& name) const noexcept {
         for (const auto& be : builtin_effects()) {
             if (be.name == name) return &be;
+        }
+        return nullptr;
+    }
+
+    // Find a built-in Transition Definition by name; nullptr if unknown
+    // (ADR-0030). The executor degrades an unknown name to a hard cut.
+    const GLTransition* find_transition_def(const std::string& name) const noexcept {
+        for (const auto& td : builtin_transitions()) {
+            if (td.name == name) return &td;
         }
         return nullptr;
     }
@@ -1054,21 +1135,31 @@ struct Compositor::Impl {
         for (const auto& tr : plan.tracks) {
             if (tr.clips.empty()) continue;
 
-            // Transition (ADR-0029): two clips ([outgoing, incoming]) blended
-            // by kind + progress into the dedicated transition target over
-            // black, then composited as one opaque picture (clip opacities are
-            // applied inside the dissolve, so it composites at opacity 1).
-            if (tr.transition != TransitionKind::kNone && tr.clips.size() == 2) {
+            // Transition (ADR-0029/0030): two clips ([outgoing, incoming]),
+            // each rendered to its own canvas texture (effects + aspect-fit
+            // baked in), then combined through the named Transition Definition's
+            // two-sampler shader into the dedicated transition target, composited
+            // as one opaque picture (clip opacities fold into the sides).
+            if (tr.in_transition && tr.clips.size() == 2) {
                 CachedFrame fa = tr.clips[0].source;  // outgoing
                 CachedFrame fb = tr.clips[1].source;  // incoming
                 if (fa.texture == 0 && fb.texture == 0) continue;
 
-                // Degenerate: only one side decoded — draw it straight (a hard
-                // cut) rather than dropping the track. Run its effects first.
-                if (fa.texture == 0 || fb.texture == 0) {
-                    const bool a_ok = (fa.texture != 0);
-                    const ClipRenderItem& only = a_ok ? tr.clips[0] : tr.clips[1];
-                    CachedFrame& f = a_ok ? fa : fb;
+                float p = tr.transition_progress;
+                if (p < 0.0f) p = 0.0f;
+                if (p > 1.0f) p = 1.0f;
+
+                const GLTransition* def = find_transition_def(tr.transition.name);
+
+                // Degenerate: only one side decoded, or an unknown Definition
+                // name — draw the side that should be LIVE at p (lead-in shows
+                // the outgoing, lag the incoming) as a hard cut, never a stall.
+                if (fa.texture == 0 || fb.texture == 0 || !def) {
+                    const bool use_a = (fb.texture == 0) ||
+                                       (fa.texture != 0 && p < 0.5f);
+                    const ClipRenderItem& only = use_a ? tr.clips[0] : tr.clips[1];
+                    CachedFrame& f = use_a ? fa : fb;
+                    if (f.texture == 0) continue;
                     run_effect_chain(f, only.effects);
                     fbo->bind_for_blend();
                     fbo->blit_2d_to_rect(f.texture, only.opacity,
@@ -1079,75 +1170,40 @@ struct Compositor::Impl {
                     continue;
                 }
 
-                float p = tr.transition_progress;
-                if (p < 0.0f) p = 0.0f;
-                if (p > 1.0f) p = 1.0f;
                 const DstRect& la = tr.clips[0].layout;
                 const DstRect& lb = tr.clips[1].layout;
 
-                // Per-kind mix recipe over the transparent-black target. Every
-                // kind derives from the SAME scalar progress p (ADR-0029), so
-                // the core stays kind-agnostic and this switch is the ONLY place
-                // a transition kind needs executor code:
-                //   - Dissolve:          incoming blended "over" at weight p.
-                //   - FadeThroughBlack:  each side weighted so both vanish at
-                //     p=0.5 (out 1→0 over [0,0.5], in 0→1 over [0.5,1]).
-                //   - Wipe*:             incoming drawn opaque but scissored to
-                //     a region that grows with p; outgoing stays the full base.
-                const float op_a = tr.clips[0].opacity;
-                const float op_b = tr.clips[1].opacity;
-                float w_out = op_a;
-                float w_in  = op_b * p;  // Dissolve (default)
-                bool  wipe  = false;
-                switch (tr.transition) {
-                    case TransitionKind::kFadeThroughBlack:
-                        w_out = op_a * std::max(0.0f, 1.0f - 2.0f * p);
-                        w_in  = op_b * std::max(0.0f, 2.0f * p - 1.0f);
-                        break;
-                    case TransitionKind::kWipeRight:
-                    case TransitionKind::kWipeLeft:
-                    case TransitionKind::kWipeDown:
-                    case TransitionKind::kWipeUp:
-                        w_in = op_b;  // full opacity; the reveal is via scissor
-                        wipe = true;
-                        break;
-                    case TransitionKind::kDissolve:
-                    default:
-                        break;  // w_out / w_in already set for the dissolve
-                }
-
-                // Interleave effects with blits so the outgoing result is
-                // consumed before the incoming effect chain reuses effect_tex_.
-                if (fbo->transition_begin()) {
+                // Render outgoing → from-texture, incoming → to-texture. Each
+                // side has its OWN target, so the two effect chains never alias
+                // the effect_tex_ ping-pong.
+                if (fbo->begin_transition_side(/*to=*/false)) {
                     run_effect_chain(fa, tr.clips[0].effects);
-                    fbo->transition_resume();
-                    fbo->transition_blit(fa.texture, w_out,
+                    fbo->resume_transition_side(/*to=*/false);
+                    fbo->blit_2d_to_rect(fa.texture, tr.clips[0].opacity,
                                          la.x, la.y, la.w, la.h,
                                          fa.width, fa.height);
-                    run_effect_chain(fb, tr.clips[1].effects);
-                    fbo->transition_resume();
-                    if (wipe) {
-                        fbo->transition_blit_wiped(fb.texture, w_in,
-                                                   lb.x, lb.y, lb.w, lb.h,
-                                                   fb.width, fb.height,
-                                                   tr.transition, p);
-                    } else {
-                        fbo->transition_blit(fb.texture, w_in,
-                                             lb.x, lb.y, lb.w, lb.h,
-                                             fb.width, fb.height);
-                    }
-                    const uint32_t mixed = fbo->transition_end();
 
-                    CachedFrame mf;
-                    mf.texture = mixed;
-                    mf.width   = fbo->output_width();
-                    mf.height  = fbo->output_height();
-                    mf.black   = false;
-                    // track_fx (ADR-0010) on the unified, post-dissolve output.
-                    run_effect_chain(mf, tr.track_fx);
-                    fbo->bind_for_blend();
-                    fbo->blit_2d(mf.texture, 1.0f);
-                    any_drawn = true;
+                    fbo->begin_transition_side(/*to=*/true);
+                    run_effect_chain(fb, tr.clips[1].effects);
+                    fbo->resume_transition_side(/*to=*/true);
+                    fbo->blit_2d_to_rect(fb.texture, tr.clips[1].opacity,
+                                         lb.x, lb.y, lb.w, lb.h,
+                                         fb.width, fb.height);
+
+                    const uint32_t mixed =
+                        fbo->run_transition(*def, p, tr.transition.params);
+                    if (mixed != 0) {
+                        CachedFrame mf;
+                        mf.texture = mixed;
+                        mf.width   = fbo->output_width();
+                        mf.height  = fbo->output_height();
+                        mf.black   = false;
+                        // track_fx (ADR-0010) on the unified, combined output.
+                        run_effect_chain(mf, tr.track_fx);
+                        fbo->bind_for_blend();
+                        fbo->blit_2d(mf.texture, 1.0f);
+                        any_drawn = true;
+                    }
                 }
                 continue;
             }
@@ -1630,7 +1686,14 @@ void Compositor::play() {
     for (auto& t : impl_->tracks) {
         if (t.pump) t.pump->set_scrub_fill_active(false);
     }
+    impl_->debug_sample_n = 30;
     for (auto& t : impl_->tracks) if (t.pump) t.pump->play();
+}
+
+void Compositor::prewarm(ClockTime t) {
+    for (auto& pt : impl_->tracks) {
+        if (pt.pump) pt.pump->prewarm(t);
+    }
 }
 
 void Compositor::pause() {
@@ -1761,6 +1824,7 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     // frame is sitting in the ring. EOS is not an underrun → treat it as exact.
     constexpr int64_t kExactToleranceNs = 200'000'000LL;
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+    const bool debug_sample = impl_->debug_sample_n > 0;
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         auto& pt = impl_->tracks[i];
         CachedFrame f;
@@ -1825,6 +1889,24 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
             }
         }
 
+        if (debug_sample) {
+            const char* names[] = {"none", "exact", "proxy", "hold-last",
+                                   "cold-accept", "black"};
+            const int path_idx = static_cast<int>(path);
+            const double pump_pts_ms =
+                got && f.pts.is_valid() ? f.pts.nanoseconds() / 1e6 : -1.0;
+            const double out_pts_ms =
+                frames[i].pts.is_valid() ? frames[i].pts.nanoseconds() / 1e6 : -1.0;
+            const double diff_ms = (diff == INT64_MAX) ? -1.0 : diff / 1e6;
+            AVF_INFO(TAG,
+                     "[DEBUG-stutter] sample track[%zu/%s] t=%.1fms "
+                     "path=%s got=%d bracketed=%d exact_close=%d "
+                     "pump_pts=%.1fms out_pts=%.1fms diff=%.1fms",
+                     i, pt.id.c_str(), tn / 1e6, names[path_idx], got ? 1 : 0,
+                     bracketed ? 1 : 0, exact_close ? 1 : 0, pump_pts_ms,
+                     out_pts_ms, diff_ms);
+        }
+
         if (path != pt.last_sample_path) {
             const char* names[] = {"none", "exact", "proxy", "hold-last",
                                    "cold-accept", "black"};
@@ -1845,6 +1927,7 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
 
         if (!pt.pump->reached_eos()) all_eos = false;
     }
+    if (debug_sample) --impl_->debug_sample_n;
 
     // ADR-0016: preview composition tick goes through the same synth+exec.
     // The pump/scrub/hold-last fallback above produces the per-track frame

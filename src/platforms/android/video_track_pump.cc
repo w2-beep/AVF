@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "avf/core/decode_ahead_ring.h"
 #include "avf/core/logger.h"
+#include "avf/core/playback_clock.h"
 
 namespace avf {
 namespace android {
@@ -32,6 +35,17 @@ constexpr int64_t kAheadNs        = 500'000'000LL;  // 预读 500ms timeline
 constexpr size_t  kRingMaxFrames  = 24;             // 内存上限（纹理数）
 // 保持一小段历史在播放头之后，以便在composition tick有小幅度后退时，仍然命中缓存的帧而不是冷样本。
 constexpr int64_t kEvictMarginNs  = 120'000'000LL;  // 120ms
+
+// 暂停态预解码暖机（ADR-0013 收敛的后续）。拖动松手时落点常是 cache-HIT：只返回那一帧、
+// 周围是稀疏的拖动落点，解码器没有为连续前向播放就位。若直接 play，advance_next 的 lookup_after
+// 会沿稀疏缓存跳到很远的已缓存帧才真正解码，表现为 seek→play 顿/转场闪。暖机在“暂停且空闲”时
+// 对播放头做一次 force_decode（= MISS 路径：解出 keyframe..T + 16 帧 lookahead、demux 停在其后），
+// 让随后的 play 直接合成预解帧、连续续流——正是 MISS 落点本就有的丝滑路径，只是提前到空闲里做。
+// forward_ready()（pump）合并 source 的 forward-primed 与 ring 跨度，按
+// core::forward_resume_ready 判定是否已就位（MISS 落点、播放中暂停含预读超前都算就位
+// → 跳过暖机，不重复解码、不丢已缓冲帧）。
+constexpr int64_t kWarmTolNs      = 100'000'000LL;  // 100ms：游标贴近播放头即视为已就位
+constexpr int     kWarmDebounceMs = 120;            // 松手静默窗：抖动期内不暖机，且不挡新 seek
 
 // 预读门控/驱逐/选帧的纯策略（core/decode_ahead_ring，host 可测）。
 constexpr DecodeAheadPolicy kRingPolicy{kAheadNs, kRingMaxFrames, kEvictMarginNs};
@@ -76,6 +90,24 @@ struct VideoTrackPump::Impl {
     // stale floor), do_advance forces an exact decode to break the freeze.
     int64_t                 last_adv_floor_ns = INT64_MIN;
 
+    // --- paused pre-warm (see kWarmTolNs) ----------------------------------
+    // Playhead the idle warm has already ensured the decoder is primed at
+    // (INT64_MIN = none). Reset on every do_seek (a new reposition unprimes the
+    // forward run). Guarded by cmd_mu.
+    int64_t                 warm_done_ns_ = INT64_MIN;
+    // Set by play(); consumed on the first decode tick to run a resume warm if
+    // the user pressed play before the idle warm fired. Guarded by cmd_mu.
+    bool                    resume_check_pending_ = false;
+
+    // --- synchronous pre-warm (prewarm(), called from Editor::play()) -------
+    // prewarm() posts a command here and blocks on warm_cmd_cv_ until the pump
+    // thread primes the decoder for forward play at warm_cmd_target_ (or no-ops
+    // if already primed). Mirrors the advance_to() handshake. Guarded by cmd_mu.
+    bool                    warm_cmd_pending_ = false;
+    ClockTime               warm_cmd_target_{0};
+    bool                    warm_cmd_done_    = false;
+    std::condition_variable warm_cmd_cv_;
+
     // open() handshake
     bool      open_done_ = false;
     bool      open_ok_   = false;
@@ -89,19 +121,63 @@ struct VideoTrackPump::Impl {
     std::atomic<bool>    eos{false};
     ClockTime            duration{kClockTimeNone};
 
-    // Snapshot the ring's size and farthest (max) pts under ring_mu (caller must
-    // NOT hold ring_mu). Drives the decode gate: `size` vs the memory ceiling and
-    // `max_ns` vs the timeline-depth target. max_ns = INT64_MIN if the ring holds
-    // no valid-pts frame.
-    void ring_stats(size_t& size, int64_t& max_ns) {
+    // Snapshot the ring's size and pts span under ring_mu (caller must NOT hold
+    // ring_mu). Drives the decode gate: `size` vs the memory ceiling and `max_ns`
+    // vs the timeline-depth target. min/max are INT64_MIN if the ring holds no
+    // valid-pts frame.
+    void ring_stats(size_t& size, int64_t& min_ns, int64_t& max_ns) {
         std::lock_guard<std::mutex> lk(ring_mu);
         size = ring.size();
+        min_ns = INT64_MIN;
         max_ns = INT64_MIN;
         for (const auto& e : ring) {
             if (!e.pts.is_valid()) continue;
             const int64_t p = e.pts.nanoseconds();
+            if (min_ns == INT64_MIN || p < min_ns) min_ns = p;
             if (p > max_ns) max_ns = p;
         }
+    }
+
+    // Span [min,max] of valid-pts frames resident in the ring (INT64_MIN if none).
+    void ring_span(int64_t& min_ns, int64_t& max_ns) {
+        std::lock_guard<std::mutex> lk(ring_mu);
+        min_ns = INT64_MIN;
+        max_ns = INT64_MIN;
+        for (const auto& e : ring) {
+            if (!e.pts.is_valid()) continue;
+            const int64_t p = e.pts.nanoseconds();
+            if (min_ns == INT64_MIN || p < min_ns) min_ns = p;
+            if (p > max_ns) max_ns = p;
+        }
+    }
+
+    // Can play resume contiguous forward at `t` without a flush + re-seek? The
+    // source reports whether its demux is parked forward-primed; the pump owns the
+    // decoded ring, so it decides coverage. A paused-overshoot landing (frontier
+    // carried past the pause point by preread, but the point still buffered in the
+    // ring) is ready here — where a frontier-only check wrongly forced a warm.
+    bool forward_ready(ClockTime t) {
+        size_t  n;
+        int64_t mn, mx;
+        ring_stats(n, mn, mx);
+        const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+        const bool covers_resume =
+            track->forward_resume_ready_at(t, mn, mx, kWarmTolNs);
+        const bool reached_eos = eos.load(std::memory_order_relaxed);
+        const bool covers_ahead =
+            reached_eos ||
+            (mx != INT64_MIN && mx >= tn + kAheadNs - kWarmTolNs);
+        const bool ready = covers_resume && covers_ahead;
+        AVF_INFO(TAG,
+                 "[%s] [DEBUG-stutter] forward_ready @%lldms ring=%zu "
+                 "[%lldms,%lldms] ahead=%lldms -> %d",
+                 name.c_str(), (long long)(tn / 1'000'000),
+                 n,
+                 mn == INT64_MIN ? -1 : (long long)(mn / 1'000'000),
+                 mx == INT64_MIN ? -1 : (long long)(mx / 1'000'000),
+                 mx == INT64_MIN ? -1 : (long long)((mx - tn) / 1'000'000),
+                 ready ? 1 : 0);
+        return ready;
     }
 
     // 解码是否需要。预读量按 timeline 时长（kAheadNs）衡量，ring 帧数仅作内存上限
@@ -109,8 +185,8 @@ struct VideoTrackPump::Impl {
     bool decode_wanted() {
         const bool e = eos.load(std::memory_order_relaxed);
         const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
-        size_t size; int64_t mx;
-        ring_stats(size, mx);
+        size_t size; int64_t mn, mx;
+        ring_stats(size, mn, mx);
         return ring_decode_wanted(e, ph, size, mx, kRingPolicy);
     }
 
@@ -195,6 +271,100 @@ struct VideoTrackPump::Impl {
         }
         if (publish) push_frame(f);   // fires frame_ready_cb on success
         ready_cv.notify_all();
+    }
+
+    // Pre-warm the active source for a contiguous play resume at `t`: a
+    // force_decode get_frame_at takes the MISS path (discards the sparse scrub
+    // cache, decodes keyframe..t, and parks the demux at the decoded frontier),
+    // then advance_next fills the forward ring on the same streaming path used
+    // during playback.
+    // Decode FIRST, then swap the ring in one shot, so the already-presented
+    // settle frame is never replaced by an empty ring mid-decode. The warmed
+    // frame is the same floor frame the settle already showed, so the recompose
+    // is visually a no-op. Runs on the worker thread while paused + idle.
+    void do_warm(ClockTime t) {
+        eos.store(false, std::memory_order_relaxed);
+        last_adv_floor_ns = INT64_MIN;
+        const int64_t ph = t.is_valid() ? t.nanoseconds() : 0;
+        std::deque<CachedFrame> warmed;
+
+        CachedFrame f;
+        if (auto rc = track->get_frame_at(t, f, /*force_decode=*/true); !rc) {
+            AVF_WARN(TAG, "[%s] warm get_frame_at %lldms failed: %s", name.c_str(),
+                     (long long)(ph / 1'000'000),
+                     rc.error().message().c_str());
+            return;
+        }
+        warmed.push_back(f);
+        AVF_INFO(TAG, "[%s] [DEBUG-stutter] warm seed pts=%lldus",
+                 name.c_str(),
+                 f.pts.is_valid() ? (long long)(f.pts.nanoseconds() / 1000) : -1);
+
+        bool warm_eos = false;
+        int  decoded_ahead = 0;
+        auto warmed_max = [&]() {
+            int64_t mx = INT64_MIN;
+            for (const auto& e : warmed) {
+                if (!e.pts.is_valid()) continue;
+                const int64_t p = e.pts.nanoseconds();
+                if (p > mx) mx = p;
+            }
+            return mx;
+        };
+        while (ring_decode_wanted(warm_eos, ph, warmed.size(), warmed_max(),
+                                  kRingPolicy)) {
+            CachedFrame next;
+            bool        src_eos = false;
+            auto rc = track->advance_next(next, src_eos);
+            if (!rc) {
+                AVF_WARN(TAG, "[%s] warm advance_next failed: %s", name.c_str(),
+                         rc.error().message().c_str());
+                break;
+            }
+            if (src_eos) {
+                warm_eos = true;
+                break;
+            }
+            warmed.push_back(next);
+            ++decoded_ahead;
+            AVF_INFO(TAG,
+                     "[%s] [DEBUG-stutter] warm advance[%d] pts=%lldus",
+                     name.c_str(), decoded_ahead,
+                     next.pts.is_valid()
+                         ? (long long)(next.pts.nanoseconds() / 1000)
+                         : -1);
+        }
+        std::string pts_list;
+        pts_list.reserve(warmed.size() * 12);
+        for (size_t i = 0; i < warmed.size(); ++i) {
+            if (i != 0) pts_list += ",";
+            char buf[32];
+            std::snprintf(
+                buf, sizeof(buf), "%lld",
+                warmed[i].pts.is_valid()
+                    ? (long long)(warmed[i].pts.nanoseconds() / 1000)
+                    : -1);
+            pts_list += buf;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ring_mu);
+            ring.clear();
+            ring = std::move(warmed);
+            evict_locked();
+        }
+        eos.store(warm_eos, std::memory_order_relaxed);
+        if (frame_ready_cb) frame_ready_cb();
+        size_t size; int64_t mn, mx;
+        ring_stats(size, mn, mx);
+        AVF_INFO(TAG,
+                 "[%s] warm: primed decoder at playhead=%lldms frames=%zu "
+                 "decoded_ahead=%d span=[%lldms,%lldms] eos=%d",
+                 name.c_str(), (long long)(ph / 1'000'000), size, decoded_ahead,
+                 mn == INT64_MIN ? -1 : (long long)(mn / 1'000'000),
+                 mx == INT64_MIN ? -1 : (long long)(mx / 1'000'000),
+                 warm_eos ? 1 : 0);
+        AVF_INFO(TAG, "[%s] [DEBUG-stutter] warm ring pts_us=[%s]",
+                 name.c_str(), pts_list.c_str());
     }
 
     // Synchronous forward advance to a grid time: decode forward sequentially
@@ -320,29 +490,61 @@ struct VideoTrackPump::Impl {
         duration = track->duration();
 
         for (;;) {
-            bool      do_seek_now = false;
-            bool      do_adv_now  = false;
+            bool      do_seek_now    = false;
+            bool      do_adv_now     = false;
+            bool      do_decode_now  = false;
+            bool      do_warm_now    = false;
+            bool      do_warm_cmd_now = false;
+            bool      resume_check   = false;
             ClockTime seek_t{0};
             ClockTime adv_t{0};
+            ClockTime warm_t{0};
+            ClockTime warm_cmd_t{0};
             uint64_t  seek_s = 0;
             {
                 std::unique_lock<std::mutex> lk(cmd_mu);
-                cmd_cv.wait(lk, [this] {
+                auto cmd_ready = [this] {
                     return stop_ || seek_pending_ || adv_pending_ ||
-                           (playing_ && decode_wanted());
-                });
+                           warm_cmd_pending_ || (playing_ && decode_wanted());
+                };
+                const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
+                // While paused + idle, if the playhead hasn't been warmed yet,
+                // sleep only for a debounce window so a settled scrub gets
+                // pre-decoded; a real command wakes us early.
+                const bool warm_armed = !playing_ && warm_done_ns_ != ph;
+                if (!cmd_ready()) {
+                    if (warm_armed) {
+                        cmd_cv.wait_for(lk, std::chrono::milliseconds(kWarmDebounceMs),
+                                        cmd_ready);
+                    } else {
+                        cmd_cv.wait(lk, cmd_ready);
+                    }
+                }
                 if (stop_) break;
                 // Seek (random reposition) takes precedence over a queued
-                // forward advance.
+                // forward advance, which takes precedence over an idle warm.
                 if (seek_pending_) {
-                    do_seek_now  = true;
-                    seek_t       = seek_target_;
-                    seek_s       = seek_seq_;
+                    do_seek_now   = true;
+                    seek_t        = seek_target_;
+                    seek_s        = seek_seq_;
                     seek_pending_ = false;
+                    warm_done_ns_ = INT64_MIN;   // a reposition unprimes the run
+                } else if (warm_cmd_pending_) {
+                    do_warm_cmd_now   = true;
+                    warm_cmd_t        = warm_cmd_target_;
+                    warm_cmd_pending_ = false;
                 } else if (adv_pending_) {
                     do_adv_now   = true;
                     adv_t        = adv_target_;
                     adv_pending_ = false;
+                } else if (playing_ && decode_wanted()) {
+                    do_decode_now = true;
+                    resume_check  = resume_check_pending_;
+                    resume_check_pending_ = false;
+                } else if (!playing_ && warm_done_ns_ != ph) {
+                    do_warm_now = true;
+                    warm_t      = ClockTime{ph};
+                    warm_done_ns_ = ph;          // attempt once per playhead
                 }
             }
             if (do_seek_now) {
@@ -351,6 +553,54 @@ struct VideoTrackPump::Impl {
             }
             if (do_adv_now) {
                 do_advance(adv_t);
+                continue;
+            }
+            if (do_warm_cmd_now) {
+                // Synchronous prewarm (Editor::play before the clock starts):
+                // prime for forward play at the playhead, unless already primed.
+                const bool ready = forward_ready(warm_cmd_t);
+                AVF_INFO(TAG,
+                         "[%s] [DEBUG-stutter] prewarm cmd @%lldms: already_primed=%d",
+                         name.c_str(),
+                         (long long)(warm_cmd_t.is_valid()
+                                         ? warm_cmd_t.nanoseconds() / 1'000'000
+                                         : -1),
+                         ready ? 1 : 0);
+                if (!ready) {
+                    do_warm(warm_cmd_t);
+                    warm_done_ns_ = warm_cmd_t.is_valid() ? warm_cmd_t.nanoseconds()
+                                                          : 0;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(cmd_mu);
+                    warm_cmd_done_ = true;
+                }
+                warm_cmd_cv_.notify_all();
+                continue;
+            }
+            if (do_warm_now) {
+                // Skip the decode if the source is already primed at the playhead
+                // (a MISS landing, or a pause taken mid-playback) — forward_ready_at
+                // is a cheap worker-thread snapshot.
+                AVF_INFO(TAG,
+                         "[%s] [DEBUG-stutter] idle-warm attempt @%lldms "
+                         "(once-per-playhead)",
+                         name.c_str(),
+                         (long long)(warm_t.is_valid()
+                                         ? warm_t.nanoseconds() / 1'000'000
+                                         : -1));
+                if (!forward_ready(warm_t)) do_warm(warm_t);
+                continue;
+            }
+            if (do_decode_now) {
+                // Resume safety net: the user pressed play before the idle warm
+                // fired (settled < kWarmDebounceMs). Prime now so the first frame
+                // streams from the playhead instead of walking the sparse cache.
+                if (resume_check) {
+                    const ClockTime ph{playhead_ns.load(std::memory_order_relaxed)};
+                    if (!forward_ready(ph)) do_warm(ph);
+                }
+                do_decode_one();
                 continue;
             }
             do_decode_one();
@@ -384,6 +634,7 @@ void VideoTrackPump::stop() {
     impl_->cmd_cv.notify_all();
     impl_->ready_cv.notify_all();
     impl_->adv_cv_.notify_all();
+    impl_->warm_cmd_cv_.notify_all();
     impl_->thread.join();
 }
 
@@ -391,6 +642,10 @@ void VideoTrackPump::play() {
     {
         std::lock_guard<std::mutex> lk(impl_->cmd_mu);
         impl_->playing_ = true;
+        // The idle warm normally primes the decoder during the paused settle;
+        // arm a resume check in case play arrives before it fired (see the
+        // worker loop's resume_check branch).
+        impl_->resume_check_pending_ = true;
     }
     AVF_INFO(TAG, "[%s] pump play()", impl_->name.c_str());
     impl_->cmd_cv.notify_all();
@@ -440,6 +695,21 @@ Result<void> VideoTrackPump::advance_to(ClockTime grid_t) {
     return impl_->adv_ok_
                ? ok()
                : fail(ErrorCode::Internal, "VideoTrackPump: advance decode failed");
+}
+
+void VideoTrackPump::prewarm(ClockTime t) {
+    {
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->warm_cmd_pending_ = true;
+        impl_->warm_cmd_target_  = t;
+        impl_->warm_cmd_done_    = false;
+    }
+    impl_->cmd_cv.notify_all();
+
+    std::unique_lock<std::mutex> lk(impl_->cmd_mu);
+    impl_->warm_cmd_cv_.wait(lk, [this] {
+        return impl_->stop_ || impl_->warm_cmd_done_;
+    });
 }
 
 void VideoTrackPump::set_playhead(ClockTime t) noexcept {

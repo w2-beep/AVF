@@ -23,7 +23,6 @@
 
 #include "avf/core/clock_time.h"
 #include "avf/core/result.h"
-#include "avf/core/transition.h"  // TransitionKind (ADR-0029)
 
 namespace avf {
 
@@ -92,6 +91,23 @@ struct EffectInstance {
     /*implicit*/ EffectInstance(const char* n) : name(n ? n : "") {}
     /*implicit*/ EffectInstance(std::string n) : name(std::move(n)) {}
     EffectInstance(std::string n, std::map<std::string, ParamValue> p)
+        : name(std::move(n)), params(std::move(p)) {}
+};
+
+// One use of a Transition Definition at a clip boundary (ADR-0030). A Transition
+// is a two-input effect, so this mirrors EffectInstance exactly: `name` selects
+// the built-in Transition Definition (e.g. "dissolve", "wipe-right") and `params`
+// overrides any of its declared parameters, falling back to the definition's
+// defaults for the rest. The closed TransitionKind enum it replaces is retired —
+// adding a transition is now a name + a GLSL definition, not an ordinal.
+struct TransitionInstance {
+    std::string                       name;
+    std::map<std::string, ParamValue> params;
+
+    TransitionInstance() = default;
+    /*implicit*/ TransitionInstance(const char* n) : name(n ? n : "") {}
+    /*implicit*/ TransitionInstance(std::string n) : name(std::move(n)) {}
+    TransitionInstance(std::string n, std::map<std::string, ParamValue> p)
         : name(std::move(n)), params(std::move(p)) {}
 };
 
@@ -251,13 +267,15 @@ class Editor {
     // `track_id` names the track (empty = the implicit "track-0"); identified
     // the same way as clips. `after_clip_index` is the OUTGOING clip's index
     // within that track's clips ordered by timeline_start — the transition sits
-    // on the boundary between it and the next clip. `kind` selects the blend
-    // (v1: Dissolve). `duration` must be > 0 and is validated at prepare() /
-    // start_export() against the two clips (it must fit each half, and adjacent
-    // transitions must not overrun a shared clip). Call before prepare().
+    // on the boundary between it and the next clip. `transition` selects the
+    // Transition Definition by name (e.g. "dissolve") + optional params
+    // (ADR-0030); `transition.name` must be one of available_transitions().
+    // `duration` must be > 0 and is validated at prepare() / start_export()
+    // against the two clips (it must fit each half, and adjacent transitions
+    // must not overrun a shared clip). Call before prepare().
     Result<void> add_transition(const std::string& track_id,
                                 std::size_t after_clip_index,
-                                TransitionKind kind,
+                                TransitionInstance transition,
                                 ClockTime duration);
 
     Result<void> set_preview_surface(void* native_surface);
@@ -343,6 +361,10 @@ class Editor {
     // across the process. Platform-agnostic enumerator: on non-Android
     // builds the list is empty (preview is Android-only in P1).
     [[nodiscard]] std::vector<std::string> available_effects() const;
+
+    // Built-in Transition Definition names available to add_transition
+    // (ADR-0030). Stable across the process; empty on non-Android builds.
+    [[nodiscard]] std::vector<std::string> available_transitions() const;
 
     // --- Scrub Cache (ADR-0013/0014/0015) ----------------------------------
     // Total resident proxies summed over all tracks (debug / fill progress).

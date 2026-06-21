@@ -61,14 +61,15 @@ struct EffectSpan {
 // `track_id` selects the track (normalised like clips); `after_clip_index` is
 // the OUTGOING clip's index within that track's clips ordered by
 // timeline_start; the incoming clip is the next one. `duration` (D) is the full
-// window width centred on the boundary; `kind` selects the blend. The Editor
-// validates these against the clips before set_transitions(); the Compositor
-// resolves track_id to a track index and feeds the host-tested synthesis core.
+// window width centred on the boundary; `transition` is the resolved Transition
+// Instance (Definition name + params, ADR-0030). The Editor validates these
+// against the clips before set_transitions(); the Compositor resolves track_id
+// to a track index and feeds the host-tested synthesis core.
 struct Transition {
-    std::string    track_id;
-    std::size_t    after_clip_index = 0;
-    TransitionKind kind = TransitionKind::kDissolve;
-    ClockTime      duration{0};
+    std::string        track_id;
+    std::size_t        after_clip_index = 0;
+    TransitionInstance transition;
+    ClockTime          duration{0};
 };
 
 class Compositor {
@@ -166,6 +167,13 @@ public:
 
     void         play();
     void         pause();
+    // SYNCHRONOUS: prime every pump's decoder for contiguous forward play at
+    // timeline-time t, blocking until done (a no-op per pump already primed).
+    // Call from the play path BEFORE starting the audio clock so the first
+    // streamed frame is ready the instant the clock anchors — otherwise a
+    // sparse cache-HIT seek landing makes video freeze on the settle frame
+    // (clock advancing) then jump to catch up.
+    void         prewarm(ClockTime t);
     // Reposition every pump to timeline-time t (also sets the playhead). Pair
     // with wait_pumps_ready() when a frame must be shown synchronously.
     void         seek(ClockTime t);

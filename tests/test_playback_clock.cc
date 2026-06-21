@@ -94,3 +94,56 @@ TEST(PlaybackAtEos, RequiresAllEosDurationAndReached) {
     EXPECT_FALSE(playback_at_eos(true, 4000, 5000));    // not reached
     EXPECT_FALSE(playback_at_eos(true, 6000, 0));       // unknown duration
 }
+
+// --- forward_resume_ready --------------------------------------------------
+
+namespace {
+constexpr int64_t kMs  = 1'000'000LL;       // 1ms in ns
+constexpr int64_t kTol = 100 * kMs;         // 100ms warm tolerance
+}  // namespace
+
+TEST(ForwardResumeReady, NotPrimedNeverReady) {
+    // Decoder not parked forward-primed: resume always needs a warm.
+    EXPECT_FALSE(forward_resume_ready(/*primed*/ false, 2000 * kMs, 2600 * kMs,
+                                      2100 * kMs, kTol));
+}
+
+TEST(ForwardResumeReady, EmptyRingNotReady) {
+    EXPECT_FALSE(forward_resume_ready(true, INT64_MIN, INT64_MIN, 2100 * kMs, kTol));
+}
+
+TEST(ForwardResumeReady, PausedOvershootCoveredByRing) {
+    // The reported bug: paused at 2133ms, preread carried the frontier to 2635ms
+    // (~0.5s ahead). A frontier-only check rejects (diff 502ms > 100ms tol), but
+    // the pause point is still buffered in the ring [2133, 2635] -> ready.
+    EXPECT_TRUE(forward_resume_ready(true, /*ring_min*/ 2133 * kMs,
+                                     /*ring_max*/ 2635 * kMs,
+                                     /*resume*/ 2133 * kMs, kTol));
+}
+
+TEST(ForwardResumeReady, FreshlyWarmedSingleFrame) {
+    // Just warmed: ring collapses to ~one frame at the resume point.
+    EXPECT_TRUE(forward_resume_ready(true, 2100 * kMs, 2102 * kMs, 2133 * kMs, kTol));
+}
+
+TEST(ForwardResumeReady, BackwardSeekRingNoLongerCovers) {
+    // Backward seek to 2.1s while the ring still holds the old [7.2, 7.7] run:
+    // the resume point is far below ring_min -> not ready, caller must warm.
+    EXPECT_FALSE(forward_resume_ready(true, 7200 * kMs, 7700 * kMs, 2100 * kMs, kTol));
+}
+
+TEST(ForwardResumeReady, ResumeAheadOfRingNotReady) {
+    // Resume point past the decoded frontier (beyond tolerance) -> would walk a
+    // hole; not ready.
+    EXPECT_FALSE(forward_resume_ready(true, 2000 * kMs, 2200 * kMs, 3000 * kMs, kTol));
+}
+
+TEST(ForwardResumeReady, ToleranceAtRingEdges) {
+    // Within tolerance just below ring_min and just above ring_max is accepted.
+    EXPECT_TRUE(forward_resume_ready(true, 2000 * kMs, 2600 * kMs,
+                                     2000 * kMs - 50 * kMs, kTol));
+    EXPECT_TRUE(forward_resume_ready(true, 2000 * kMs, 2600 * kMs,
+                                     2600 * kMs + 50 * kMs, kTol));
+    EXPECT_FALSE(forward_resume_ready(true, 2000 * kMs, 2600 * kMs,
+                                      2600 * kMs + 150 * kMs, kTol));
+}

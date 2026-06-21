@@ -44,4 +44,11 @@ bool seek_frame_is_stale(int64_t frame_pts, int64_t latched_ns,
     return delta > tolerance_ns;
 }
 
+bool cache_floor_is_exact(int64_t floor_pts, int64_t target_ns,
+                          int64_t tolerance_ns) noexcept {
+    if (floor_pts == INT64_MIN) return false;   // nothing cached at/under target
+    if (floor_pts > target_ns) return false;    // not a valid predecessor
+    return (target_ns - floor_pts) <= tolerance_ns;
+}
+
 }  // namespace avf

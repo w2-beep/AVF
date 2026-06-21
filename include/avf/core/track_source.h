@@ -72,4 +72,16 @@ enum class SeekLandingPick {
 [[nodiscard]] bool seek_frame_is_stale(int64_t frame_pts, int64_t latched_ns,
                                        int64_t tolerance_ns) noexcept;
 
+// True iff a cached floor frame (the greatest cached pts <= target) sits close
+// enough to the target to serve as its exact frame without re-decoding. The
+// random-access cache brackets a target with a floor (<= T) and a ceiling (> T);
+// when intermediate frames were never decoded the floor can be arbitrarily far
+// below T. Accepting such a far floor is a double fault: it returns a stale frame
+// AND leaves the streaming cursor parked at that far pts, so a subsequent forward
+// play has to decode the whole hole to catch up (the seek->play freeze). Only a
+// floor within tolerance_ns of T is the genuine predecessor. floor_pts == INT64_MIN
+// (no floor cached) is never exact; tolerance_ns must be >= 0.
+[[nodiscard]] bool cache_floor_is_exact(int64_t floor_pts, int64_t target_ns,
+                                        int64_t tolerance_ns) noexcept;
+
 }  // namespace avf

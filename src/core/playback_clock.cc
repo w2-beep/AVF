@@ -39,4 +39,13 @@ bool playback_at_eos(bool all_eos, int64_t tick_ns, int64_t dur_ns) noexcept {
     return all_eos && dur_ns > 0 && tick_ns >= dur_ns;
 }
 
+bool forward_resume_ready(bool forward_primed, int64_t ring_min_ns,
+                          int64_t ring_max_ns, int64_t resume_ns,
+                          int64_t tolerance_ns) noexcept {
+    if (!forward_primed) return false;
+    if (ring_min_ns == INT64_MIN || ring_max_ns == INT64_MIN) return false;
+    return resume_ns >= ring_min_ns - tolerance_ns &&
+           resume_ns <= ring_max_ns + tolerance_ns;
+}
+
 }  // namespace avf

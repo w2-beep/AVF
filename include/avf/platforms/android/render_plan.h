@@ -68,18 +68,21 @@ struct ClipRenderItem {
 // applied to the track's UNIFIED output (after all clips are rendered),
 // BEFORE the track is composited with other tracks. See ADR-0010.
 //
-// `transition` / `transition_progress` (ADR-0029): kNone for the common
-// single-clip case. When non-kNone, `clips` holds exactly 2 items ordered
-// [outgoing, incoming] (index 0 is the OUTGOING clip, index 1 the INCOMING
-// clip), one carrying a real frame and the other its frozen boundary frame.
-// The executor blends them by `transition` + `transition_progress`
-// (p∈[0,1], 0 = fully outgoing, 1 = fully incoming) into the track's unified
-// output before track_fx and compositing.
+// `in_transition` / `transition` / `transition_progress` (ADR-0029/0030):
+// `in_transition` is false for the common single-clip case. When true, `clips`
+// holds exactly 2 items ordered [outgoing, incoming] (index 0 is the OUTGOING
+// clip, index 1 the INCOMING clip), one carrying a real frame and the other its
+// frozen boundary frame. `transition` is the resolved Transition Instance (the
+// Definition name + params); the executor renders each side to its own canvas
+// texture and combines them through that definition's two-sampler shader by
+// `transition_progress` (p∈[0,1], 0 = fully outgoing, 1 = fully incoming) into
+// the track's unified output before track_fx and compositing.
 struct TrackRenderItem {
     std::string                  track_id;
     std::vector<ClipRenderItem>  clips;
     std::vector<EffectInstance>  track_fx;
-    TransitionKind               transition = TransitionKind::kNone;
+    bool                         in_transition = false;
+    TransitionInstance           transition;            // resolved name + params
     float                        transition_progress = 0.0f;
 };
 

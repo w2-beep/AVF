@@ -54,6 +54,22 @@ public:
     Result<void> step_forward(CachedFrame& out, bool& reached_eos);
     Result<void> step_backward(CachedFrame& out);
 
+    // True iff a play resume at `timeline_time` would stream forward contiguously
+    // WITHOUT a reposition decode. A gap (no clip) is trivially ready (black needs
+    // no decode); a resume that crosses into a clip other than the active one is
+    // NOT ready (it must (re)activate + decode). Otherwise it defers to
+    // core::forward_resume_ready: the active source's demux must be forward-primed
+    // (VideoTrackSource::is_forward_primed) AND the resume point must fall inside
+    // the decoded run still resident in the caller's ring [ring_min_ns,
+    // ring_max_ns] — so a paused-overshoot landing (frontier carried past the
+    // pause point but still buffered) resumes without a needless flush. The pump
+    // owns the ring and passes its span in. Same worker-thread contract as
+    // get_frame_at/advance_next.
+    [[nodiscard]] bool forward_resume_ready_at(ClockTime timeline_time,
+                                               int64_t ring_min_ns,
+                                               int64_t ring_max_ns,
+                                               int64_t tolerance_ns) const;
+
     // Total timeline length: the largest clip timeline-end.
     [[nodiscard]] ClockTime duration() const noexcept;
 

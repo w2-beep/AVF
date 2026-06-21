@@ -127,3 +127,28 @@ TEST(SeekStale, BeyondToleranceEitherDirectionIsStale) {
     EXPECT_TRUE(seek_frame_is_stale(1000, 1200, 100));
     EXPECT_TRUE(seek_frame_is_stale(1000, 800, 100));
 }
+
+// --- cache_floor_is_exact --------------------------------------------------
+
+TEST(CacheFloorExact, FloorWithinToleranceIsExact) {
+    // Genuine immediate predecessor (one frame interval below target).
+    EXPECT_TRUE(cache_floor_is_exact(467, 500, 100));
+    EXPECT_TRUE(cache_floor_is_exact(500, 500, 100));   // exact pts, gap 0
+    EXPECT_TRUE(cache_floor_is_exact(400, 500, 100));   // gap == tolerance
+}
+
+TEST(CacheFloorExact, FarFloorIsNotExact) {
+    // The hole case: floor is frame 0, target is seconds away. This must be
+    // rejected so the source re-decodes and lands the cursor on target.
+    EXPECT_FALSE(cache_floor_is_exact(0, 6'366'666'666LL, 100'000'000LL));
+    EXPECT_FALSE(cache_floor_is_exact(399, 500, 100));  // just past tolerance
+}
+
+TEST(CacheFloorExact, NoFloorIsNotExact) {
+    EXPECT_FALSE(cache_floor_is_exact(INT64_MIN, 500, 100));
+}
+
+TEST(CacheFloorExact, FloorAboveTargetIsNotExact) {
+    // Defensive: a "floor" above target is not a valid predecessor.
+    EXPECT_FALSE(cache_floor_is_exact(600, 500, 100));
+}

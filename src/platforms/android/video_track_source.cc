@@ -711,6 +711,15 @@ struct VideoTrackSource::Impl {
     // PTS of the last frame handed out (by get_frame_at or advance_next). The
     // streaming cursor: advance_next returns the next frame strictly after it.
     int64_t  last_returned_pts = INT64_MIN;
+    // True iff the decoder is parked to continue immediately after
+    // last_returned_pts, so a forward advance continues without walking cache
+    // holes: set by the force/MISS get_frame_at path (it decodes keyframe..T
+    // and parks the demux at the decoded frontier) and by streaming
+    // advance_next; CLEARED by
+    // the cache-HIT fast path (which returns one frame out of a sparse scrub
+    // cache). is_forward_primed() reports this to the pump so it can pre-warm a
+    // HIT landing before play instead of jumping ahead through the holes.
+    bool     forward_primed    = false;
     // Diagnostics for the risk-gate self-test.
     uint64_t frames_streamed   = 0;
 };
@@ -867,6 +876,7 @@ void VideoTrackSource::close() {
     impl_->width             = 0;
     impl_->height            = 0;
     impl_->streaming         = false;
+    impl_->forward_primed    = false;
     impl_->last_returned_pts = INT64_MIN;
     impl_->frames_streamed   = 0;
     AVF_INFO(TAG, "[%s] close", impl_->name.c_str());
@@ -889,20 +899,28 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     const int64_t target_ns = clamp_source_time_ns(
         source_time.is_valid() ? source_time.nanoseconds() : 0, dur_ns);
 
-    // 快速路径：缓存命中，直接返回，无需解码。force_decode 跳过此路径：调用者
-    // 已知缓存在 target 附近有空洞（lookup 命中的 floor 帧并非紧邻 target 的真实
-    // 帧，has_after 只是匹配到远处一个缓存帧），必须真正 seek+解码出精确帧。
+    // 快速路径：缓存命中，直接返回，无需解码。两道闸：has_after 确认 target 被前后
+    // 帧夹住；cache_floor_is_exact 再确认 floor 帧（lookup 命中的 <=target 最近帧）
+    // 紧邻 target——否则 floor 落在缓存空洞里（中间帧从未解码），接受它既返回陈旧帧、
+    // 又把流式游标钉在远处，导致随后正向播放要把整个空洞补解才能追上（seek→play 卡顿
+    // 回归，core/track_source 有 host 测）。floor 太远 → 退回下方 seek+解码出精确帧、
+    // 游标落到 target。force_decode 同样跳过此路径，强制精确解码。
+    constexpr int64_t kFloorExactToleranceNs = 100'000'000LL;  // 100ms (~3 帧@30fps)
     if (!force_decode) {
         int64_t hit_pts = 0;
         if (uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
-            tex && impl_->gl->has_after(target_ns)) {
+            tex && impl_->gl->has_after(target_ns) &&
+            cache_floor_is_exact(hit_pts, target_ns, kFloorExactToleranceNs)) {
             AVF_INFO(TAG, "get_frame_at %lldus: cache HIT tex=%u pts=%lldus",
                      (long long)(target_ns / 1000), tex, (long long)(hit_pts / 1000));
             out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
                                         ClockTime(hit_pts));
-            // Establish the streaming cursor at the jumped-to frame.
+            // Establish the streaming cursor at the jumped-to frame. The cache
+            // around it is sparse (scrub landing points), so NOT primed for a
+            // contiguous forward advance — the pump must pre-warm before play.
             impl_->last_returned_pts = hit_pts;
             impl_->streaming         = false;
+            impl_->forward_primed    = false;
             return ok();
         }
     }
@@ -990,28 +1008,12 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         if (st.stop) break;                              // overshot
     }
 
-    // 停止读取，因为我们已经获取了帧。
+    // Stop reading once the target is bracketed, but leave the collector open:
+    // decoder output already in flight is valid forward data. Putting the
+    // collector back into flushing here would drop the first post-overshoot
+    // frame if advance_next serves the overshoot from cache before starting
+    // streaming.
     impl_->demux->change_state(State::Paused);
-
-    {
-        constexpr int kLookaheadCap = 16;
-        CollectorSink::Item la;
-        for (int i = 0; i < kLookaheadCap &&
-                        impl_->gl->cache_size() + 1 < impl_->gl->cache_budget();
-             ++i) {
-            if (!impl_->collector->pop(la, /*timeout_ms=*/100)) break;  // drained
-            if (la.eos) { release_slot(la.buffer, false); break; }
-            if (impl_->gl->lookup_exact(la.pts_ns)) {
-                release_slot(la.buffer, false);   // already cached
-                continue;
-            }
-            release_slot(la.buffer, true);        // present into SurfaceTexture
-            int64_t latched = 0;
-            (void)impl_->gl->capture_current_lease(latched);  // cache it; cursor unchanged
-        }
-    }
-
-    impl_->collector->begin_flush();
 
     uint32_t chosen = 0;
     int64_t  chosen_pts = INT64_MIN;
@@ -1059,6 +1061,9 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     // advance_next() 从这里开始继续解码（无需重新 seek）。
     impl_->last_returned_pts = chosen_pts;
     impl_->streaming         = false;
+    // A force/MISS decode leaves the demux parked at the seek frontier; the
+    // next advance_next resumes streaming without a re-seek. Primed for play.
+    impl_->forward_primed    = true;
     AVF_INFO(TAG, "get_frame_at %lldus: returning ok (tex=%u)",
              (long long)(target_ns / 1000), chosen);
     return ok();
@@ -1073,11 +1078,27 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         return fail(ErrorCode::InvalidState, "VideoTrackSource: not open");
     }
     impl_->gl->make_current();  // bind our context (may have been displaced)
+    AVF_INFO(TAG,
+             "[%s] [DEBUG-stutter] advance_next enter cursor=%lldus "
+             "streaming=%d forward_primed=%d",
+             impl_->name.c_str(),
+             impl_->last_returned_pts == INT64_MIN
+                 ? -1
+                 : (long long)(impl_->last_returned_pts / 1000),
+             impl_->streaming ? 1 : 0, impl_->forward_primed ? 1 : 0);
 
     // 快速路径：下一帧已经缓存，直接返回。
     {
         int64_t nxt_pts = 0;
         if (uint32_t tex = impl_->gl->lookup_after(impl_->last_returned_pts, nxt_pts)) {
+            AVF_INFO(TAG,
+                     "[%s] [DEBUG-stutter] advance_next cache hit "
+                     "cursor=%lldus -> nxt=%lldus tex=%u",
+                     impl_->name.c_str(),
+                     impl_->last_returned_pts == INT64_MIN
+                         ? -1
+                         : (long long)(impl_->last_returned_pts / 1000),
+                     (long long)(nxt_pts / 1000), tex);
             impl_->last_returned_pts = nxt_pts;
             out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
                                         ClockTime(nxt_pts));
@@ -1096,6 +1117,7 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
             impl_->demux->change_state(State::Playing);
         }
         impl_->streaming = true;
+        impl_->forward_primed = true;
         AVF_INFO(TAG, "[%s] streaming forward: started at pts=%lldus",
                  impl_->name.c_str(),
                  impl_->last_returned_pts == INT64_MIN
@@ -1122,14 +1144,34 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         // Drop anything we've already handed out (defensive: a duplicate from a
         // prior cache serve, or a frame <= the cursor after a resume).
         if (pts <= impl_->last_returned_pts) {
+            AVF_INFO(TAG,
+                     "[%s] [DEBUG-stutter] advance_next drop stale "
+                     "item=%lldus cursor=%lldus",
+                     impl_->name.c_str(), (long long)(pts / 1000),
+                     impl_->last_returned_pts == INT64_MIN
+                         ? -1
+                         : (long long)(impl_->last_returned_pts / 1000));
             release_slot(item.buffer, false);
             continue;
         }
         release_slot(item.buffer, true);              // present into SurfaceTexture
         int64_t latched = 0;
         auto lease = impl_->gl->capture_current_lease(latched);
-        if (!lease || !lease->tex) continue;           // missed the latch; try next
+        if (!lease || !lease->tex) {
+            AVF_INFO(TAG,
+                     "[%s] [DEBUG-stutter] advance_next miss latch item=%lldus",
+                     impl_->name.c_str(), (long long)(pts / 1000));
+            continue;           // missed the latch; try next
+        }
         impl_->gl->finish();                          // cross-context safe
+        AVF_INFO(TAG,
+                 "[%s] [DEBUG-stutter] advance_next decoded "
+                 "item=%lldus latched=%lldus cursor=%lldus",
+                 impl_->name.c_str(), (long long)(pts / 1000),
+                 (long long)(latched / 1000),
+                 impl_->last_returned_pts == INT64_MIN
+                     ? -1
+                     : (long long)(impl_->last_returned_pts / 1000));
         impl_->last_returned_pts = latched;
         ++impl_->frames_streamed;
         out = impl_->gl->make_frame(lease, impl_->width, impl_->height,
@@ -1161,6 +1203,11 @@ Result<void> VideoTrackSource::step_backward(CachedFrame& out) {
                  (long long)(out.pts.nanoseconds() / 1000));
     }
     return rc;
+}
+
+bool VideoTrackSource::is_forward_primed() const noexcept {
+    return impl_ && impl_->forward_primed &&
+           impl_->last_returned_pts != INT64_MIN;
 }
 
 ClockTime VideoTrackSource::duration() const noexcept { return impl_->duration; }

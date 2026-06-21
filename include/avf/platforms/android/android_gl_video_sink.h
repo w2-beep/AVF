@@ -106,6 +106,22 @@ struct GLEffect {
 // The first entry ("passthrough") is informational; users typically omit it.
 const std::vector<GLEffect>& builtin_effects() noexcept;
 
+// Built-in two-sampler Transition DEFINITIONS (CONTEXT: Transition Definition;
+// ADR-0030, gl-transitions model). A Transition is a two-input effect: its
+// fragment shader samples `u_from` (outgoing picture) + `u_to` (incoming
+// picture) over the canvas and combines them by `u_progress` (the core's scalar
+// p ∈ [0,1]) plus any declared params. The shape mirrors GLEffect exactly (one
+// linked program per name, lazily cached), so the Compositor reuses the same
+// program-cache + param-bind machinery. Editor::available_transitions() surfaces
+// the names; the demo picker lists them. Adding a transition is a new entry here
+// — a name + a GLSL snippet — with no executor change.
+struct GLTransition {
+    const char*                      name;
+    const char*                      fragment_shader;  // #version 300 es
+    std::vector<GLEffect::ParamDecl> params;
+};
+const std::vector<GLTransition>& builtin_transitions() noexcept;
+
 class AndroidGLVideoSink final : public BaseSink {
 public:
     explicit AndroidGLVideoSink(std::string name);

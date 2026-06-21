@@ -1,5 +1,9 @@
 # 0031 — Port the four wipes to Transition Definitions; delete the old switch/scissor path
 
+Status: FOLDED INTO 0029 — the old `switch`/`glScissor` path cannot outlive the
+`TransitionKind` enum, so the four `wipe-*` definitions and the deletion of the old
+path both happened in 0029. Kept for history; nothing to build here.
+
 Type: HITL (on-device parity is eye-verified)
 
 ## What to build

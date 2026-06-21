@@ -78,10 +78,10 @@ struct Editor::Impl {
     // timeline_start). Validated against the clips at prepare()/start_export()
     // (the clips may not all be added yet when add_transition() is called).
     struct TransitionDesc {
-        std::string    track_id;
-        std::size_t    after_clip_index = 0;
-        TransitionKind kind = TransitionKind::kDissolve;
-        ClockTime      duration{0};
+        std::string        track_id;
+        std::size_t        after_clip_index = 0;
+        TransitionInstance transition;
+        ClockTime          duration{0};
     };
     std::vector<TransitionDesc>  transitions;
 
@@ -246,6 +246,13 @@ struct Editor::Impl {
     // prints the just-presented VIDEO frame pts vs the AUDIO master clock so A/V
     // drift is observable from logcat. Touched only by the timeline worker.
     int64_t                               avsync_log_last_mono_ns = 0;
+
+    // [DEBUG-stutter] transient: per-frame content trace for the first frames
+    // after a play/resume, to catch a content freeze (f.pts repeats while tick
+    // advances) or catch-up jump (f.pts skips >1 frame). Reset on resume.
+    int                                   dbg_resume_n_ = 0;
+    int64_t                               dbg_resume_last_wall_ns_ = -1;
+    int64_t                               dbg_resume_last_pts_ns_ = INT64_MIN;
 
     bool                                  tl_audio_dirty = false;
 
@@ -469,11 +476,11 @@ Result<void> Editor::add_effect_span(const std::string& effect_track_id,
 
 Result<void> Editor::add_transition(const std::string& track_id,
                                     std::size_t after_clip_index,
-                                    TransitionKind kind,
+                                    TransitionInstance transition,
                                     ClockTime duration) {
-    if (kind == TransitionKind::kNone) {
+    if (transition.name.empty()) {
         return fail(ErrorCode::InvalidArgument,
-                    "transition kind must not be kNone");
+                    "transition name must not be empty");
     }
     if (!duration.is_valid() || duration.nanoseconds() <= 0) {
         return fail(ErrorCode::InvalidArgument,
@@ -481,9 +488,12 @@ Result<void> Editor::add_transition(const std::string& track_id,
     }
     // Boundary/abut/overrun checks need the full clip set and run at
     // prepare()/start_export() (validate_timeline_transitions); here we only
-    // reject obviously-bad arguments and stash the descriptor.
+    // reject obviously-bad arguments and stash the descriptor. The Definition
+    // name is validated against the catalogue by the Compositor at composite
+    // time (an unknown name degrades to a hard cut, never a crash).
     impl_->transitions.push_back(
-        {Impl::norm_track_id(track_id), after_clip_index, kind, duration});
+        {Impl::norm_track_id(track_id), after_clip_index,
+         std::move(transition), duration});
     return ok();
 }
 
@@ -495,6 +505,18 @@ std::vector<std::string> Editor::available_effects() const {
     std::vector<std::string> out;
     for (const auto& e : android::builtin_effects()) {
         out.emplace_back(e.name);
+    }
+    return out;
+#else
+    return {};
+#endif
+}
+
+std::vector<std::string> Editor::available_transitions() const {
+#if defined(__ANDROID__) || defined(AVF_ANDROID)
+    std::vector<std::string> out;
+    for (const auto& t : android::builtin_transitions()) {
+        out.emplace_back(t.name);
     }
     return out;
 #else
@@ -759,6 +781,9 @@ void Editor::Impl::timeline_loop() {
         if (!pumps_playing) {
             tl_comp->play();
             pumps_playing = true;
+            dbg_resume_n_ = 30;  // [DEBUG-stutter] trace first 30 frames after resume
+            dbg_resume_last_wall_ns_ = -1;
+            dbg_resume_last_pts_ns_ = INT64_MIN;
             if (tick_pts_ns < 0) {
                 tick_pts_ns = snap_grid(
                     tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0);
@@ -815,6 +840,31 @@ void Editor::Impl::timeline_loop() {
         }
 
         present_frame(f);
+
+        if (dbg_resume_n_ > 0) {
+            --dbg_resume_n_;
+            const int64_t v_ms = f.pts.is_valid() ? f.pts.nanoseconds() / 1'000'000 : -1;
+            const int64_t v_ns = f.pts.is_valid() ? f.pts.nanoseconds() : INT64_MIN;
+            const int64_t v_delta_ms =
+                (v_ns != INT64_MIN && dbg_resume_last_pts_ns_ != INT64_MIN)
+                    ? (v_ns - dbg_resume_last_pts_ns_) / 1'000'000
+                    : -1;
+            const int64_t a_ns = master_now_ns();
+            const int64_t wall_ns = monotonic_now_ns();
+            const int64_t wall_delta_ms =
+                dbg_resume_last_wall_ns_ >= 0
+                    ? (wall_ns - dbg_resume_last_wall_ns_) / 1'000'000
+                    : -1;
+            AVF_INFO(TAG,
+                     "[DEBUG-stutter] resume frame: tick=%lldms content_pts=%lldms "
+                     "d_pts=%lldms A=%lldms wall_dt=%lldms dropped=%d",
+                     (long long)(tick_pts_ns / 1'000'000), (long long)v_ms,
+                     (long long)v_delta_ms,
+                     a_ns >= 0 ? (long long)(a_ns / 1'000'000) : -1,
+                     (long long)wall_delta_ms, adv.dropped ? 1 : 0);
+            dbg_resume_last_wall_ns_ = wall_ns;
+            dbg_resume_last_pts_ns_ = v_ns;
+        }
 
         // A/V-sync probe (logcat only): the just-presented VIDEO frame pts vs the
         // AUDIO master clock, throttled to ~250ms. Video paces to audio so the
@@ -1162,7 +1212,7 @@ std::vector<android::Transition> Editor::Impl::build_transitions() const {
         android::Transition tr;
         tr.track_id         = t.track_id;
         tr.after_clip_index = t.after_clip_index;
-        tr.kind             = t.kind;
+        tr.transition       = t.transition;
         tr.duration         = t.duration;
         out.push_back(std::move(tr));
     }
@@ -1452,6 +1502,17 @@ Result<void> Editor::play() {
 
     const int64_t cursor_ns = cursor.is_valid() ? cursor.nanoseconds() : 0;
 
+    // seek→play 丝滑:在启动音频时钟之前,先把视频解码器同步暖到播放头(连续前进
+    // 就位)。否则若落点是稀疏的缓存命中,resume 安全网会在音频时钟已起跑之后才在
+    // pump worker 上做阻塞 force_decode——这段时间时间线 hold-last 取到旧的 settle
+    // 帧(冻),warm 落地后再跳到当前时钟位置(跳),正是 seek 后"先冻一下再往前跳"
+    // 的来源。注意:不能用 audio_dirty 当门——恰恰是音频已预暖好(audio_dirty=false)
+    // 而视频未 primed 的不对称才最需要 prewarm。已 primed 时 prewarm 是一次廉价的
+    // forward_ready 判定(no-op);仅当 play 早于空闲预暖时才阻塞(约一次关键帧解码)。
+    if (impl_->tl_comp && impl_->tl_comp->pumps_active()) {
+        impl_->tl_comp->prewarm(cursor);
+    }
+
     // 重置设备时钟锚点。
     if (impl_->asink && impl_->asink->audio_clock()) {
         impl_->asink->audio_clock()->reset_anchor();
@@ -1471,9 +1532,10 @@ Result<void> Editor::play() {
         // ring keeps the device fed — no flush + re-decode stall on resume.
         //
         // If a paused-seek already finished priming (pre-staging) the ring for
-        // the latest seek, the buffered PCM is correct: skip the reseek and
-        // plain-resume so the sink fades in instantly (no post-tap demux seek +
-        // decode). If prime hasn't finished (gen mismatch), fall back to
+        // the latest seek, the buffered PCM is correct: clear audio_dirty so this
+        // resume takes the SAME path as a plain pause→resume — the sink fades in
+        // instantly (no post-tap demux seek + decode) AND the clock anchors with
+        // zero grace below. If prime hasn't finished (gen mismatch), fall back to
         // reseeking. gen != 0 guards the fresh-start case (no seek yet).
         const bool primed_hit = impl_->audio_seek_gen != 0 &&
                                 impl_->audio_primed_gen == impl_->audio_seek_gen;
@@ -1485,12 +1547,15 @@ Result<void> Editor::play() {
         impl_->audio_cv.notify_all();
     }
 
-    // 重新锚定主时钟到光标。仅当音频确需重新寻址时启用宽容窗口，让时间线工作线程
-    // hold 住 post-seek 视频帧直到新音频可听；预填命中的 resume 则无需 hold（音频
-    // 已缓冲，与普通 pause→resume 一样即时）。
+    // 重新锚定主时钟到光标。只有音频确需重新寻址（prime 未完成）时才启用宽容窗口，
+    // 让时间线工作线程 hold 住 post-seek 视频帧直到新音频可听。prime 命中的 resume
+    // 与普通 pause→resume 同构（sink 已 flush + 重铺 PCM，ring 头对齐 cursor），grace=0
+    // 立即锚定——否则起播头会被 warmup gate 多按住约一帧（master_now_ns 在 grace 内强制
+    // 返回 -1），正是 seek→play 比暂停→恢复"不够顺"的根因。
     constexpr int64_t kSeekReanchorGraceNs = 150'000'000LL;
-    impl_->invalidate_clock_anchor(
-        cursor_ns, (audio_dirty && cursor_ns > 0) ? kSeekReanchorGraceNs : 0);
+    const int64_t reanchor_grace_ns =
+        (audio_dirty && cursor_ns > 0) ? kSeekReanchorGraceNs : 0;
+    impl_->invalidate_clock_anchor(cursor_ns, reanchor_grace_ns);
 
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
@@ -1500,8 +1565,9 @@ Result<void> Editor::play() {
     }
     impl_->tl_cv.notify_one();
 
-    AVF_INFO(TAG, "play: clock-paced advance started (audio_reseek=%d)",
-             static_cast<int>(audio_dirty));
+    AVF_INFO(TAG, "play: clock-paced advance started (audio_reseek=%d reanchor_grace_ms=%lld)",
+             static_cast<int>(audio_dirty),
+             (long long)(reanchor_grace_ns / 1'000'000));
     return ok();
 }
 

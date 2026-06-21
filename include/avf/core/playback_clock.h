@@ -56,4 +56,24 @@ struct WarmupGate {
 [[nodiscard]] bool playback_at_eos(bool all_eos, int64_t tick_ns,
                                    int64_t dur_ns) noexcept;
 
+// Can a paused track resume CONTIGUOUS forward play at `resume_ns` without a
+// flush + re-seek (i.e. is it already "forward-primed" there)?
+//
+// True iff the source is parked forward-primed (its demux free-runs past the
+// decoded frontier, so advance_next continues without a keyframe re-seek) AND the
+// resume point falls inside the decoded run still resident in the pump ring
+// [ring_min_ns, ring_max_ns] (± tolerance). This covers two shapes with one rule:
+//   * freshly warmed — the ring collapses to ~one frame at the resume point;
+//   * paused overshoot — preread carried the decode frontier PAST the pause point
+//     while winding down, but the pause point's frames are still buffered in the
+//     ring, so resume streams them from the ring then continues live.
+// The second shape is why a plain `|frontier - resume| <= tol` check wrongly
+// reports "not ready" after a pause (frontier sits ~0.5s ahead), forcing a
+// needless flush + keyframe re-decode on play. An empty ring (min/max INT64_MIN)
+// or a resume point outside the resident span (e.g. a backward seek the ring no
+// longer covers) is not ready — the caller must warm. Times in ns.
+[[nodiscard]] bool forward_resume_ready(bool forward_primed, int64_t ring_min_ns,
+                                        int64_t ring_max_ns, int64_t resume_ns,
+                                        int64_t tolerance_ns) noexcept;
+
 }  // namespace avf
