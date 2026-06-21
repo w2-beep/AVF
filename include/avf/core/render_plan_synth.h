@@ -20,7 +20,6 @@
 
 #include "avf/core/clock_time.h"
 #include "avf/core/placed_clip_map.h"
-#include "avf/core/transition.h"  // TransitionKind (shared with the Editor API)
 
 namespace avf {
 
@@ -79,18 +78,19 @@ struct SynthTransition {
     int            track_index      = -1;
     int            after_clip_index = -1;
     ClockTime      duration{0};
-    TransitionKind kind = TransitionKind::kDissolve;
 };
 
 // A kept track's resolved contribution. Indices refer back into the synthesis
 // inputs so the Adapter can attach GL textures, layouts and effects.
 //
-// Transition (ADR-0029): when `transition_kind != kNone`, this track is inside a
-// Transition window. `clip_index` is the LIVE clip (sampled at grid_t, as usual);
-// `partner_clip_index` is the FROZEN neighbour, pinned to `partner_freeze`'s
-// boundary frame. The executor renders both (each opacity-applied) and blends by
-// `transition_kind` + `transition_progress` (p ∈ [0,1], 0 at window start, 0.5 at
-// the boundary, 1 at window end). When `transition_kind == kNone` the partner /
+// Transition (ADR-0029/0030): when `transition_index >= 0`, this track is inside a
+// Transition window and the field is the index of the responsible transition in the
+// synthesis input (so the Adapter resolves its name + params by index — the core is
+// identity-agnostic, ADR-0030). `clip_index` is the LIVE clip (sampled at grid_t, as
+// usual); `partner_clip_index` is the FROZEN neighbour, pinned to `partner_freeze`'s
+// boundary frame. The executor renders both (each opacity-applied) and combines them
+// by the resolved transition + `transition_progress` (p ∈ [0,1], 0 at window start,
+// 0.5 at the boundary, 1 at window end). When `transition_index < 0` the partner /
 // progress fields are unused and behaviour is identical to a plain single clip.
 struct TrackPick {
     int   track_index   = -1;  // index into the input tracks
@@ -98,11 +98,11 @@ struct TrackPick {
     float opacity       = 1.0f;  // clamped to [0,1]
     int   track_fx_span = -1;  // index into spans, or -1 if none applies
 
-    TransitionKind transition_kind     = TransitionKind::kNone;
-    float          transition_progress = 0.0f;  // p ∈ [0,1]
-    int            partner_clip_index  = -1;     // FROZEN neighbour clip, or -1
-    float          partner_opacity     = 1.0f;   // clamped to [0,1]
-    FreezeEdge     partner_freeze      = FreezeEdge::kNone;
+    int        transition_index    = -1;     // index into input transitions, -1 = none
+    float      transition_progress = 0.0f;  // p ∈ [0,1]
+    int        partner_clip_index  = -1;     // FROZEN neighbour clip, or -1
+    float      partner_opacity     = 1.0f;   // clamped to [0,1]
+    FreezeEdge partner_freeze      = FreezeEdge::kNone;
 };
 
 // The synthesis verdict for one frame.
@@ -121,7 +121,7 @@ struct RenderPlanPick {
 //
 // `transitions` (ADR-0029) may be empty (the common case). When grid_t falls in a
 // transition window, the kept TrackPick for that track carries the live + frozen
-// partner clips, kind and progress. Gates still key off the LIVE clip's sample,
+// partner clips, the responsible transition's index and progress. Gates still key off the LIVE clip's sample,
 // so a black live sample drops the whole track exactly as without a transition.
 [[nodiscard]] RenderPlanPick synthesise_render_plan(
     ClockTime grid_t,

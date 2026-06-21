@@ -209,7 +209,6 @@ SynthTransition dissolve_after0(int64_t dur_ns) {
     x.track_index      = 0;
     x.after_clip_index = 0;
     x.duration         = ns(dur_ns);
-    x.kind             = TransitionKind::kDissolve;
     return x;
 }
 
@@ -221,7 +220,7 @@ TEST(RenderPlanSynth, NoTransitionWhenWindowNotEntered) {
     auto p = synthesise_render_plan(ns(kSec), tracks, {}, txns, 0, 0);  // t=1s
     ASSERT_EQ(p.tracks.size(), 1u);
     EXPECT_EQ(p.tracks[0].clip_index, 0);
-    EXPECT_EQ(p.tracks[0].transition_kind, TransitionKind::kNone);
+    EXPECT_EQ(p.tracks[0].transition_index, -1);
     EXPECT_EQ(p.tracks[0].partner_clip_index, -1);
 }
 
@@ -232,7 +231,7 @@ TEST(RenderPlanSynth, LeadInHalfOutgoingLiveIncomingFrozenFirst) {
     ASSERT_EQ(p.tracks.size(), 1u);
     const auto& tp = p.tracks[0];
     EXPECT_EQ(tp.clip_index, 0);                       // outgoing is LIVE
-    EXPECT_EQ(tp.transition_kind, TransitionKind::kDissolve);
+    EXPECT_EQ(tp.transition_index, 0);                 // the only authored transition
     EXPECT_EQ(tp.partner_clip_index, 1);               // incoming is frozen
     EXPECT_EQ(tp.partner_freeze, FreezeEdge::kFirstFrame);
     EXPECT_FLOAT_EQ(tp.transition_progress, 0.25f);    // (3.5-3)/2
@@ -287,7 +286,27 @@ TEST(RenderPlanSynth, TransitionPastLastClipIgnored) {
     x.after_clip_index = 1;  // clip 1 has no successor
     auto p = synthesise_render_plan(ns(4 * kSec + kSec / 2), tracks, {}, {x}, 0, 0);
     ASSERT_EQ(p.tracks.size(), 1u);
-    EXPECT_EQ(p.tracks[0].transition_kind, TransitionKind::kNone);
+    EXPECT_EQ(p.tracks[0].transition_index, -1);
+}
+
+// transition_index is the position of the responsible transition in the input,
+// so the Adapter can resolve THIS transition's name + params (ADR-0030) — not a
+// constant. Three abutting clips → boundaries at 4s and 8s; a transition on each.
+TEST(RenderPlanSynth, TransitionIndexIdentifiesWhichTransition) {
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 4 * kSec), clip_at(4 * kSec, 4 * kSec),
+                    clip_at(8 * kSec, 4 * kSec)})};
+    SynthTransition first = dissolve_after0(2 * kSec);  // window [3,5]
+    SynthTransition second;
+    second.track_index      = 0;
+    second.after_clip_index = 1;                        // window [7,9], T0=8
+    second.duration         = ns(2 * kSec);
+    std::vector<SynthTransition> txns{first, second};
+
+    EXPECT_EQ(synthesise_render_plan(ns(3 * kSec + kSec / 2), tracks, {}, txns, 0, 0)
+                  .tracks[0].transition_index, 0);      // first window
+    EXPECT_EQ(synthesise_render_plan(ns(7 * kSec + kSec / 2), tracks, {}, txns, 0, 0)
+                  .tracks[0].transition_index, 1);      // second window
 }
 
 TEST(RenderPlanSynth, PartnerOpacityClamped) {

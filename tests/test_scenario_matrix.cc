@@ -53,7 +53,6 @@ SynthTransition dissolve_after0(int64_t dur_ns) {
     x.track_index      = 0;
     x.after_clip_index = 0;
     x.duration         = ns(dur_ns);
-    x.kind             = TransitionKind::kDissolve;
     return x;
 }
 
@@ -79,7 +78,7 @@ void ExpectStructurallyValid(const RenderPlanPick& p, std::size_t n_tracks) {
         EXPECT_LE(tp.opacity, 1.0f);
 
         // Transition fields are self-consistent either way.
-        if (tp.transition_kind == TransitionKind::kNone) {
+        if (tp.transition_index < 0) {
             EXPECT_EQ(tp.partner_clip_index, -1);
             EXPECT_EQ(tp.partner_freeze, FreezeEdge::kNone);
         } else {
@@ -149,7 +148,7 @@ TEST(ScenarioMatrix, TransitionProgressMonotonicAcrossWindow) {
     for (int64_t t = 2 * kSec + kSec / 2; t <= 5 * kSec + kSec / 2; t += kSec / 20) {
         const auto p = synthesise_render_plan(ns(t), tracks, {}, txns, 0, 0);
         ASSERT_EQ(p.tracks.size(), 1u);
-        if (p.tracks[0].transition_kind == TransitionKind::kNone) continue;
+        if (p.tracks[0].transition_index < 0) continue;
         ++samples_in_window;
         EXPECT_GE(p.tracks[0].transition_progress, last);
         last = p.tracks[0].transition_progress;
@@ -168,7 +167,6 @@ SynthTransition txn(int track_index, int after_clip_index) {
     x.track_index      = track_index;
     x.after_clip_index = after_clip_index;
     x.duration         = ns(2 * kSec);
-    x.kind             = TransitionKind::kDissolve;
     return x;
 }
 }  // namespace

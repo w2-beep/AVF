@@ -36,11 +36,13 @@ float clamp01(float a) {
 
 // The Transition (if any) whose window covers `t` on track `ti` (ADR-0029).
 // The window straddles the outgoing clip's placement end: [T0 - D/2, T0 + D/2].
-// First match wins; nullptr when no transition is active here.
-const SynthTransition* active_transition(
+// First match wins; returns the transition's INDEX in `transitions` so the pick
+// can carry it (the Adapter resolves name + params by index, ADR-0030), or -1.
+int active_transition(
     const std::vector<SynthTransition>& transitions, int ti,
     const SynthTrack& tr, ClockTime t) {
-    for (const auto& x : transitions) {
+    for (std::size_t k = 0; k < transitions.size(); ++k) {
+        const SynthTransition& x = transitions[k];
         if (x.track_index != ti) continue;
         const int after = x.after_clip_index;
         if (after < 0 || after + 1 >= static_cast<int>(tr.clips.size())) continue;
@@ -48,9 +50,9 @@ const SynthTransition* active_transition(
                                .placed.timeline_end().nanoseconds();
         const int64_t half = x.duration.nanoseconds() / 2;
         const int64_t tn = t.nanoseconds();
-        if (tn >= t0 - half && tn < t0 + half) return &x;
+        if (tn >= t0 - half && tn < t0 + half) return static_cast<int>(k);
     }
-    return nullptr;
+    return -1;
 }
 
 }  // namespace
@@ -104,16 +106,18 @@ RenderPlanPick synthesise_render_plan(
         // the frozen partner clip + progress. The LIVE clip is `ci` (the normal
         // active-clip scan already returns the outgoing clip in the lead-in half
         // and the incoming clip in the lag half, since placements don't overlap).
-        if (const SynthTransition* x =
-                active_transition(transitions, static_cast<int>(i), tr, grid_t)) {
-            const int after = x->after_clip_index;
+        if (const int xi =
+                active_transition(transitions, static_cast<int>(i), tr, grid_t);
+            xi >= 0) {
+            const SynthTransition& x = transitions[static_cast<std::size_t>(xi)];
+            const int after = x.after_clip_index;
             const int64_t t0 = tr.clips[static_cast<std::size_t>(after)]
                                    .placed.timeline_end().nanoseconds();
-            const int64_t d  = x->duration.nanoseconds();
+            const int64_t d  = x.duration.nanoseconds();
             const bool lead_in = grid_t.nanoseconds() < t0;  // [T0-D/2, T0)
             const int partner  = lead_in ? after + 1 : after;
 
-            pick.transition_kind = x->kind;
+            pick.transition_index = xi;
             pick.partner_clip_index = partner;
             pick.partner_opacity =
                 clamp01(tr.clips[static_cast<std::size_t>(partner)].opacity);
