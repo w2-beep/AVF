@@ -148,6 +148,15 @@ struct ClipDescriptor {
     // M1 supports a single uniform Speed per clip.
     double speed = 1.0;
 
+    // Freeze frame (剪映's 定格, ADR-0032). When valid (> 0), this clip is a
+    // Freeze: it holds the SINGLE frame at `source_in` still for exactly this
+    // timeline duration, and `source_out` / `speed` are ignored (the clip's
+    // timeline duration is this value, stored not derived). It is an ordinary
+    // video clip whose time map is a constant remap; VideoTrack holds the
+    // `source_in` frame across the span instead of streaming forward. Audio is
+    // silent across a Freeze. Default kClockTimeNone = an ordinary clip.
+    ClockTime freeze_duration{kClockTimeNone};
+
     // Per-clip Pitch Follow (剪映's 声音变调, ADR-0017 / M1-03). Default OFF =
     // pitch preserved as Speed changes (the common path). ON = pitch tracks
     // Speed (faster is higher-pitched, the "chipmunk" effect), realised through

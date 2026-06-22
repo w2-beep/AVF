@@ -77,6 +77,23 @@ TEST(ClipTimeMap, ZeroLengthClipIsWellDefined) {
     EXPECT_NEAR(m.speed_at(ClockTime(0)), 1.0, 1e-6);
 }
 
+TEST(ClipTimeMap, FreezeHoldsSourceConstantForDuration) {
+    // A Freeze holds the frame at source 2s, still, for 3s of timeline (ADR-0032).
+    ClipTimeMap m = ClipTimeMap::freeze(ClockTime(2 * kSec), ClockTime(3 * kSec));
+
+    EXPECT_EQ(m.timeline_duration().nanoseconds(), 3 * kSec);
+    EXPECT_EQ(m.source_at(ClockTime(0)).nanoseconds(), 2 * kSec);
+    EXPECT_EQ(m.source_at(ClockTime(1'500'000'000LL)).nanoseconds(), 2 * kSec);
+    EXPECT_EQ(m.source_at(m.timeline_duration()).nanoseconds(), 2 * kSec);
+}
+
+TEST(ClipTimeMap, FreezeConsumesNoSourcePerTimeline) {
+    // Source is constant across the hold, so local Speed (source per timeline) is 0.
+    ClipTimeMap m = ClipTimeMap::freeze(ClockTime(2 * kSec), ClockTime(3 * kSec));
+    EXPECT_NEAR(m.speed_at(ClockTime(0)), 0.0, 1e-9);
+    EXPECT_NEAR(m.speed_at(ClockTime(1'500'000'000LL)), 0.0, 1e-9);
+}
+
 TEST(ClipTimeMap, VariableCurveSlowThenFast) {
     // 10 s source: 0.5x over the first half, 2x over the second.
     // timeline = 5s/0.5 ... integral; just assert monotonic + endpoint + that

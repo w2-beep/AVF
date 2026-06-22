@@ -1242,6 +1242,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.speed          = std::clamp(c.speed > 0.0 ? c.speed : 1.0,
                                        ClipTimeMap::kMinSpeed, ClipTimeMap::kMaxSpeed);
         tc.pitch_follow   = c.pitch_follow;
+        tc.freeze_duration = c.freeze_duration;   // Freeze frame (ADR-0032)
         tc.opacity        = c.opacity;
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;
@@ -1263,7 +1264,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         specs.reserve(out_clips.size());
         for (const auto& tc : out_clips) {
             specs.push_back({tc.track_id, tc.source_in, tc.source_out, tc.speed,
-                             tc.timeline_start});
+                             tc.timeline_start, tc.freeze_duration});
         }
         if (auto v = validate_timeline_clips(specs); !v.ok) {
             return fail(ErrorCode::InvalidArgument, v.error.c_str());

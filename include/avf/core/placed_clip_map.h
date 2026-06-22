@@ -41,6 +41,12 @@ public:
     PlacedClipMap(ClockTime source_in, ClockTime source_out,
                   std::vector<SpeedPoint> curve, ClockTime timeline_start);
 
+    // Freeze form (ADR-0032): a Freeze holding `source_at` still for
+    // an explicit `freeze_duration`, placed at `timeline_start`. The duration is
+    // stored, not derived; source_at_timeline is constant across the placed span.
+    static PlacedClipMap freeze(ClockTime source_at, ClockTime freeze_duration,
+                                ClockTime timeline_start);
+
     // The clip's start on the timeline (absolute timeline-time).
     [[nodiscard]] ClockTime timeline_start() const noexcept { return tl_start_; }
 

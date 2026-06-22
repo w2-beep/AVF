@@ -68,6 +68,20 @@ ClipTimeMap::ClipTimeMap(ClockTime source_in, ClockTime source_out,
     build(std::move(curve));
 }
 
+ClipTimeMap ClipTimeMap::freeze(ClockTime source_at, ClockTime timeline_duration) {
+    ClipTimeMap m;
+    const int64_t s = source_at.nanoseconds();
+    const int64_t d = std::max<int64_t>(0, timeline_duration.nanoseconds());
+    m.src_in_ns_  = s;
+    m.src_out_ns_ = s;
+    // Two-node constant table: source is `s` across [0, d]. With both source
+    // nodes equal, interp() returns `s` for any timeline-time; the back of tl_ns_
+    // is the stored duration; speed_at() reads dsrc/dtl = 0.
+    m.src_ns_ = {s, s};
+    m.tl_ns_  = {0, d};
+    return m;
+}
+
 void ClipTimeMap::build(std::vector<SpeedPoint> curve) {
     for (auto& pt : curve) {
         if (!(pt.speed > 0.0)) pt.speed = kMinSpeed;  // keep the map well-defined

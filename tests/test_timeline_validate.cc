@@ -18,6 +18,18 @@ TimelineClipSpec clip(std::string track, int64_t in_ns, int64_t out_ns,
     return c;
 }
 
+TimelineClipSpec freeze_clip(std::string track, int64_t in_ns, int64_t freeze_ns,
+                             int64_t start_ns) {
+    TimelineClipSpec c;
+    c.track_id        = std::move(track);
+    c.source_in       = ClockTime(in_ns);
+    c.source_out      = kClockTimeNone;   // ignored for a Freeze
+    c.speed           = 1.0;
+    c.timeline_start  = ClockTime(start_ns);
+    c.freeze_duration = ClockTime(freeze_ns);
+    return c;
+}
+
 TimelineTransitionSpec txn(std::string track, size_t after, int64_t dur_ns) {
     TimelineTransitionSpec t;
     t.track_id         = std::move(track);
@@ -47,6 +59,25 @@ TEST(TimelineValidate, MultiClipTrackRequiresSourceOut) {
     });
     EXPECT_FALSE(r.ok);
     EXPECT_NE(r.error.find("source_out"), std::string::npos);
+}
+
+TEST(TimelineValidate, FreezeClipNeedsNoSourceOutOnMultiClipTrack) {
+    // A Freeze (ADR-0032) has no source_out; its extent is freeze_duration, so it
+    // is well-defined on a multi-clip track and must not trip the source_out rule.
+    EXPECT_TRUE(validate_timeline_clips({
+        clip("t", 0, 1000, 1.0, 0),
+        freeze_clip("t", 500, 2000, 1000),  // [1000, 3000) on the timeline
+    }).ok);
+}
+
+TEST(TimelineValidate, FreezeExtentUsesFreezeDurationForOverlap) {
+    // The freeze occupies [1000, 3000); a next clip starting at 2500 overlaps it.
+    auto r = validate_timeline_clips({
+        freeze_clip("t", 500, 2000, 1000),
+        clip("t", 0, 1000, 1.0, 2500),
+    });
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("overlap"), std::string::npos);
 }
 
 TEST(TimelineValidate, NonOverlappingClipsOk) {

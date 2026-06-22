@@ -27,6 +27,14 @@ PlacedClipMap::PlacedClipMap(ClockTime source_in, ClockTime source_out,
     : map_(build_map(source_in, source_out, std::move(curve))),
       tl_start_(timeline_start) {}
 
+PlacedClipMap PlacedClipMap::freeze(ClockTime source_at, ClockTime freeze_duration,
+                                    ClockTime timeline_start) {
+    PlacedClipMap p;
+    p.map_      = ClipTimeMap::freeze(source_at, freeze_duration);
+    p.tl_start_ = timeline_start;
+    return p;
+}
+
 ClockTime PlacedClipMap::timeline_end() const noexcept {
     return tl_start_ + map_.timeline_duration();
 }

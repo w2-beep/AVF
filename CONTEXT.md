@@ -21,7 +21,9 @@ non-overlapping clips; an Effect Track holds time-ranged effects instead.
 A positioned reference to a segment of a source: a source URI plus an in/out
 trim (source-time), a position on a track (timeline-time), and a Speed. Its
 timeline duration is _derived_, not stored: it is the trimmed source span
-remapped through the clip's Speed (at Speed 1.0 they are equal).
+remapped through the clip's Speed (at Speed 1.0 they are equal). The exception
+is a still clip (a Freeze frame, later an imported image): it shows one fixed
+picture and has no intrinsic source span, so it stores its timeline duration.
 _Avoid_: segment (means a GStreamer playback range elsewhere in the codebase).
 
 **PlacedClipMap**:
@@ -51,6 +53,41 @@ time-stretch) consume it through one per-clip monotonic cumulative table that
 maps source-time ↔ timeline-time in both directions. Uniform Speed is a constant
 Speed Curve, so the same engine path serves both. See ADR-0017.
 _Avoid_: velocity (剪映/CapCut UI term — say Speed Curve), speed ramp, time remap.
+
+**Reverse (倒放)**:
+A per-Clip boolean property: the clip plays its trimmed source span backwards.
+Modelled as a mirror on the *source axis* of the clip's time remap — at a given
+timeline-time the source-time runs from `source_out` down to `source_in` — NOT
+as a negative Speed (the Speed Curve stays positive so video frame selection and
+audio stretch never diverge). Trim and Speed Curve apply as usual; only the
+direction of source consumption flips. Orthogonal to Speed magnitude and to
+Pitch Follow. Realised by playing a pre-rendered reversed rendition of the source
+(ADR-0031), so a reversed clip is an ordinary forward clip downstream.
+_Avoid_: negative speed, rewind, backward (reserve "backward" for Step/scrub
+direction).
+
+**Still clip**:
+The shared *shape* of a clip that shows one fixed picture for an explicit,
+*stored* timeline duration, silent — a Freeze frame now, an imported image
+later. A shape, not a runtime mechanism: still clips differ in where the picture
+comes from (a Freeze re-decodes one frame of its source video; an image clip
+decodes an image file). The common property is stored duration (the *Clip*
+exception) and held serving. See ADR-0032.
+_Avoid_: Still Source (retired — there is no separate decoder-less source kind;
+a Freeze uses an ordinary VideoTrackSource), photo.
+
+**Freeze (定格)**:
+A still clip born from the playhead: the user parks the cursor on a frame and
+taps 定格, inserting a clip that holds that one frame — `(source_uri,
+source_in)` — for an explicit stored `freeze_duration`. It is an *ordinary video
+clip* whose time map is a constant remap (`source_at ≡ source_in`); it mounts a
+normal VideoTrackSource under the bounded decoder budget (ADR-0008), and the
+only special behaviour is that VideoTrack *holds* the `source_in` frame across
+the span (emit once, don't stream forward) — the decoder is open but idle. The
+before|Freeze|after split is the host's job (it places three clips). Audio is
+silent across a Freeze. See ADR-0032.
+_Avoid_: pause, hold (overloaded with playback pause), 静帧 alone, Still Source
+(retired mechanism name).
 
 **Pitch Follow (声音变调)**:
 A per-Clip audio flag governing how pitch responds to Speed. Off (the default):

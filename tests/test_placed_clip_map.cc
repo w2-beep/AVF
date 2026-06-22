@@ -87,6 +87,22 @@ TEST(PlacedClipMap, UnresolvedSourceOutIsZeroLengthPlacement) {
     EXPECT_FALSE(p.contains(ClockTime(3 * kSec)));
 }
 
+TEST(PlacedClipMap, FreezeHoldsSourceAcrossPlacedSpan) {
+    // Freeze source 2s for 3s of timeline, placed at t=5s (ADR-0032).
+    PlacedClipMap p = PlacedClipMap::freeze(ClockTime(2 * kSec), ClockTime(3 * kSec),
+                                            ClockTime(5 * kSec));
+
+    EXPECT_EQ(p.timeline_start().nanoseconds(), 5 * kSec);
+    EXPECT_EQ(p.duration().nanoseconds(), 3 * kSec);
+    EXPECT_EQ(p.timeline_end().nanoseconds(), 8 * kSec);
+
+    // Every absolute timeline-time in the placed span resolves to the held frame.
+    EXPECT_EQ(p.source_at_timeline(ClockTime(5 * kSec)).nanoseconds(), 2 * kSec);
+    EXPECT_EQ(p.source_at_timeline(ClockTime(6'500'000'000LL)).nanoseconds(), 2 * kSec);
+    EXPECT_TRUE(p.contains(ClockTime(7 * kSec)));
+    EXPECT_FALSE(p.contains(ClockTime(8 * kSec)));
+}
+
 TEST(PlacedClipMap, UniformCurveConstructorAgrees) {
     // The curve constructor with a constant curve equals the scalar constructor.
     PlacedClipMap scalar(ClockTime(0), ClockTime(6 * kSec), 3.0, ClockTime(kSec));

@@ -1359,8 +1359,19 @@ Result<void> Compositor::open() {
         pt.placed.clear();
         pt.placed.reserve(pt.clips.size());
         for (const auto& c : pt.clips) {
-            pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
-                                   c.timeline_start);
+            // Freeze (ADR-0032): the constant freeze map gives the clip its
+            // [timeline_start, timeline_start + freeze_duration) extent. Without
+            // this the plain ctor sees an invalid source_out and collapses to a
+            // ZERO-length placement, so the plan synth's active_clip_index never
+            // matches in the freeze span and the track is dropped to black.
+            if (c.freeze_duration.is_valid() &&
+                c.freeze_duration.nanoseconds() > 0) {
+                pt.placed.emplace_back(PlacedClipMap::freeze(
+                    c.source_in, c.freeze_duration, c.timeline_start));
+            } else {
+                pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
+                                       c.timeline_start);
+            }
         }
         pt.track = std::make_unique<VideoTrack>(impl_->name + ".track" +
                                            std::to_string(i) + "[" + id + "]");

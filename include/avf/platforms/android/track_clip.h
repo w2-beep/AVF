@@ -45,6 +45,14 @@ struct TrackClip {
     // authoring layer (Editor::prepare); the tracks apply it faithfully.
     double      speed   = 1.0;
 
+    // Freeze frame (定格, ADR-0032). When valid (> 0), this clip is a Freeze: it
+    // holds the single frame at `source_in` still for this timeline duration
+    // (stored, not derived); `source_out` / `speed` are ignored. VideoTrack
+    // serves it from an ordinary VideoTrackSource but holds the `source_in`
+    // frame across the span (emit once, don't stream); AudioTrack contributes
+    // silence for the duration.
+    ClockTime   freeze_duration{kClockTimeNone};
+
     // Per-clip Pitch Follow (声音变调, ADR-0017 / M1-03). Consulted by AudioTrack
     // only. false (default) = pitch preserved across Speed; true = pitch tracks
     // Speed via a 12·log2(Speed)-semitone transpose on the same AudioStretch

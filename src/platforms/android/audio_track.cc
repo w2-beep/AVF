@@ -35,9 +35,17 @@ struct AudioTrack::Impl {
         float       gain  = 1.0f;
         double      speed = 1.0;      // per-clip Speed (ADR-0017)
         bool        pitch_follow = false;  // 声音变调 (ADR-0017 / M1-03)
+        // Freeze frame (定格, ADR-0032). When valid (> 0) this clip is a Freeze:
+        // audio is silent across its stored timeline span (`freeze_duration`),
+        // so the AudioTrack treats it like a gap and never decodes its source.
+        ClockTime   freeze_duration{kClockTimeNone};
         // Placement + Speed remap; built in open() once source_out is resolved.
         // Single source of truth for timeline_end and the absolute remap (ADR-0017).
         PlacedClipMap placed;
+
+        bool is_freeze() const noexcept {
+            return freeze_duration.is_valid() && freeze_duration.nanoseconds() > 0;
+        }
     };
 
     std::string         name;
@@ -297,13 +305,14 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
     impl_->clips.reserve(clips.size());
     for (auto& c : clips) {
         Impl::ClipRt rt;
-        rt.source_uri     = std::move(c.source_uri);
-        rt.source_in      = c.source_in;
-        rt.source_out     = c.source_out;
-        rt.timeline_start = c.timeline_start;
-        rt.gain           = c.gain;
-        rt.speed          = c.speed;
-        rt.pitch_follow   = c.pitch_follow;
+        rt.source_uri      = std::move(c.source_uri);
+        rt.source_in       = c.source_in;
+        rt.source_out      = c.source_out;
+        rt.timeline_start  = c.timeline_start;
+        rt.gain            = c.gain;
+        rt.speed           = c.speed;
+        rt.pitch_follow    = c.pitch_follow;
+        rt.freeze_duration = c.freeze_duration;   // Freeze frame (ADR-0032)
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -314,11 +323,23 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
 
 Result<void> AudioTrack::open() {
     if (impl_->clips.empty()) return fail(ErrorCode::InvalidState, "AudioTrack: no clips");
-    if (auto rc = impl_->activate(0); !rc) return rc;
-    if (!impl_->clips[0].source_out.is_valid()) {
-        impl_->clips[0].source_out = impl_->active_src->duration();
+    // Open the first clip to resolve a missing source_out (single non-Freeze
+    // clip "to end" case). A Freeze (ADR-0032) ignores source_out and decodes no
+    // audio, so don't open a source for it.
+    if (!impl_->clips[0].is_freeze()) {
+        if (auto rc = impl_->activate(0); !rc) return rc;
+        if (!impl_->clips[0].source_out.is_valid()) {
+            impl_->clips[0].source_out = impl_->active_src->duration();
+        }
     }
     for (auto& c : impl_->clips) {
+        if (c.is_freeze()) {
+            // Silent span: the constant freeze map gives the right timeline_end
+            // (freeze_duration) for gap sizing; no source is decoded.
+            c.placed = PlacedClipMap::freeze(c.source_in, c.freeze_duration,
+                                             c.timeline_start);
+            continue;
+        }
         if (!c.source_out.is_valid()) {
             return fail(ErrorCode::InvalidArgument,
                         "AudioTrack: clip missing source_out (required for multi-clip)");
@@ -330,6 +351,13 @@ Result<void> AudioTrack::open() {
     // map is actually applied (ratio should ≈ speed).
     for (int i = 0; i < (int)impl_->clips.size(); ++i) {
         const auto& c = impl_->clips[i];
+        if (c.is_freeze()) {
+            AVF_INFO(TAG, "[%s] clip %d layout: FREEZE (silent) tl=[%lld,%lld]ms",
+                     impl_->name.c_str(), i,
+                     (long long)(c.timeline_start.nanoseconds() / 1'000'000),
+                     (long long)(c.placed.timeline_end().nanoseconds() / 1'000'000));
+            continue;
+        }
         const int64_t src_ms = (c.source_out.nanoseconds() - c.source_in.nanoseconds()) / 1'000'000;
         const int64_t tl0_ms = c.timeline_start.nanoseconds() / 1'000'000;
         const int64_t tl1_ms = c.placed.timeline_end().nanoseconds() / 1'000'000;
@@ -379,6 +407,18 @@ Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) 
         int64_t frames = std::min<int64_t>(kAudioBlockFrames,
                                            ns_to_frames(gap_end - I.cursor_ns));
         if (frames <= 0) frames = kAudioBlockFrames;
+        I.emit_silence(out, frames);
+        return ok();
+    }
+    if (I.clips[ci].is_freeze()) {
+        // Freeze (ADR-0032): silent across its span. Treat like a gap — emit
+        // silence up to the clip's end, decoding no audio. Leave active_ci=-1 so
+        // the next advance_next re-resolves (and keeps emitting silence).
+        const int64_t end = I.clips[ci].placed.timeline_end().nanoseconds();
+        int64_t frames = std::min<int64_t>(kAudioBlockFrames,
+                                           ns_to_frames(end - I.cursor_ns));
+        if (frames <= 0) frames = kAudioBlockFrames;
+        I.active_ci = -1;
         I.emit_silence(out, frames);
         return ok();
     }
@@ -462,6 +502,17 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
 
         // Not streaming: decide what is at the cursor — a clip, a gap, or end.
         const int ci = I.find_clip_at(I.cursor_ns);
+        if (ci >= 0 && I.clips[ci].is_freeze()) {
+            // Freeze (ADR-0032): silent span. Emit silence up to its end without
+            // decoding; cursor walks the span block by block until the next clip.
+            const int64_t end = I.clips[ci].placed.timeline_end().nanoseconds();
+            int64_t frames = std::min<int64_t>(kAudioBlockFrames,
+                                               ns_to_frames(end - I.cursor_ns));
+            if (frames <= 0) frames = 1;  // guard; never stall the cursor
+            I.active_ci = -1;
+            I.emit_silence(out, frames);
+            return ok();
+        }
         if (ci >= 0) {
             if (auto rc = I.activate(ci); !rc) return rc;
             I.active_ci = ci;

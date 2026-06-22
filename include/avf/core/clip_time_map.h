@@ -49,6 +49,12 @@ public:
     ClipTimeMap(ClockTime source_in, ClockTime source_out,
                 std::vector<SpeedPoint> curve);
 
+    // Freeze form (ADR-0032): hold a single source instant `source_at` still for
+    // an explicit `timeline_duration`. The one map whose timeline duration is
+    // stored, not derived (its source span is zero): source_at(·) is constant and
+    // speed_at(·) is 0. Backs a Freeze clip.
+    static ClipTimeMap freeze(ClockTime source_at, ClockTime timeline_duration);
+
     // Derived timeline length of the clip (integral of 1/Speed over the source).
     [[nodiscard]] ClockTime timeline_duration() const noexcept;
 
