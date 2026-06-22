@@ -26,8 +26,10 @@
 #include "avf/core/segment_running_time.h"
 #include "avf/platforms/android/android_jvm.h"
 #include "avf/platforms/android/android_video_frame_meta.h"
+#include "avf/platforms/android/effect_shaders.h"  // kVertexShader/kFrag* GLSL
 #include "avf/platforms/android/gl_surface_texture.h"
 #include "avf/platforms/android/gl_util.h"  // shared GL primitives (issue 0023)
+#include "avf/platforms/android/transition_shaders.h"  // kTxn* GLSL sources
 #include "avf/system/clock.h"
 
 namespace avf {
@@ -50,159 +52,10 @@ constexpr int64_t kPllMaxSlewPerFrameNs  = 250'000;
 constexpr size_t  kMaxQueueDepth         = 1;
 
 // --- shader sources --------------------------------------------------------
-
-constexpr const char* kVertexShader = R"(#version 300 es
-in vec2 a_pos;
-in vec2 a_uv;
-out vec2 v_uv;
-uniform mat4 u_xform;
-void main() {
-    gl_Position = vec4(a_pos, 0.0, 1.0);
-    // u_xform is the 4x4 SurfaceTexture transform; multiply against (uv,0,1).
-    // For non-OES passes u_xform is identity (we pass identity from C++).
-    vec4 t = u_xform * vec4(a_uv, 0.0, 1.0);
-    v_uv = t.xy;
-}
-)";
-
-// OES → sampler2D copy (always pass 0).
-constexpr const char* kFragOES = R"(#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform samplerExternalOES u_tex;
-void main() { frag = texture(u_tex, v_uv); }
-)";
-
-constexpr const char* kFragPassthrough = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_tex;
-void main() { frag = texture(u_tex, v_uv); }
-)";
-
-// Adjustable-intensity grayscale (issue 0019, ADR-0012). u_intensity is the
-// definition's only parameter; its default is 1.0 so historical callers
-// passing just "grayscale" with no params get the original full-strength
-// effect. Intensity 0.0 is a pass-through; values in between desaturate
-// proportionally.
-constexpr const char* kFragGrayscale = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_tex;
-uniform float     u_intensity;
-void main() {
-    vec4  c = texture(u_tex, v_uv);
-    float y = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-    vec3  g = vec3(y);
-    frag = vec4(mix(c.rgb, g, clamp(u_intensity, 0.0, 1.0)), c.a);
-}
-)";
-
-constexpr const char* kFragInvert = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_tex;
-void main() {
-    vec4 c = texture(u_tex, v_uv);
-    frag = vec4(1.0 - c.rgb, c.a);
-}
-)";
-
-// --- Transition Definitions (ADR-0030, gl-transitions two-sampler model) ----
-// Each samples u_from (outgoing picture) + u_to (incoming picture) — both
-// rendered to the canvas premultiplied over transparent black by the executor —
-// and combines them by u_progress ∈ [0,1]. mix()/weighted-sum on premultiplied
-// colour is linear, so these reproduce the prior hand-coded blends.
-
-constexpr const char* kTxnDissolve = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_from;
-uniform sampler2D u_to;
-uniform float     u_progress;
-void main() {
-    frag = mix(texture(u_from, v_uv), texture(u_to, v_uv), u_progress);
-}
-)";
-
-// Fade through black: outgoing fades out over [0,0.5], incoming in over [0.5,1].
-// At p=0.5 both weights are 0 → transparent (lower track / black shows through),
-// matching the prior FadeThroughBlack behaviour.
-constexpr const char* kTxnFade = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_from;
-uniform sampler2D u_to;
-uniform float     u_progress;
-void main() {
-    float wf = clamp(1.0 - 2.0 * u_progress, 0.0, 1.0);
-    float wt = clamp(2.0 * u_progress - 1.0, 0.0, 1.0);
-    frag = texture(u_from, v_uv) * wf + texture(u_to, v_uv) * wt;
-}
-)";
-
-// Hard wipes: a growing region reveals the incoming over the outgoing. The edge
-// expression per direction selects which half-plane shows u_to. NOTE: the up/down
-// pairing assumes v_uv.y origin at the top; if a device check shows them swapped,
-// exchange kTxnWipeUp/kTxnWipeDown (one-line, executor unchanged).
-constexpr const char* kTxnWipeRight = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_from;
-uniform sampler2D u_to;
-uniform float     u_progress;
-void main() {
-    float e = step(v_uv.x, u_progress);
-    frag = mix(texture(u_from, v_uv), texture(u_to, v_uv), e);
-}
-)";
-
-constexpr const char* kTxnWipeLeft = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_from;
-uniform sampler2D u_to;
-uniform float     u_progress;
-void main() {
-    float e = step(1.0 - v_uv.x, u_progress);
-    frag = mix(texture(u_from, v_uv), texture(u_to, v_uv), e);
-}
-)";
-
-constexpr const char* kTxnWipeDown = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_from;
-uniform sampler2D u_to;
-uniform float     u_progress;
-void main() {
-    float e = step(v_uv.y, u_progress);
-    frag = mix(texture(u_from, v_uv), texture(u_to, v_uv), e);
-}
-)";
-
-constexpr const char* kTxnWipeUp = R"(#version 300 es
-precision mediump float;
-in  vec2 v_uv;
-out vec4 frag;
-uniform sampler2D u_from;
-uniform sampler2D u_to;
-uniform float     u_progress;
-void main() {
-    float e = step(1.0 - v_uv.y, u_progress);
-    frag = mix(texture(u_from, v_uv), texture(u_to, v_uv), e);
-}
-)";
+// Effect Definition GLSL (vertex + single-sampler fragment passes) lives in
+// effect_shaders.h; two-sampler Transition Definition GLSL lives in
+// transition_shaders.h (both included above). The registration tables below
+// pair each kFrag*/kTxn* constant with its name + params.
 
 // Full-screen quad lives in gl_util (kGlFullscreenQuad); shader compile/link
 // reuse gl_compile_shader / gl_link_program (issue 0023). The vsink keeps its
@@ -237,6 +90,18 @@ const std::vector<GLTransition>& builtin_transitions() noexcept {
         { "wipe-left",  kTxnWipeLeft,  {} },
         { "wipe-up",    kTxnWipeUp,    {} },
         { "wipe-down",  kTxnWipeDown,  {} },
+        { "crosswarp",  kTxnCrossWarp, {} },
+        { "directional-warp", kTxnDirectionalWarp,
+          { { "u_direction", ParamValue::make_vec2(-1.0f, 1.0f) } } },
+        { "wind",       kTxnWind,
+          { { "u_size", ParamValue::make_float(0.2f) } } },
+        { "ripple",     kTxnRipple,
+          { { "u_amplitude", ParamValue::make_float(100.0f) },
+            { "u_speed",     ParamValue::make_float(50.0f) } } },
+        { "crosshatch", kTxnCrossHatch,
+          { { "u_center",    ParamValue::make_vec2(0.5f, 0.5f) },
+            { "u_threshold", ParamValue::make_float(3.0f) },
+            { "u_fade_edge", ParamValue::make_float(0.1f) } } },
     };
     return kList;
 }
