@@ -29,11 +29,25 @@ const ClockTime    kOneTick{1};  // 1 ns, to land "just inside" a clip's end
 // (proxies are interaction-only so we don't need full res); the sampling
 // intervals are defaults — the Compositor overrides per-track via
 // set_scrub_geometry when the editor's UI zoom changes.
-constexpr int32_t kFillProxyMaxDim       = 960;
+constexpr int32_t kFillProxyMaxDim       = 720;
 constexpr int64_t kDefaultDenseSpanNs    = 10'000'000'000LL;   // ±10s near center
 constexpr int64_t kDefaultDenseIntervalNs = 100'000'000LL;     // 100 ms
 constexpr int64_t kDefaultCoarseIntervalNs = 1'000'000'000LL;  // 1 s
 constexpr std::size_t kDefaultByteBudget = 512ull * 1024 * 1024;
+
+// Warm-source retention (ADR-0008 amendment). Beyond the active clip and the
+// prefetched next clip, keep this many most-recently-retired sources OPEN and
+// revivable, surviving GC, so re-activating a just-crossed clip (the backward-
+// stepping / scrub-across-a-boundary case) skips the cold reopen + keyframe
+// re-decode.
+//
+// =1 is enough: near a Transition the active clip ping-pongs (seek side vs. the
+// incoming side the idle forward decode-ahead streams into when its ~500ms fill
+// crosses the boundary), but at any instant only ONE of the two is non-active,
+// so a single warm slot always holds exactly the one the next step revives —
+// PROVIDED retire/revival key off the source's true clip index (active_src_ci_),
+// not active_ci which a gap / clip-end transiently forces to -1.
+constexpr std::size_t kWarmRetainedSources = 1;
 }  // namespace
 
 struct VideoTrack::Impl {
@@ -454,7 +468,14 @@ struct VideoTrack::Impl {
     // Bounded activation: the streaming clip (active) + a prefetched neighbour.
     std::unique_ptr<VideoTrackSource> active_src;
     std::unique_ptr<VideoTrackSource> next_src;
-    int       active_ci = -1;   // clip index of active_src (-1: none / in a gap)
+    int       active_ci = -1;   // logical playhead clip (-1: none / in a gap)
+    // TRUE clip index of whatever active_src currently holds (-1 only when
+    // active_src is null). Distinct from active_ci, which the gap branch of
+    // get_frame_at / the clip-end branch of advance_next force to -1 while
+    // active_src still holds the just-ended clip. retire_/revival key off THIS
+    // so a source is never mis-tagged as a gap (ci<0) and wrongly GC'd instead
+    // of warm-retained (the every-step cold-reopen near a Transition).
+    int       active_src_ci_ = -1;
     int       next_ci   = -1;   // clip index of next_src   (-1: none)
     int       gap_next_ci = -1; // deferred: after a gap, the clip to resume at
     ClockTime cursor_tl{0};     // timeline pts of the last returned frame
@@ -472,7 +493,12 @@ struct VideoTrack::Impl {
     // through the same texture object. Park retired sources here and let GC
     // (ring-cycle detector) destroy them once their pool is no longer
     // externally referenced.
-    std::deque<std::unique_ptr<VideoTrackSource>> retired_sources_;
+    //
+    // Doubles as the warm-source pool (ADR-0008 amendment): each entry carries
+    // its clip index so activate()/prefetch() can REVIVE a still-open retired
+    // source instead of cold-reopening it. gc_retired_ keeps the
+    // kWarmRetainedSources newest GL-safe entries for this; the rest are freed.
+    std::deque<std::pair<int, std::unique_ptr<VideoTrackSource>>> retired_sources_;
 
     // Async pre-decode of the next clip's in-point. Avoids the synchronous
     // 170ms get_frame_at(source_in) hit inside first_frame() at clip boundary
@@ -519,31 +545,63 @@ struct VideoTrack::Impl {
         if (prefetch_th_.joinable()) prefetch_th_.join();
     }
 
-    // GC retired sources whose pool no longer has any externally-held lease:
-    // safe to destroy now without yanking the rug out from under a ring frame.
-    // Called on every activate() — bounded by the number of clips, so cheap.
+    // GC retired sources, with warm retention (ADR-0008 amendment). Two reasons
+    // to keep a retired source alive:
+    //   1. GL safety: its pool textures may still be referenced by the pump ring
+    //      (pool_leases_unique() == false) — destroying it would glDeleteTextures
+    //      a live ring texture (the historic clip-boundary "black flash").
+    //   2. Warmth: even when GL-safe, retain the kWarmRetainedSources NEWEST so
+    //      activate()/prefetch() can revive (no cold reopen, cache often hot).
+    // Everything else is freed. Called on every activate() — bounded, cheap.
     void gc_retired_() {
-        size_t freed = 0;
-        auto it = retired_sources_.begin();
-        while (it != retired_sources_.end()) {
-            if (!*it || (*it)->pool_leases_unique()) {
-                it = retired_sources_.erase(it);
-                ++freed;
+        size_t warm_budget = kWarmRetainedSources;
+        size_t freed       = 0;
+        std::deque<std::pair<int, std::unique_ptr<VideoTrackSource>>> kept;
+        // Walk newest→oldest so the warm budget retains the most recent sources.
+        for (auto it = retired_sources_.rbegin(); it != retired_sources_.rend();
+             ++it) {
+            const bool gl_safe = !it->second || it->second->pool_leases_unique();
+            if (!gl_safe) {
+                kept.push_front(std::move(*it));            // keep: GL safety
+            } else if (warm_budget > 0 && it->second && it->first >= 0) {
+                // Warm pool is for real clips only; gap/black sources (ci < 0)
+                // are never revived, so don't let them consume a warm slot.
+                --warm_budget;
+                kept.push_front(std::move(*it));            // keep: warm pool
             } else {
-                ++it;
+                ++freed;                                    // free (dtor here)
             }
         }
+        retired_sources_ = std::move(kept);
         if (freed) {
             AVF_INFO(TAG, "[%s] gc_retired: freed %zu source(s) (still %zu held)",
                      name.c_str(), freed, retired_sources_.size());
         }
     }
 
-    void retire_(std::unique_ptr<VideoTrackSource> s) {
+    void retire_(int ci, std::unique_ptr<VideoTrackSource> s) {
         if (!s) return;
-        AVF_INFO(TAG, "[%s] retire source (queued for GC; %zu in flight)",
-                 name.c_str(), retired_sources_.size() + 1);
-        retired_sources_.push_back(std::move(s));
+        AVF_INFO(TAG, "[%s] retire source clip %d (warm pool / GC; %zu in flight)",
+                 name.c_str(), ci, retired_sources_.size() + 1);
+        retired_sources_.push_back({ci, std::move(s)});
+    }
+
+    // Revive a still-open retired source for clip `ci` from the warm pool, or
+    // nullptr if none. Avoids make_source (codec open) and usually a keyframe
+    // re-decode (the source's GlFrameCache is typically still hot). Searches
+    // newest-first so the most recently retired source wins.
+    std::unique_ptr<VideoTrackSource> take_retired_(int ci) {
+        for (auto it = retired_sources_.rbegin(); it != retired_sources_.rend();
+             ++it) {
+            if (it->first == ci && it->second) {
+                auto s = std::move(it->second);
+                retired_sources_.erase(std::next(it).base());
+                AVF_INFO(TAG, "[%s] revive clip %d from warm pool (no reopen)",
+                         name.c_str(), ci);
+                return s;
+            }
+        }
+        return nullptr;
     }
 
     // Make active_src serve clip `ci`, reusing the prefetched next_src if it
@@ -552,23 +610,39 @@ struct VideoTrack::Impl {
     // prefetch thread before mutating next_src so the worker never reads a
     // dangling pointer.
     Result<void> activate(int ci) {
-        if (active_ci == ci && active_src) { prefetch(ci + 1); return ok(); }
+        // active_src already holds clip ci (even if active_ci was forced to -1 by
+        // a gap / clip-end): just re-adopt it, no retire/reopen.
+        if (active_src && active_src_ci_ == ci) {
+            active_ci = ci;
+            prefetch(ci + 1);
+            return ok();
+        }
 
         wait_prefetch_();   // safe to mutate next_src now
 
         if (next_ci == ci && next_src) {
-            retire_(std::move(active_src));
+            retire_(active_src_ci_, std::move(active_src));
             active_src = std::move(next_src);
             next_ci = -1;
+        } else if (auto warm = take_retired_(ci)) {
+            // Warm pool hit (ADR-0008 amendment): the just-crossed clip is still
+            // open — revive it instead of reopening. This is the backward-step /
+            // scrub-across-a-boundary fast path.
+            retire_(active_src_ci_, std::move(active_src));
+            next_src.reset(); next_ci = -1;
+            active_src = std::move(warm);
         } else {
-            retire_(std::move(active_src));
+            retire_(active_src_ci_, std::move(active_src));
             // Stale prefetch (next_src points at the wrong clip): drop it.
             next_src.reset(); next_ci = -1;
+            AVF_INFO(TAG, "[%s] cold reopen clip %d (no prefetch/warm source to "
+                          "reuse)", name.c_str(), ci);
             auto s = make_source(ci);
             if (!s) return fail(ErrorCode::IoFailed, "VideoTrack: clip open failed");
             active_src = std::move(s);
         }
-        active_ci = ci;
+        active_ci     = ci;
+        active_src_ci_ = ci;   // active_src now genuinely holds clip ci
         gc_retired_();
         prefetch(ci + 1);
         return ok();
@@ -589,7 +663,11 @@ struct VideoTrack::Impl {
         if (next_ci == ci && next_src) return;   // already armed for this clip
 
         wait_prefetch_();   // any prior worker is done with the old next_src
-        auto s = make_source(ci);
+        // Prefer a warm-pool revival over a fresh open (ADR-0008 amendment): a
+        // back-and-forth scrub retires clip N then immediately prefetches it as
+        // the neighbour — reuse the still-open source instead of reopening.
+        auto s = take_retired_(ci);
+        if (!s) s = make_source(ci);
         if (!s) { next_src.reset(); next_ci = -1; return; }
         next_src = std::move(s);
         next_ci  = ci;
@@ -736,7 +814,8 @@ void VideoTrack::close() {
     // teardown's defensive retire path keeps still-referenced textures alive
     // via lease-owned cleanup if anything slipped through.
     impl_->retired_sources_.clear();
-    impl_->active_ci = impl_->next_ci = impl_->gap_next_ci = -1;
+    impl_->active_ci = impl_->active_src_ci_ = impl_->next_ci =
+        impl_->gap_next_ci = -1;
     impl_->opened = false;
 }
 

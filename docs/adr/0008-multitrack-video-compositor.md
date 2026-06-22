@@ -32,6 +32,38 @@ Build the interior of the by-time pull tree (ADR-0003) for video:
   clip covering T and closes far ones; the active set stays ≤2 per track. This
   bounds MediaCodec usage to ~2 × tracks (a known constraint with many tracks).
 
+  - **Amendment (warm-source retention).** The ≤2 budget assumed forward motion:
+    crossing a boundary retires the old clip's source and (once its textures
+    leave the pump ring) destroys it. Backward stepping / scrubbing across a
+    boundary then pays a **cold reopen + keyframe re-decode** every step, because
+    the idle forward decode-ahead (ADR-0011/0018) streams past the boundary and
+    retires the clip the user is still stepping within. This is acute at a
+    Transition (ADR-0029): the outgoing clip is reopened on *every* backward step
+    in the window (~280ms/step measured). Fix: keep the **`kWarmRetainedSources`
+    most-recently-retired sources OPEN and revivable** (keyed by clip index),
+    surviving GC. `activate()`/`prefetch()` revive from this warm pool instead of
+    reopening — no codec open, and the source's `GlFrameCache` is usually still
+    hot so the decode is skipped too. This raises the ceiling to **~3
+    `VideoTrackSource`s per track** (active + prefetched-next + 1 warm-retained),
+    i.e. **~3 × tracks** MediaCodec instances. The extra slot only materialises
+    when a clip exists *after* the boundary (otherwise the prefetch slot is empty
+    and the open count stays at 2).
+
+    `kWarmRetainedSources = 1` suffices because near a Transition the active clip
+    ping-pongs between the seek/live (outgoing) side and the incoming side that
+    the idle forward decode-ahead (`do_warm`) streams into when its ~500ms fill
+    crosses the boundary — but at any instant only ONE of the two is non-active,
+    so a single warm slot always holds exactly the one the next step revives.
+    This hinges on retire/revival keying off the source's **true clip index**
+    (`active_src_ci_`), not `active_ci`: a gap (`get_frame_at`) or clip-end
+    (`advance_next`) transiently forces `active_ci` to -1 while `active_src` still
+    holds the just-ended clip, so keying off `active_ci` mis-tagged the retired
+    source as a gap (ci<0) — it was then neither revivable nor warm-retained, and
+    got GC'd, which is what made the outgoing clip cold-reopen on *every* step.
+    GL safety is unchanged: retired sources whose textures are still
+    ring-referenced are never destroyed (reviving never tears down); the warm
+    slot only delays destruction of a *GL-safe* source.
+
 - **Compositor blend.** The `Compositor` is the pull-tree root: it pulls one
   frame from each active track at T and composites top-down with **z-order =
   track order** (later track on top), **"over" blending with a per-clip
@@ -62,4 +94,7 @@ For a single track / single clip the Compositor is a pass-through over one
 - The blocking `get_frame_at` at the Compositor root cascades to each active
   VideoTrack/VideoTrackSource (ADR-0003); it runs on the timeline worker, never the UI.
 - Decoder budget couples to the audio activation budget (ADR-0007); both cap the
-  open per-clip sources near a boundary.
+  open per-clip sources near a boundary. The warm-source amendment raises the
+  video cap to ~3 × tracks; audio (ADR-0007) is unchanged at ~2 unless it adopts
+  the same retention. Revisit `kWarmRetainedSources` if many-track projects hit
+  the hardware decoder ceiling.
