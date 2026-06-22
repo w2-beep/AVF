@@ -40,8 +40,10 @@ namespace {
 const char* const TAG = "avf::VideoTrackSource";
 
 // Default decoded-frame cache budget (textures). One GOP-aligned window's
-// worth; eviction policy refined in Step 4. 1080p RGBA ~8MB each.
-constexpr size_t kDefaultCacheBudget = 32;
+// worth; eviction policy refined in Step 4. 1080p RGBA ~8MB each. 64 keeps a
+// wider GOP window resident for offline reverse materialization without making
+// the ordinary preview path depend on a new cache mode.
+constexpr size_t kDefaultCacheBudget = 64;
 
 // --- blit shaders (OES external -> 2D, mirrors the GL sink's pass 0) -------
 constexpr const char* kVertexShader = R"(#version 300 es

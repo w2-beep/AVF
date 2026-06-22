@@ -157,6 +157,16 @@ struct ClipDescriptor {
     // silent across a Freeze. Default kClockTimeNone = an ordinary clip.
     ClockTime freeze_duration{kClockTimeNone};
 
+    // Reverse (剪映's 倒放, ADR-0031). When true, this clip plays its trimmed
+    // source span BACKWARDS. Realised by materialising a reversed rendition of
+    // the WHOLE source (same duration), then playing that file forward with the
+    // trim mirrored ([in,out) -> [D-out, D-in)) — so a reversed clip is an
+    // ordinary forward clip downstream and composes with Speed / trim / effects
+    // / transitions. The rendition is produced by Editor::materialize_reversals()
+    // (host-triggered, async) into the work dir; prepare() FAILS if a reversed
+    // clip's rendition is missing. Default false = forward. Ignored for Freeze.
+    bool reversed = false;
+
     // Per-clip Pitch Follow (剪映's 声音变调, ADR-0017 / M1-03). Default OFF =
     // pitch preserved as Speed changes (the common path). ON = pitch tracks
     // Speed (faster is higher-pitched, the "chipmunk" effect), realised through
@@ -388,6 +398,23 @@ class Editor {
     Result<void> start_export(ExportConfig config,
                               ProgressCallback progress_cb,
                               DoneCallback     done_cb);
+
+    // --- Reverse (倒放, ADR-0031) ------------------------------------------
+    // Where the engine writes derived media (reversed renditions). Must be a
+    // host-owned, writable directory (typically the app cache dir). Set before
+    // materialize_reversals() / prepare(); the engine never deletes from it
+    // (cleanup is the host's). Reversed renditions land under <dir>/reversed/.
+    Result<void> set_work_dir(std::string dir);
+
+    // Produce a reversed rendition for every `reversed` clip that lacks a cached
+    // one, then report completion. Mirrors start_export: async (returns after
+    // kicking off a worker), progress in [0,1] across all pending renditions,
+    // done(success, message) at the end. An existing rendition (keyed by
+    // source_uri) is reused, so repeated calls are cheap. Requires a work dir.
+    // prepare() reads the cache this fills; call this (and await done) before
+    // prepare() when any clip is reversed.
+    Result<void> materialize_reversals(ProgressCallback progress_cb,
+                                       DoneCallback     done_cb);
 
     // --- preview callbacks (mirror avf::Player so wiring is symmetric) -----
     using ErrorCallback              = std::function<void(int code, const std::string& message)>;

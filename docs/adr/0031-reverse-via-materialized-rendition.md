@@ -1,6 +1,8 @@
 # Reverse: a pre-rendered reversed rendition, not live reverse decode
 
-Status: proposed (design only — not yet implemented)
+Status: accepted (implemented — core `mirror_reversed_trim`, Android
+`materialize_reversed_rendition`, `Editor::set_work_dir` /
+`materialize_reversals`, prepare() swap)
 
 ## Context
 

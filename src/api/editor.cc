@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,6 +19,7 @@
 
 #include "avf/core/clip_time_map.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/reverse_trim_mirror.h"
 #include "avf/core/timeline_validate.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
@@ -31,6 +34,8 @@
 #include "avf/platforms/android/compositor.h"
 #include "avf/platforms/android/export_session.h"
 #include "avf/platforms/android/mixer.h"
+#include "avf/platforms/android/reverse_materialize.h"
+#include "avf/platforms/ffmpeg/ffmpeg_demux.h"
 #endif
 
 namespace avf {
@@ -271,6 +276,25 @@ struct Editor::Impl {
     int                                   proj_w_ = 0;
     int                                   proj_h_ = 0;
 
+    // Reverse (倒放, ADR-0031). Host-owned work dir where reversed renditions
+    // are written/cached; the materialize worker reverses each pending source
+    // into <work_dir_>/reversed/<hash(source_uri)>.mp4 and prepare() maps a
+    // reversed clip to that file (failing fast if it is missing).
+    std::string                           work_dir_;
+    std::thread                           reverse_thread_;
+    std::atomic<bool>                     reverse_running_{false};
+    std::atomic<bool>                     reverse_cancel_{false};
+
+    // Cache path for a source's reversed rendition (keyed by source_uri). Empty
+    // when no work dir is set.
+    [[nodiscard]] std::string rendition_path(const std::string& source_uri) const {
+        if (work_dir_.empty()) return {};
+        const auto h = std::hash<std::string>{}(source_uri);
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016zx", h);
+        return work_dir_ + "/reversed/" + hex + ".mp4";
+    }
+
     // Build the lean preview graph: GL sink brought to PAUSED for EGL/present
     // only (no push video branch) + audio sink brought to PAUSED for the master
     // clock (the asink ring is fed by the audio_loop pulling tl_mixer; ADR-0007
@@ -339,6 +363,9 @@ Editor::~Editor() {
     // Tear down a prepared timeline (worker owns the VideoTrackSource + references
     // the sink; teardown_timeline joins the worker then drops the pipeline).
     if (impl_->prepared_tl || impl_->tl_active) impl_->teardown_timeline();
+    // Stop a running reverse materialization and join its worker (ADR-0031).
+    impl_->reverse_cancel_.store(true, std::memory_order_release);
+    if (impl_->reverse_thread_.joinable()) impl_->reverse_thread_.join();
 #endif
     if (impl_->pipeline) {
         (void)impl_->pipeline->change_state(State::Null);
@@ -1235,6 +1262,44 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.source_in      = c.source_in.is_valid()      ? c.source_in      : ClockTime(0);
         tc.source_out     = c.source_out;
         tc.timeline_start = c.timeline_start.is_valid() ? c.timeline_start : ClockTime(0);
+
+        // Reverse (倒放, ADR-0031): a reversed clip plays the reversed rendition
+        // FORWARD. Swap source_uri -> the cached rendition and mirror the trim
+        // ([in,out) -> [D-out, D-in)). Fail fast if the rendition is missing —
+        // materialize_reversals() must have produced it first. Ignored for a
+        // Freeze (still clip). The rest of the pipeline sees an ordinary clip.
+        if (c.reversed && !c.freeze_duration.is_valid()) {
+            if (work_dir_.empty()) {
+                return fail(ErrorCode::InvalidState,
+                            "reverse: no work dir; call set_work_dir() first");
+            }
+            const std::string rpath = rendition_path(c.source_uri);
+            if (rpath.empty() || !std::filesystem::exists(rpath)) {
+                return fail(ErrorCode::InvalidState,
+                            "reverse: rendition missing for '" + c.source_uri +
+                                "'; call materialize_reversals() first");
+            }
+            ffmpeg::FfmpegDemux probe("reverse-probe");
+            probe.set_source_url(rpath);
+            int64_t d_ns = 0;
+            // open_input() (which reads the container duration) runs on the
+            // READY -> PAUSED transition, not NULL -> READY — so the probe must
+            // reach PAUSED before duration() is valid.
+            if (probe.change_state(State::Paused) != StateChangeReturn::Failure) {
+                const ClockTime pd = probe.duration();
+                d_ns = pd.is_valid() ? pd.nanoseconds() : 0;
+            }
+            probe.change_state(State::Null);
+            if (d_ns <= 0) {
+                return fail(ErrorCode::InvalidState,
+                            "reverse: rendition has no duration: " + rpath);
+            }
+            const ReversedTrim m =
+                mirror_reversed_trim(c.source_in, c.source_out, ClockTime(d_ns));
+            tc.source_uri = rpath;
+            tc.source_in  = m.source_in;
+            tc.source_out = m.source_out;
+        }
         tc.gain           = c.gain;
         // Authoring-layer Speed clamp (ADR-0017): the ONLY place Speed is
         // clamped. Downstream (ClipTimeMap, AudioStretch) apply it faithfully so
@@ -1725,6 +1790,92 @@ std::size_t Editor::scrub_proxy_count() const {
     return impl_->tl_comp->scrub_proxy_count();
 }
 
+Result<void> Editor::set_work_dir(std::string dir) {
+    if (dir.empty()) {
+        return fail(ErrorCode::InvalidArgument, "set_work_dir: empty dir");
+    }
+    impl_->work_dir_ = std::move(dir);
+    return ok();
+}
+
+Result<void> Editor::materialize_reversals(ProgressCallback progress_cb,
+                                           DoneCallback     done_cb) {
+    if (impl_->work_dir_.empty()) {
+        return fail(ErrorCode::InvalidState,
+                    "materialize_reversals: no work dir; call set_work_dir()");
+    }
+    if (impl_->reverse_running_.load(std::memory_order_acquire)) {
+        return fail(ErrorCode::InvalidState, "reverse materialization already running");
+    }
+    // A previous worker may have finished but not been joined yet.
+    if (impl_->reverse_thread_.joinable()) impl_->reverse_thread_.join();
+
+    // Collect the DISTINCT sources of reversed clips that still lack a rendition.
+    std::vector<std::pair<std::string, std::string>> pending;  // {source_uri, out}
+    for (const auto& c : impl_->clips) {
+        if (!c.reversed || c.freeze_duration.is_valid()) continue;
+        const std::string out = impl_->rendition_path(c.source_uri);
+        if (out.empty() || std::filesystem::exists(out)) continue;
+        const bool seen = std::any_of(
+            pending.begin(), pending.end(),
+            [&](const auto& p) { return p.first == c.source_uri; });
+        if (!seen) pending.emplace_back(c.source_uri, out);
+    }
+
+    Impl* impl = impl_.get();
+    auto report_done = [impl, done_cb](bool ok_done, std::string msg) {
+        if (done_cb) {
+            impl->post_to_notify(
+                [done_cb, ok_done, msg = std::move(msg)] { done_cb(ok_done, msg); });
+        }
+    };
+
+    if (pending.empty()) {
+        // Nothing to do (all cached) — report success without spawning a worker.
+        report_done(true, "no reversals pending");
+        return ok();
+    }
+
+    impl->reverse_cancel_.store(false, std::memory_order_release);
+    impl->reverse_running_.store(true, std::memory_order_release);
+    impl->reverse_thread_ = std::thread([impl, pending = std::move(pending),
+                                         progress_cb, report_done] {
+        const double n = static_cast<double>(pending.size());
+        bool all_ok = true;
+        std::string err;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (impl->reverse_cancel_.load(std::memory_order_acquire)) {
+                all_ok = false;
+                err = "cancelled";
+                break;
+            }
+            // Ensure <work_dir>/reversed/ exists.
+            std::error_code ec;
+            std::filesystem::create_directories(
+                std::filesystem::path(pending[i].second).parent_path(), ec);
+
+            auto file_progress = [impl, progress_cb, i, n](double p) {
+                if (progress_cb) {
+                    const double overall = (static_cast<double>(i) + p) / n;
+                    impl->post_to_notify(
+                        [progress_cb, overall] { progress_cb(overall); });
+                }
+            };
+            auto rc = android::materialize_reversed_rendition(
+                pending[i].first, pending[i].second, file_progress,
+                impl->reverse_cancel_);
+            if (!rc) {
+                all_ok = false;
+                err = rc.error().message();
+                break;
+            }
+        }
+        impl->reverse_running_.store(false, std::memory_order_release);
+        report_done(all_ok, all_ok ? std::string("reversals ready") : err);
+    });
+    return ok();
+}
+
 #else  // non-Android host build
 
 Result<void> Editor::set_preview_surface(void*) {
@@ -1749,6 +1900,12 @@ ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }
 ClockTime Editor::position() const { return ClockTime{kClockTimeNone}; }
 Result<void> Editor::start_export(ExportConfig, ProgressCallback, DoneCallback) {
     return fail(ErrorCode::NotSupported, "Editor export requires Android backend");
+}
+Result<void> Editor::set_work_dir(std::string) {
+    return fail(ErrorCode::NotSupported, "Editor reverse requires Android backend");
+}
+Result<void> Editor::materialize_reversals(ProgressCallback, DoneCallback) {
+    return fail(ErrorCode::NotSupported, "Editor reverse requires Android backend");
 }
 std::size_t Editor::scrub_proxy_count() const { return 0; }
 

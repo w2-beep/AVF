@@ -66,6 +66,17 @@ Pitch Follow. Realised by playing a pre-rendered reversed rendition of the sourc
 _Avoid_: negative speed, rewind, backward (reserve "backward" for Step/scrub
 direction).
 
+**Reversed rendition**:
+The derived media file a Reverse clip actually reads — the *whole* source
+re-encoded so its frames and audio run backwards, keyed by `source_uri` and
+cached at `<work_dir>/reversed/<hash>.mp4`. Produced once, offline, by
+`Editor::materialize_reversals()` (host-triggered, async, mirrors
+`start_export`); `prepare()` swaps a reversed clip's source to it and mirrors the
+trim (`mirror_reversed_trim`, core), then it is an ordinary forward clip. The
+engine never deletes it — the **work dir** is host-owned (`set_work_dir`). The
+first derived media the engine writes (ADR-0031). _Avoid_: cache (overloaded —
+say reversed rendition or work dir).
+
 **Still clip**:
 The shared *shape* of a clip that shows one fixed picture for an explicit,
 *stored* timeline duration, silent — a Freeze frame now, an imported image

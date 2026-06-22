@@ -101,6 +101,7 @@ set(AVF_ANDROID_SOURCES
     android_audio_encoder.cc
     android_camera_src.cc
     export_session.cc
+    reverse_materialize.cc
     plugin.cc)
 
 list(TRANSFORM AVF_ANDROID_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
