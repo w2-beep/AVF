@@ -3,12 +3,13 @@
 // (and audio) in reverse into a normal mp4 so a reversed clip can later play
 // that file FORWARD like any other clip.
 //
-// Single-source and synchronous: it brings up its own master GL context, a
-// VideoTrackSource (random-access, sampled backward via get_frame_at), an
-// AudioTrackSource (decoded forward then sample-reversed), a video + audio
-// encoder, and an FfmpegMuxSink — mirroring ExportSession's proven wiring but
-// without a timeline Compositor/Mixer. The caller (Editor::materialize_reversals)
-// runs this on a worker thread and aggregates progress across pending files.
+// Single-source and synchronous: it drives an EncodeSink (the shared write-out端
+// — master GL context, video + audio encoder, muxer, finalize) with a
+// VideoTrackSource (random-access, sampled backward via get_frame_at) for the
+// reversed frames and an AudioTrackSource (decoded forward then sample-reversed)
+// for the reversed audio — the same EncodeSink ExportSession uses, but with no
+// timeline Compositor/Mixer. The caller (Editor::materialize_reversals) runs
+// this on a worker thread and aggregates progress across pending files.
 //
 // Android-only (uses MediaCodec encoders + EGL). The host build is not provided.
 #pragma once

@@ -77,6 +77,17 @@ engine never deletes it — the **work dir** is host-owned (`set_work_dir`). The
 first derived media the engine writes (ADR-0031). _Avoid_: cache (overloaded —
 say reversed rendition or work dir).
 
+**EncodeSink (编码写出端)**:
+The shared offline write-out端 that turns a stream of source frames + audio into
+an encoded mp4 — it owns the master GL context (EGL_RECORDABLE, wrapping the
+video encoder's input Surface), the video + audio encoders, the muxer, and the
+finalize wait. Both Export (timeline composite) and Reverse materialization drive
+the same EncodeSink; what each *caller* keeps is only what differs — where frames
+come from (Compositor lockstep vs backward sampling), where audio comes from
+(Mixer vs in-memory reversed decode), the fit policy (AspectFit vs Stretch), and
+its own threading. _Avoid_: transcoder (Export is not a transcode — it composites
+a timeline), encoder (it's the whole encode+mux write-out, not one codec).
+
 **Still clip**:
 The shared *shape* of a clip that shows one fixed picture for an explicit,
 *stored* timeline duration, silent — a Freeze frame now, an imported image

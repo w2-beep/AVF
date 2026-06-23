@@ -100,6 +100,7 @@ set(AVF_ANDROID_SOURCES
     android_video_encoder.cc
     android_audio_encoder.cc
     android_camera_src.cc
+    encode_sink.cc
     export_session.cc
     reverse_materialize.cc
     plugin.cc)
