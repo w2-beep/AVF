@@ -27,7 +27,9 @@ namespace android {
 
 // Reverse `source_uri` into `output_path` (an .mp4). `progress` is invoked with
 // this file's completion in [0,1]; `cancel` is polled between frames and aborts
-// early (leaving a partial/!ok result). Overwrites output_path if it exists.
+// early. Writes to a temp file and renames onto `output_path` only on success,
+// so a cancelled/failed run leaves NO file at `output_path` (never a truncated
+// one). Overwrites output_path if it already exists.
 Result<void> materialize_reversed_rendition(
     const std::string& source_uri, const std::string& output_path,
     const std::function<void(double)>& progress, const std::atomic<bool>& cancel);

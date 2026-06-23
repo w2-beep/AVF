@@ -1,6 +1,8 @@
 # Freeze frame: a still clip with a stored duration
 
-Status: proposed (design only — not yet implemented)
+Status: accepted (implemented — core `ClipTimeMap::freeze` /
+`PlacedClipMap::freeze`, `ClipDescriptor::freeze_duration`, VideoTrack held
+serving, AudioTrack silence, Compositor placement)
 
 ## Context
 

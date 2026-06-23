@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <thread>
 #include <vector>
 
@@ -68,7 +69,12 @@ Result<void> materialize_reversed_rendition(
     vp.bitrate_bps = bitrate;
     vp.fit         = FitPolicy::Stretch;  // rendition keeps the source's exact dims
     EncodeAudioParams ap;                 // 48 kHz stereo, 192 kbps defaults
-    if (auto rc = sink.open(vp, ap, output_path); !rc) {
+    // Write to a temp path and rename onto `output_path` only on success, so a
+    // cancelled/failed run never leaves a truncated file at the rendition path
+    // (prepare()'s fail-fast only checks existence — a partial file there would
+    // be read as a valid rendition).
+    const std::string tmp_path = output_path + ".tmp";
+    if (auto rc = sink.open(vp, ap, tmp_path); !rc) {
         vsrc.close();
         return fail(ErrorCode::InvalidState,
                     "reverse: encode sink open failed: " + rc.error().message());
@@ -171,10 +177,28 @@ Result<void> materialize_reversed_rendition(
     } else if (!fin) {
         err = fin.error().message();
     } else {
-        ok_done = true;
+        // Atomically publish the completed file onto the rendition path. The mux
+        // fd may still be open (the sink tears down at scope exit) — renaming an
+        // open file is safe on POSIX/Android: it only swaps the directory entry,
+        // the fd keeps writing to the same inode.
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, output_path, ec);
+        if (ec) {
+            err = "reverse: publish rename failed: " + ec.message();
+        } else {
+            ok_done = true;
+        }
     }
     AVF_INFO(TAG, "reverse done: ok=%d frames=%lld %s", ok_done, (long long)emitted,
              ok_done ? output_path.c_str() : err.c_str());
+
+    // Never leave a partial file behind: on any failure/cancel the temp file is
+    // removed, and `output_path` was never written (we only rename onto it on
+    // success), so prepare()'s fail-fast can't pick up a truncated rendition.
+    if (!ok_done) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+    }
 
     // Close the frame source BEFORE the sink tears down the shared GL context.
     vsrc.close();

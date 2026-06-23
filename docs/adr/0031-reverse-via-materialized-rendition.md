@@ -69,8 +69,10 @@ reverse, then the clip plays that file *forward* like any other clip.
   is an ordinary forward clip. `ClipTimeMap` / `PlacedClipMap` / `Compositor` /
   `VideoTrack` are unchanged, and Reverse composes with Speed / transitions /
   effects for free. The offline reverse encoder reuses the existing
-  encoder + mux elements and drives `VideoTrackSource::step_backward` from the
-  source's tail to emit frames in reverse — almost no new decode code.
+  encoder + mux elements (now the shared `EncodeSink` write-out端) and samples
+  the source backward via `VideoTrackSource::get_frame_at` on an fps grid (from
+  the source's tail toward its head) to emit frames in reverse — almost no new
+  decode code.
 
 ## Consequences
 
