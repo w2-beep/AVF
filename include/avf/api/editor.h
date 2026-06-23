@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "avf/core/clock_time.h"
+#include "avf/core/property_curve.h"
 #include "avf/core/result.h"
 
 namespace avf {
@@ -109,6 +110,23 @@ struct TransitionInstance {
     /*implicit*/ TransitionInstance(std::string n) : name(std::move(n)) {}
     TransitionInstance(std::string n, std::map<std::string, ParamValue> p)
         : name(std::move(n)), params(std::move(p)) {}
+};
+
+// Which per-clip property a Property Curve animates (ADR-0033). MVP covers the
+// pure scalars that need no Layout change; transform (TranslateX/Y, Scale,
+// Rotation) and per-Effect-parameter channels are added later without changing
+// this list's shape.
+enum class AnimChannel : std::uint8_t {
+    Opacity,  // video, [0,1]
+    Gain,     // audio, linear gain
+};
+
+// One animated property on a clip (ADR-0033): a channel-tagged Property Curve.
+// A clip carries zero or more; a channel with no AnimatedProperty uses the
+// matching scalar field on ClipDescriptor as a constant (full back-compat).
+struct AnimatedProperty {
+    AnimChannel   channel = AnimChannel::Opacity;
+    PropertyCurve curve;
 };
 
 struct ClipDescriptor {
@@ -214,6 +232,13 @@ struct ClipDescriptor {
         }
     };
     DstRect dst_rect;
+
+    // Keyframe animation (ADR-0033). Each entry animates one channel (Opacity,
+    // Gain) as a Property Curve of source-time; channels with no entry use the
+    // scalar fields above as constants. Keyframes are source-time anchored, so
+    // they stick to content under trim / Speed / Reverse (mirrored at prepare).
+    // M1 honours Opacity (video) and Gain (audio); other channels are reserved.
+    std::vector<AnimatedProperty> animated_properties;
 };
 
 struct ExportConfig {

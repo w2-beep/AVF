@@ -921,8 +921,9 @@ struct Compositor::Impl {
             st.clips.reserve(pt.clips.size());
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 SynthClip sc;
-                sc.placed  = pt.placed[j];
-                sc.opacity = pt.clips[j].opacity;
+                sc.placed        = pt.placed[j];
+                sc.opacity       = pt.clips[j].opacity;
+                sc.opacity_curve = pt.clips[j].opacity_curve;  // animated (ADR-0033)
                 st.clips.push_back(std::move(sc));
             }
             synth_tracks.push_back(std::move(st));

@@ -61,4 +61,15 @@ struct AudioBlockTrim {
 void audio_apply_gain(const float* src, float* dst, size_t n,
                       float gain) noexcept;
 
+// Scale `frames` interleaved frames (each `channels` samples) by a gain that
+// ramps LINEARLY across the block — the per-block realisation of an animated
+// Gain Property Curve (ADR-0033). It avoids the zipper step a per-block constant
+// would leave at block edges. `gain0` is the gain at the FIRST frame; `gain1` is
+// the gain one frame PAST the block's last (i.e. the next block's first), so
+// frame f uses `gain0 + (gain1 - gain0) * f / frames` and adjacent blocks join
+// seamlessly. `gain0 == gain1` is the constant case (≡ audio_apply_gain). A
+// single frame uses `gain0`. Both channels of a frame share its gain.
+void audio_apply_gain_ramp(const float* src, float* dst, size_t frames,
+                           int channels, float gain0, float gain1) noexcept;
+
 }  // namespace avf

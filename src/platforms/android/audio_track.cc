@@ -35,6 +35,9 @@ struct AudioTrack::Impl {
         float       gain  = 1.0f;
         double      speed = 1.0;      // per-clip Speed (ADR-0017)
         bool        pitch_follow = false;  // 声音变调 (ADR-0017 / M1-03)
+        // Animated Gain (Property Curve, ADR-0033). Empty = use the scalar `gain`
+        // as a constant; non-empty overrides it, evaluated per block as a ramp.
+        PropertyCurve gain_curve;
         // Freeze frame (定格, ADR-0032). When valid (> 0) this clip is a Freeze:
         // audio is silent across its stored timeline span (`freeze_duration`),
         // so the AudioTrack treats it like a gap and never decodes its source.
@@ -279,10 +282,20 @@ struct AudioTrack::Impl {
         }
         const auto first = blk.samples.begin();
         const auto last  = blk.samples.begin() + n * kAudioChannels;
-        if (audio_gain_is_unity(c.gain)) {
+        const size_t total = static_cast<size_t>(n) * kAudioChannels;
+        if (!c.gain_curve.empty()) {
+            // Animated Gain (ADR-0033): ramp the gain across the block from its
+            // start to its end source-time so an animated envelope is smooth (no
+            // zipper at block edges). The curve overrides the scalar `gain`.
+            const int64_t blk_end_tl = cursor_ns + frames_to_ns(n);
+            const float g0 = c.gain_curve.value_at(source_time_for(ci, cursor_ns));
+            const float g1 = c.gain_curve.value_at(source_time_for(ci, blk_end_tl));
+            out.samples.resize(total);
+            audio_apply_gain_ramp(&*first, out.samples.data(),
+                                  static_cast<size_t>(n), kAudioChannels, g0, g1);
+        } else if (audio_gain_is_unity(c.gain)) {
             out.samples.assign(first, last);
         } else {
-            const size_t total = static_cast<size_t>(n) * kAudioChannels;
             out.samples.resize(total);
             audio_apply_gain(&*first, out.samples.data(), total, c.gain);
         }
@@ -310,6 +323,7 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
         rt.source_out      = c.source_out;
         rt.timeline_start  = c.timeline_start;
         rt.gain            = c.gain;
+        rt.gain_curve      = std::move(c.gain_curve);  // animated Gain (ADR-0033)
         rt.speed           = c.speed;
         rt.pitch_follow    = c.pitch_follow;
         rt.freeze_duration = c.freeze_duration;   // Freeze frame (ADR-0032)

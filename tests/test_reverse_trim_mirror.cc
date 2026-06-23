@@ -54,3 +54,35 @@ TEST(ReverseTrimMirror, InvalidDurationYieldsOpenWholeTrim) {
     EXPECT_EQ(r.source_in, kSec(0));
     EXPECT_EQ(r.source_out, kClockTimeNone);
 }
+
+// --- Keyframe mirroring (ADR-0033) -----------------------------------------
+
+TEST(ReverseKeyframeMirror, ScalarMirrorsAroundDuration) {
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(2), kSec(10)), kSec(8));
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(0), kSec(10)), kSec(10));
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(10), kSec(10)), kSec(0));
+}
+
+TEST(ReverseKeyframeMirror, ScalarClampsAndHandlesInvalidD) {
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(12), kSec(10)), kSec(0));  // clamp
+    EXPECT_EQ(mirror_keyframe_source_time(ClockTime(-3), kSec(10)), kSec(10));
+    // Invalid D leaves the time unchanged (mirror undefined).
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(2), kClockTimeNone), kSec(2));
+}
+
+TEST(ReverseKeyframeMirror, CurveFadeInBecomesTimelineFadeOut) {
+    // A fade-in 0->1 over content [1s, 5s] on a 10s source. Reversed, the same
+    // content runs backwards, so the animation mirrors to keys 5s=1.0, 9s=0.0.
+    PropertyCurve in({Keyframe{kSec(1), 0.0f}, Keyframe{kSec(5), 1.0f}});
+    PropertyCurve out = mirror_property_curve(in, kSec(10));
+
+    EXPECT_FALSE(out.empty());
+    EXPECT_NEAR(out.value_at(kSec(5)), 1.0f, 1e-5f);  // mirrored peak
+    EXPECT_NEAR(out.value_at(kSec(9)), 0.0f, 1e-5f);  // mirrored trough
+    EXPECT_NEAR(out.value_at(kSec(7)), 0.5f, 1e-5f);  // midpoint of the segment
+    EXPECT_NEAR(out.value_at(kSec(2)), 1.0f, 1e-5f);  // clamped before first key
+}
+
+TEST(ReverseKeyframeMirror, EmptyCurveStaysEmpty) {
+    EXPECT_TRUE(mirror_property_curve(PropertyCurve{}, kSec(10)).empty());
+}

@@ -6,6 +6,7 @@
 #include "avf/core/audio_block_math.h"
 
 using avf::audio_apply_gain;
+using avf::audio_apply_gain_ramp;
 using avf::audio_block_trim;
 using avf::audio_gain_is_silent;
 using avf::audio_gain_is_unity;
@@ -14,6 +15,54 @@ using avf::audio_speed_scaled_frames;
 
 namespace {
 constexpr int RATE = 48000;
+}
+
+// ---- gain ramp (ADR-0033) -------------------------------------------------
+
+// Mono: frame f uses gain0 + (gain1-gain0)*f/frames, so a 0->1 ramp over 4
+// frames is 0, 0.25, 0.5, 0.75 (the boundary value 1.0 belongs to the next block).
+TEST(AudioApplyGainRamp, MonoLinearRampUsesFOverFrames) {
+    std::vector<float> src(4, 1.0f);
+    std::vector<float> dst(4, -1.0f);
+    audio_apply_gain_ramp(src.data(), dst.data(), 4, /*channels=*/1, 0.0f, 1.0f);
+
+    EXPECT_FLOAT_EQ(dst[0], 0.00f);
+    EXPECT_FLOAT_EQ(dst[1], 0.25f);
+    EXPECT_FLOAT_EQ(dst[2], 0.50f);
+    EXPECT_FLOAT_EQ(dst[3], 0.75f);
+}
+
+// Stereo: both samples of one frame share that frame's gain.
+TEST(AudioApplyGainRamp, StereoSharesPerFrameGain) {
+    std::vector<float> src(4, 1.0f);  // 2 frames x 2ch
+    std::vector<float> dst(4, -1.0f);
+    audio_apply_gain_ramp(src.data(), dst.data(), 2, /*channels=*/2, 0.0f, 1.0f);
+
+    EXPECT_FLOAT_EQ(dst[0], 0.0f);  // frame 0 L
+    EXPECT_FLOAT_EQ(dst[1], 0.0f);  // frame 0 R
+    EXPECT_FLOAT_EQ(dst[2], 0.5f);  // frame 1 L  (f/frames = 1/2)
+    EXPECT_FLOAT_EQ(dst[3], 0.5f);  // frame 1 R
+}
+
+// gain0 == gain1 is the constant case, identical to audio_apply_gain.
+TEST(AudioApplyGainRamp, EqualEndpointsIsConstant) {
+    std::vector<float> src{1.0f, 1.0f, 1.0f};
+    std::vector<float> dst(3, -1.0f);
+    audio_apply_gain_ramp(src.data(), dst.data(), 3, /*channels=*/1, 0.5f, 0.5f);
+
+    EXPECT_FLOAT_EQ(dst[0], 0.5f);
+    EXPECT_FLOAT_EQ(dst[1], 0.5f);
+    EXPECT_FLOAT_EQ(dst[2], 0.5f);
+}
+
+// A single frame takes gain0 (no division by frames-1 blowups).
+TEST(AudioApplyGainRamp, SingleFrameUsesGain0) {
+    std::vector<float> src{1.0f, 1.0f};
+    std::vector<float> dst(2, -1.0f);
+    audio_apply_gain_ramp(src.data(), dst.data(), 1, /*channels=*/2, 0.8f, 0.2f);
+
+    EXPECT_FLOAT_EQ(dst[0], 0.8f);
+    EXPECT_FLOAT_EQ(dst[1], 0.8f);
 }
 
 // ---- preroll plan ---------------------------------------------------------

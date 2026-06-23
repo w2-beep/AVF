@@ -34,6 +34,13 @@ float clamp01(float a) {
     return a;
 }
 
+// Effective (pre-clamp) Opacity of a clip at an absolute source-time (ADR-0033):
+// the Opacity Property Curve evaluated there when animated, else the scalar.
+float eval_opacity(const SynthClip& sc, ClockTime at_source) {
+    return sc.opacity_curve.empty() ? sc.opacity
+                                    : sc.opacity_curve.value_at(at_source);
+}
+
 // The Transition (if any) whose window covers `t` on track `ti` (ADR-0029).
 // The window straddles the outgoing clip's placement end: [T0 - D/2, T0 + D/2].
 // First match wins; returns the transition's INDEX in `transitions` so the pick
@@ -89,7 +96,12 @@ RenderPlanPick synthesise_render_plan(
             continue;
         }
 
-        const float a = clamp01(tr.clips[static_cast<std::size_t>(ci)].opacity);
+        // Effective Opacity (ADR-0033): an animated clip evaluates its Opacity
+        // Property Curve at its source-time; otherwise the scalar is used. The
+        // live clip samples at grid_t's source-time.
+        const SynthClip& live_clip = tr.clips[static_cast<std::size_t>(ci)];
+        const float a = clamp01(eval_opacity(
+            live_clip, live_clip.placed.source_at_timeline(grid_t)));
         if (a <= 0.0f) {
             out.gates[i] = PlanGate::kDroppedZeroOpacity;
             continue;
@@ -119,8 +131,14 @@ RenderPlanPick synthesise_render_plan(
 
             pick.transition_index = xi;
             pick.partner_clip_index = partner;
-            pick.partner_opacity =
-                clamp01(tr.clips[static_cast<std::size_t>(partner)].opacity);
+            // The partner is FROZEN on a boundary frame, so its animated Opacity
+            // is evaluated at that pinned source-time (ADR-0033): the incoming
+            // clip's source_in (lead-in) or the outgoing clip's source_out.
+            const SynthClip& partner_clip =
+                tr.clips[static_cast<std::size_t>(partner)];
+            const ClockTime partner_src = lead_in ? partner_clip.placed.source_in()
+                                                  : partner_clip.placed.source_out();
+            pick.partner_opacity = clamp01(eval_opacity(partner_clip, partner_src));
             pick.partner_freeze =
                 lead_in ? FreezeEdge::kFirstFrame : FreezeEdge::kLastFrame;
             pick.transition_progress =

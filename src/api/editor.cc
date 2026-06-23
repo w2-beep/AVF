@@ -1268,6 +1268,9 @@ Result<void> Editor::Impl::build_timeline_inputs(
         // ([in,out) -> [D-out, D-in)). Fail fast if the rendition is missing —
         // materialize_reversals() must have produced it first. Ignored for a
         // Freeze (still clip). The rest of the pipeline sees an ordinary clip.
+        // Valid only for a reversed clip: the rendition duration D used to mirror
+        // both the trim and the Keyframes onto the reversed rendition (ADR-0033).
+        ClockTime reverse_d = kClockTimeNone;
         if (c.reversed && !c.freeze_duration.is_valid()) {
             if (work_dir_.empty()) {
                 return fail(ErrorCode::InvalidState,
@@ -1299,6 +1302,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
             tc.source_uri = rpath;
             tc.source_in  = m.source_in;
             tc.source_out = m.source_out;
+            reverse_d     = ClockTime(d_ns);
         }
         tc.gain           = c.gain;
         // Authoring-layer Speed clamp (ADR-0017): the ONLY place Speed is
@@ -1314,6 +1318,22 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.dst_w          = c.dst_rect.w;
         tc.dst_h          = c.dst_rect.h;
         tc.effects        = c.effects;   // Clip Effect chain (applied by Compositor)
+
+        // Demux the channel-tagged Property Curves into the typed fields the
+        // consuming layers read (ADR-0033): Opacity → Compositor, Gain →
+        // AudioTrack. A channel with no curve keeps the scalar field as constant.
+        // For a reversed clip the Keyframes are mirrored onto the rendition's
+        // source axis with the SAME D as the trim, so the animation runs with the
+        // content (a fade-in becomes a timeline fade-out).
+        for (const auto& ap : c.animated_properties) {
+            const PropertyCurve curve =
+                reverse_d.is_valid() ? mirror_property_curve(ap.curve, reverse_d)
+                                     : ap.curve;
+            switch (ap.channel) {
+                case AnimChannel::Opacity: tc.opacity_curve = curve; break;
+                case AnimChannel::Gain:    tc.gain_curve    = curve; break;
+            }
+        }
         out_clips.push_back(std::move(tc));
     }
 

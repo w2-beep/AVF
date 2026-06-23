@@ -54,6 +54,30 @@ maps source-time ↔ timeline-time in both directions. Uniform Speed is a consta
 Speed Curve, so the same engine path serves both. See ADR-0017.
 _Avoid_: velocity (剪映/CapCut UI term — say Speed Curve), speed ramp, time remap.
 
+**Property Curve**:
+A Clip property expressed as a function of _source-time_: a list of Keyframes
+(source-time → value) plus an interpolation rule between them, evaluated to a
+single value at any source-time. Zero or one Keyframe is the degenerate constant
+case — identical to the old scalar field, so a clip with no Keyframes behaves
+exactly as before. The same shape animates Opacity, Layout transform, Gain, and
+Effect parameters. Shares the pure source-time evaluation machinery with Speed
+Curve but is _distinct in role_: a Property Curve is **driven by** the time map
+(its value is read at the mapped source-time), whereas a Speed Curve **defines**
+the time map (it sets the source↔timeline mapping). Because Keyframes live on the
+source axis, trim / Speed / Reverse move them with the content for free.
+_Avoid_: keyframe track (the curve is a Property Curve; one anchor is a Keyframe),
+automation, animation curve.
+
+**Keyframe (关键帧)**:
+One anchor of a Property Curve: a `(source-time, value)` pair the user pins at the
+playhead. Between consecutive Keyframes the property is interpolated; before the
+first and after the last it is held constant (clamped to the boundary Keyframe's
+value). Anchored to _source-time_ like Speed Curve, so Keyframes stick to source
+content under trim, Speed, and Reverse rather than to a timeline position — the
+same axis on which `mirror_reversed_trim` flips a Reverse clip.
+_Avoid_: 关键帧 alone in code (English: Keyframe), diamond (the UI glyph), automation
+point.
+
 **Reverse (倒放)**:
 A per-Clip boolean property: the clip plays its trimmed source span backwards.
 Modelled as a mirror on the *source axis* of the clip's time remap — at a given

@@ -8,6 +8,7 @@
 
 #include "avf/api/editor.h"  // EffectInstance
 #include "avf/core/clock_time.h"
+#include "avf/core/property_curve.h"  // animated Opacity / Gain (ADR-0033)
 
 namespace avf {
 namespace android {
@@ -68,6 +69,14 @@ struct TrackClip {
     float dst_y = 0.0f;
     float dst_w = 1.0f;
     float dst_h = 1.0f;
+
+    // Animated Opacity / Gain (Property Curves, ADR-0033). Empty = use the scalar
+    // `opacity` / `gain` above (degenerate constant). When non-empty the consuming
+    // layer evaluates the curve at the clip's source-time: the Compositor reads
+    // `opacity_curve` per frame, AudioTrack reads `gain_curve` per block. Demuxed
+    // from ClipDescriptor::animated_properties at the editor boundary.
+    PropertyCurve opacity_curve;
+    PropertyCurve gain_curve;
 
     // Per-clip effect chain (Clip Effect, ADR-0012). Applied by the Compositor
     // to THIS clip's picture while it is the active clip, in declaration order,

@@ -57,6 +57,33 @@ TEST(RenderPlanSynth, KeptSingleTrackFullScreen) {
     EXPECT_EQ(p.gates[0], PlanGate::kKept);
 }
 
+TEST(RenderPlanSynth, OpacityCurveAnimatesPickOpacity) {
+    // Clip on [0,4s) at unity Speed; fade Opacity 0->1 across its source span.
+    SynthClip c = clip_at(0, 4 * kSec, /*opacity=*/1.0f);
+    c.opacity_curve = PropertyCurve(
+        {Keyframe{ns(0), 0.0f}, Keyframe{ns(4 * kSec), 1.0f}});
+    std::vector<SynthTrack> tracks{track("A", {c})};
+
+    EXPECT_NEAR(synth(ns(1 * kSec), tracks, {}, 0, 0).tracks[0].opacity,
+                0.25f, 1e-4f);
+    EXPECT_NEAR(synth(ns(3 * kSec), tracks, {}, 0, 0).tracks[0].opacity,
+                0.75f, 1e-4f);
+}
+
+TEST(RenderPlanSynth, OpacityCurveZeroGatesTrackOff) {
+    // Fade 0->1 over [0,4s): at grid 0 the animated Opacity is 0, so the track
+    // drops through the zero-opacity gate exactly as a scalar opacity 0 would.
+    SynthClip c = clip_at(0, 4 * kSec, /*opacity=*/1.0f);
+    c.opacity_curve = PropertyCurve(
+        {Keyframe{ns(0), 0.0f}, Keyframe{ns(4 * kSec), 1.0f}});
+    std::vector<SynthTrack> tracks{track("A", {c})};
+
+    auto p = synth(ns(0), tracks, {}, 0, 0);
+    EXPECT_TRUE(p.tracks.empty());
+    ASSERT_EQ(p.gates.size(), 1u);
+    EXPECT_EQ(p.gates[0], PlanGate::kDroppedZeroOpacity);
+}
+
 TEST(RenderPlanSynth, ExplicitProjectResolution) {
     auto p = synth(ns(0), {}, {}, 1920, 1080);
     EXPECT_EQ(p.out_w, 1920);

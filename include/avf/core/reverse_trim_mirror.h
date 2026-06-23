@@ -10,6 +10,7 @@
 #pragma once
 
 #include "avf/core/clock_time.h"
+#include "avf/core/property_curve.h"
 
 namespace avf {
 
@@ -28,5 +29,21 @@ struct ReversedTrim {
 [[nodiscard]] ReversedTrim mirror_reversed_trim(
     ClockTime source_in, ClockTime source_out,
     ClockTime source_duration) noexcept;
+
+// Mirror one Keyframe's source-time onto the reversed rendition (ADR-0033): a
+// source instant `s` in the original lives at `D - s` in R, clamped to [0, D].
+// An invalid/non-positive `source_duration` leaves `s` unchanged (the mirror is
+// undefined), matching mirror_reversed_trim's defensive fallback.
+[[nodiscard]] ClockTime mirror_keyframe_source_time(
+    ClockTime s, ClockTime source_duration) noexcept;
+
+// Mirror a whole Opacity/Gain Property Curve onto the reversed rendition: every
+// Keyframe's source-time is mirrored by mirror_keyframe_source_time while its
+// value is unchanged, so a reversed clip's animation runs with the content
+// (a fade-in becomes a timeline fade-out). Only Linear interpolation is mirrored
+// faithfully today (the per-segment kind is carried through unchanged, which is
+// exact for Linear, ADR-0033). An empty curve maps to an empty curve.
+[[nodiscard]] PropertyCurve mirror_property_curve(
+    const PropertyCurve& curve, ClockTime source_duration);
 
 }  // namespace avf

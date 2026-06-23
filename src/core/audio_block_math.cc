@@ -43,6 +43,18 @@ AudioBlockTrim audio_block_trim(int64_t block_frames, int64_t remaining_frames,
 bool audio_gain_is_silent(float gain) noexcept { return gain == 0.0f; }
 bool audio_gain_is_unity(float gain) noexcept { return gain == 1.0f; }
 
+void audio_apply_gain_ramp(const float* src, float* dst, size_t frames,
+                           int channels, float gain0, float gain1) noexcept {
+    if (frames == 0 || channels <= 0) return;
+    const float  step = (gain1 - gain0) / static_cast<float>(frames);
+    const size_t ch   = static_cast<size_t>(channels);
+    for (size_t f = 0; f < frames; ++f) {
+        const float g = gain0 + step * static_cast<float>(f);
+        const size_t base = f * ch;
+        for (size_t c = 0; c < ch; ++c) dst[base + c] = src[base + c] * g;
+    }
+}
+
 void audio_apply_gain(const float* src, float* dst, size_t n,
                       float gain) noexcept {
     for (size_t i = 0; i < n; ++i) dst[i] = src[i] * gain;

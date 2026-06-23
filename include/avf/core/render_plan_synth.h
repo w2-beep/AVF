@@ -20,6 +20,7 @@
 
 #include "avf/core/clock_time.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/property_curve.h"
 
 namespace avf {
 
@@ -48,6 +49,12 @@ enum class FreezeEdge {
 struct SynthClip {
     PlacedClipMap placed;          // Speed-aware timeline placement (ADR-0017)
     float         opacity = 1.0f;  // pre-clamp; clamped to [0,1] by synthesis
+
+    // Animated Opacity (ADR-0033). When non-empty, the effective opacity at a
+    // frame is this curve evaluated at the clip's source-time (live clip: at
+    // grid_t; a frozen Transition partner: at its pinned boundary), and the
+    // scalar `opacity` above is the ignored fallback. Empty = use `opacity`.
+    PropertyCurve opacity_curve;
 };
 
 // One track's per-frame synthesis input. `sample_black` is the Adapter's verdict
