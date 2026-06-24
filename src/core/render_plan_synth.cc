@@ -114,10 +114,15 @@ RenderPlanPick synthesise_render_plan(
         }
 
         // Effective Opacity (ADR-0033): an animated clip evaluates its Opacity
-        // Property Curve at its source-time; otherwise the scalar is used. The
-        // live clip samples at grid_t's source-time.
+        // Property Curve at its evaluation-time; otherwise the scalar is used.
+        // For an ordinary clip that is grid_t's source-time (animation sticks to
+        // the content); for a STILL clip (Freeze/Text, ADR-0036) source-time is
+        // constant, so curves are evaluated in clip-relative TIMELINE-time
+        // (grid_t - timeline_start) so the animation plays across the span.
         const SynthClip& live_clip = tr.clips[static_cast<std::size_t>(ci)];
-        const ClockTime live_src = live_clip.placed.source_at_timeline(grid_t);
+        const ClockTime live_src =
+            live_clip.is_still ? grid_t - live_clip.placed.timeline_start()
+                               : live_clip.placed.source_at_timeline(grid_t);
         const float a = clamp01(eval_opacity(live_clip, live_src));
         if (a <= 0.0f) {
             out.gates[i] = PlanGate::kDroppedZeroOpacity;

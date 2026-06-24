@@ -140,3 +140,34 @@ Three points specific to transform (the geometry itself is ADR-0034):
   no negation of `tx`/`rotation`.
 
 - **No audio analog.** Transform is video-only; the Mixer path is unaffected.
+
+## Update — still clips evaluate curves in clip-relative timeline-time (ADR-0036)
+
+Decision #2 anchors Keyframes to *source-time* so they stick to content. The
+Consequences then noted a **still clip** (Freeze, ADR-0032; Text Clip, ADR-0036)
+"degenerates to a constant across its span (no animation)" because its source-time
+is constant. That was acceptable for Freeze but is wrong for Text Clips, whose
+whole point is 花字-style entrance/exit animation (fade / fly-in / scale-pop /
+rotate). So:
+
+- **A still clip's curves are evaluated in clip-relative TIMELINE-time**
+  (`grid_t − timeline_start`), not source-time. An ordinary media clip is
+  unchanged (source-time, so animation sticks to content and mirrors under
+  Reverse). A still has no meaningful source axis, so timeline-relative is the
+  only axis on which its Keyframes can mean anything — and it makes a `[0, dur)`
+  curve play across the placed span.
+
+- **One flag, evaluated in one place.** `SynthClip::is_still` selects the
+  evaluation axis inside `synthesise_render_plan` (the single tested site that
+  already resolves Opacity + the four transform channels); the Compositor adapter
+  sets it from `TrackClip::is_still()`. No new curve type, authoring shape, or
+  per-channel special-casing.
+
+- **This fixes Freeze too.** Freeze Keyframe animation was inert under the
+  original rule; it now animates across the Freeze span by the same change —
+  intended, not a regression (a Freeze with no curves is byte-identical).
+
+- **Authoring grain for stills.** A still's Keyframe `(t, value)` reads `t` as
+  clip-relative timeline-time in `[0, still_duration)`. Reverse is a no-op for a
+  still (it has no forward/back content axis), so `mirror_property_curve` is not
+  applied to stills.

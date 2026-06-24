@@ -49,6 +49,15 @@ enum class FreezeEdge {
 // the Adapter reads them by index off its own clips once a pick is returned.
 struct SynthClip {
     PlacedClipMap placed;          // Speed-aware timeline placement (ADR-0017)
+
+    // Still clip (Freeze, ADR-0032 / Text Clip, ADR-0036): its source-time is
+    // CONSTANT across the placed span, so animated curves below are evaluated in
+    // clip-relative TIMELINE-time (grid_t - timeline_start) instead of source-
+    // time — otherwise a fade/move/scale would freeze on its first Keyframe. An
+    // ordinary media clip (false) evaluates curves at source-time so the
+    // animation sticks to the content (and mirrors under Reverse).
+    bool          is_still = false;
+
     float         opacity = 1.0f;  // pre-clamp; clamped to [0,1] by synthesis
 
     // Animated Opacity (ADR-0033). When non-empty, the effective opacity at a

@@ -24,6 +24,17 @@ SynthClip clip_at(int64_t start_ns, int64_t dur_ns, float opacity = 1.0f) {
     return c;
 }
 
+// A still clip (Freeze / Text Clip, ADR-0032/0036) placed at [start, start+dur)
+// on the timeline. Its SOURCE-time is constant across the span, so its keyframe
+// animation must be evaluated in clip-relative TIMELINE-time (ADR-0036).
+SynthClip still_clip_at(int64_t start_ns, int64_t dur_ns, float opacity = 1.0f) {
+    SynthClip c;
+    c.placed    = PlacedClipMap::freeze(ns(0), ns(dur_ns), ns(start_ns));
+    c.opacity   = opacity;
+    c.is_still  = true;
+    return c;
+}
+
 SynthTrack track(std::string id, std::vector<SynthClip> clips,
                  bool sample_black = false) {
     SynthTrack t;
@@ -112,6 +123,36 @@ TEST(RenderPlanSynth, ScaleCurveAnimatesPickTransform) {
     ASSERT_EQ(p.tracks.size(), 1u);
     EXPECT_NEAR(p.tracks[0].transform.scale, 1.25f, 1e-4f);
     EXPECT_FLOAT_EQ(p.tracks[0].transform.translate_y, 0.1f);
+}
+
+TEST(RenderPlanSynth, StillClipOpacityCurveAnimatesOverTimelineSpan) {
+    // A still clip (Freeze / Text) has a CONSTANT source-time, so evaluating its
+    // Opacity Curve at source-time would freeze it on the first Keyframe. ADR-0036:
+    // a still's curves are evaluated in clip-relative TIMELINE-time, so a fade
+    // 0->1 across [0, dur) plays out as the playhead crosses the span. The clip
+    // is placed at a NON-zero start so source-time != timeline-time.
+    SynthClip c = still_clip_at(2 * kSec, 4 * kSec);  // [2s, 6s)
+    c.opacity_curve = PropertyCurve(
+        {Keyframe{ns(0), 0.0f}, Keyframe{ns(4 * kSec), 1.0f}});
+    std::vector<SynthTrack> tracks{track("A", {c})};
+
+    // 1s into the clip (grid 3s) -> 0.25; 3s in (grid 5s) -> 0.75.
+    EXPECT_NEAR(synth(ns(3 * kSec), tracks, {}, 0, 0).tracks[0].opacity,
+                0.25f, 1e-4f);
+    EXPECT_NEAR(synth(ns(5 * kSec), tracks, {}, 0, 0).tracks[0].opacity,
+                0.75f, 1e-4f);
+}
+
+TEST(RenderPlanSynth, StillClipScaleCurveAnimatesOverTimelineSpan) {
+    // Same rule for the transform: a Text Clip's scale-pop / fly-in animates in
+    // clip-relative timeline-time, not its constant source-time.
+    SynthClip c = still_clip_at(2 * kSec, 4 * kSec);  // [2s, 6s)
+    c.scale_curve = PropertyCurve(
+        {Keyframe{ns(0), 1.0f}, Keyframe{ns(4 * kSec), 2.0f}});
+    std::vector<SynthTrack> tracks{track("A", {c})};
+
+    EXPECT_NEAR(synth(ns(3 * kSec), tracks, {}, 0, 0).tracks[0].transform.scale,
+                1.25f, 1e-4f);
 }
 
 TEST(RenderPlanSynth, ExplicitProjectResolution) {
