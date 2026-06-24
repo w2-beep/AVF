@@ -133,6 +133,29 @@ struct AnimatedProperty {
     PropertyCurve curve;
 };
 
+// TextSpec — the content + style value that defines a Text Clip's picture
+// (ADR-0036, issue 0034; CONTEXT "TextSpec"). A ClipDescriptor whose `text` has
+// non-empty `content` is a Text Clip: it has no media source, is silent, and
+// gets its picture from a Text Pass instead of a decoded source. v1 carries
+// only the fields below; outline / shadow / background / alignment / spacing /
+// wrap arrive in later slices.
+struct TextSpec {
+    // The string to render (multi-line UTF-8). Non-empty marks the owning clip a
+    // Text Clip; empty (the default) leaves it an ordinary media clip.
+    std::string content;
+
+    // Registered font id (a future font-registration API); empty selects the
+    // default bundled font. No fallback cascade in v1.
+    std::string font_id;
+
+    // Type size as a fraction of the Project Resolution canvas HEIGHT, so it is
+    // resolution-independent (preview == export). Default ≈ a caption size.
+    float size = 0.08f;
+
+    // Fill colour, 0xRRGGBBAA. Default opaque white.
+    std::uint32_t fill_rgba = 0xFFFFFFFFu;
+};
+
 struct ClipDescriptor {
     std::string track_id;
     std::string source_uri;
@@ -170,14 +193,24 @@ struct ClipDescriptor {
     // M1 supports a single uniform Speed per clip.
     double speed = 1.0;
 
-    // Freeze frame (剪映's 定格, ADR-0032). When valid (> 0), this clip is a
-    // Freeze: it holds the SINGLE frame at `source_in` still for exactly this
-    // timeline duration, and `source_out` / `speed` are ignored (the clip's
-    // timeline duration is this value, stored not derived). It is an ordinary
-    // video clip whose time map is a constant remap; VideoTrack holds the
-    // `source_in` frame across the span instead of streaming forward. Audio is
-    // silent across a Freeze. Default kClockTimeNone = an ordinary clip.
-    ClockTime freeze_duration{kClockTimeNone};
+    // Stored duration of a STILL clip (ADR-0032 / ADR-0036). When valid (> 0)
+    // this clip shows a fixed picture for exactly this timeline duration, which
+    // is STORED not derived, so `source_out` / `speed` are ignored. Two kinds of
+    // still clip share this field:
+    //   - Freeze (剪映's 定格): with a media source, holds the single frame at
+    //     `source_in` (its time map is a constant remap; VideoTrack holds that
+    //     frame instead of streaming forward).
+    //   - Text Clip (文字/字幕): with a non-empty `text` and no source, shows the
+    //     Text Pass picture.
+    // Either way the clip is silent across the span. Default kClockTimeNone = an
+    // ordinary streaming clip.
+    ClockTime still_duration{kClockTimeNone};
+
+    // Text Clip content + style (ADR-0036, issue 0034). A non-empty
+    // `text.content` makes this a Text Clip: no `source_uri`, silent, picture
+    // from a Text Pass, occupying its `still_duration` on a video track. Empty
+    // (the default) leaves it an ordinary media clip. See is_text_clip().
+    TextSpec text;
 
     // Reverse (剪映's 倒放, ADR-0031). When true, this clip plays its trimmed
     // source span BACKWARDS. Realised by materialising a reversed rendition of
@@ -258,6 +291,18 @@ struct ClipDescriptor {
     // Opacity + Gain (audio) + the Layout transform (Scale / TranslateX /
     // TranslateY / Rotation).
     std::vector<AnimatedProperty> animated_properties;
+
+    // A Text Clip is marked by non-empty text content (ADR-0036): no media
+    // source, picture from a Text Pass.
+    [[nodiscard]] bool is_text_clip() const noexcept {
+        return !text.content.empty();
+    }
+
+    // A still clip holds a fixed picture for a stored timeline duration — a
+    // Freeze or a Text Clip (ADR-0032 / ADR-0036) — rather than streaming.
+    [[nodiscard]] bool is_still() const noexcept {
+        return still_duration.is_valid() && still_duration.nanoseconds() > 0;
+    }
 };
 
 struct ExportConfig {

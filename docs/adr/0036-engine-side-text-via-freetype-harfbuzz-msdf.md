@@ -47,8 +47,9 @@ upload + draw at the Android platform layer. A Text Clip's picture is produced
 by a **two-level Text Pass**.
 
 1. **Text Clip is a still clip, signalled by an optional `TextSpec` on the
-   existing `ClipDescriptor`.** Mirroring how `freeze_duration` overloads a clip
-   into a Freeze, a non-empty `ClipDescriptor::text` (a `TextSpec`) makes the
+   existing `ClipDescriptor`.** Mirroring how the still-clip stored duration
+   (`still_duration`, generalized from ADR-0032's `freeze_duration`) overloads a
+   clip into a Freeze, a non-empty `ClipDescriptor::text` (a `TextSpec`) makes the
    clip a Text Clip: `source_uri` empty, silent, picture from a Text Pass. One
    clip model, one `add_clip` path; it composes with Layout/opacity/Clip
    Effects/transitions/z-order unchanged. Rejected: a separate

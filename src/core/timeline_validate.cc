@@ -13,16 +13,17 @@ std::string normalize_track_id(const std::string& id) {
 
 namespace {
 
-// A Freeze clip (ADR-0032) is recognised by a valid freeze_duration.
-bool is_freeze(const TimelineClipSpec& c) {
-    return c.freeze_duration.is_valid() && c.freeze_duration.nanoseconds() > 0;
+// A still clip (ADR-0032 Freeze / ADR-0036 Text Clip) is recognised by a valid
+// stored duration.
+bool is_still(const TimelineClipSpec& c) {
+    return c.still_duration.is_valid() && c.still_duration.nanoseconds() > 0;
 }
 
-// The clip's placed timeline map — Freeze form (constant, stored duration) for a
-// Freeze, else the ordinary Speed-derived placement (ADR-0017).
+// The clip's placed timeline map — constant stored-duration form for a still
+// clip (Freeze or Text), else the ordinary Speed-derived placement (ADR-0017).
 PlacedClipMap placed_of(const TimelineClipSpec& c) {
-    if (is_freeze(c)) {
-        return PlacedClipMap::freeze(c.source_in, c.freeze_duration, c.timeline_start);
+    if (is_still(c)) {
+        return PlacedClipMap::freeze(c.source_in, c.still_duration, c.timeline_start);
     }
     return PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start);
 }
@@ -39,9 +40,9 @@ TimelineValidation validate_timeline_clips(std::vector<TimelineClipSpec> clips) 
     std::map<std::string, size_t> per_track_count;
     for (const auto& c : clips) ++per_track_count[c.track_id];
     for (const auto& c : clips) {
-        // A Freeze's extent is its freeze_duration, so it is well-defined with no
-        // source_out even on a multi-clip track (ADR-0032).
-        if (!c.source_out.is_valid() && !is_freeze(c) &&
+        // A still clip's extent is its stored duration, so it is well-defined
+        // with no source_out even on a multi-clip track (ADR-0032 / ADR-0036).
+        if (!c.source_out.is_valid() && !is_still(c) &&
             per_track_count[c.track_id] > 1) {
             return {false,
                     "multi-clip track requires explicit source_out on every clip"};
@@ -50,11 +51,11 @@ TimelineValidation validate_timeline_clips(std::vector<TimelineClipSpec> clips) 
 
     for (size_t i = 0; i + 1 < clips.size(); ++i) {
         if (clips[i].track_id != clips[i + 1].track_id) continue;
-        if (!clips[i].source_out.is_valid() && !is_freeze(clips[i])) {
+        if (!clips[i].source_out.is_valid() && !is_still(clips[i])) {
             continue;  // open-ended tail clip; harmless
         }
         // Overlap is checked against the DERIVED timeline length under Speed
-        // (ADR-0017) — or the stored Freeze duration (ADR-0032). The single
+        // (ADR-0017) — or the stored still-clip duration (ADR-0032/0036). The single
         // source of truth is the clip's PlacedClipMap, the same value the
         // tracks/Compositor build.
         const PlacedClipMap placed_i = placed_of(clips[i]);

@@ -28,10 +28,11 @@ struct TimelineClipSpec {
     ClockTime   source_out;      // may be invalid: open-ended "to end of source"
     double      speed = 1.0;
     ClockTime   timeline_start;
-    // Freeze frame (ADR-0032): when valid (> 0) this clip is a Freeze whose
-    // timeline duration is exactly this (stored, not derived); source_out/speed
-    // are ignored and an absent source_out is allowed even on a multi-clip track.
-    ClockTime   freeze_duration;
+    // Still clip stored duration (ADR-0032 Freeze / ADR-0036 Text Clip): when
+    // valid (> 0) this clip's timeline duration is exactly this (stored, not
+    // derived); source_out/speed are ignored and an absent source_out is allowed
+    // even on a multi-clip track.
+    ClockTime   still_duration;
 };
 
 struct TimelineValidation {

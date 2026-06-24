@@ -126,7 +126,8 @@ a Freeze uses an ordinary VideoTrackSource), photo.
 **Freeze (定格)**:
 A still clip born from the playhead: the user parks the cursor on a frame and
 taps 定格, inserting a clip that holds that one frame — `(source_uri,
-source_in)` — for an explicit stored `freeze_duration`. It is an *ordinary video
+source_in)` — for an explicit stored `still_duration` (the still-clip stored
+duration field shared with Text Clip, ADR-0036). It is an *ordinary video
 clip* whose time map is a constant remap (`source_at ≡ source_in`); it mounts a
 normal VideoTrackSource under the bounded decoder budget (ADR-0008), and the
 only special behaviour is that VideoTrack *holds* the `source_in` frame across

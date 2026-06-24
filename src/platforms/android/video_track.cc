@@ -59,19 +59,20 @@ struct VideoTrack::Impl {
         ClockTime   source_out{kClockTimeNone};
         ClockTime   timeline_start{0};
         double      speed = 1.0;      // per-clip Speed (ADR-0017)
-        // Freeze frame (定格, ADR-0032). When valid (> 0) this clip holds the
-        // single frame at `source_in` for this stored timeline duration;
-        // `source_out` / `speed` are ignored and `placed` is the constant freeze
-        // map. VideoTrack mounts a normal source but holds that one frame across
-        // the span (emit once at entry, advance_next never streams forward).
-        ClockTime   freeze_duration{kClockTimeNone};
+        // Still clip stored duration (ADR-0032 Freeze / ADR-0036 Text Clip). When
+        // valid (> 0) this clip shows a fixed picture for this stored timeline
+        // duration; `source_out` / `speed` are ignored and `placed` is the
+        // constant hold map. A Freeze mounts a normal source but holds the
+        // `source_in` frame across the span (emit once at entry, advance_next
+        // never streams forward). (Text Clip Text-Pass picture: later slice.)
+        ClockTime   still_duration{kClockTimeNone};
         // Placement + Speed remap for this clip; built in open() once source_out
         // is resolved. Single source of truth for the derived timeline_end and
         // for both directions of the absolute timeline<->source remap (ADR-0017).
         PlacedClipMap placed;
 
-        bool is_freeze() const noexcept {
-            return freeze_duration.is_valid() && freeze_duration.nanoseconds() > 0;
+        bool is_still() const noexcept {
+            return still_duration.is_valid() && still_duration.nanoseconds() > 0;
         }
     };
 
@@ -738,7 +739,7 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
         rt.source_out      = c.source_out;
         rt.timeline_start  = c.timeline_start;
         rt.speed           = c.speed;
-        rt.freeze_duration = c.freeze_duration;   // Freeze frame (ADR-0032)
+        rt.still_duration = c.still_duration;   // Freeze frame (ADR-0032)
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -768,16 +769,16 @@ Result<void> VideoTrack::open() {
     // source_out for the single-clip case from the source duration). A Freeze
     // (ADR-0032) ignores source_out, so leave it unresolved for that case.
     if (auto rc = impl_->activate(0); !rc) return rc;
-    if (!impl_->clips[0].is_freeze() && !impl_->clips[0].source_out.is_valid()) {
+    if (!impl_->clips[0].is_still() && !impl_->clips[0].source_out.is_valid()) {
         impl_->clips[0].source_out = impl_->active_src->duration();
     }
     // Resolve timeline extents. A Freeze uses the constant freeze map (its extent
-    // is freeze_duration, no source_out needed). Every other multi-clip clip must
+    // is still_duration, no source_out needed). Every other multi-clip clip must
     // carry a source_out (Editor::prepare validates this); a single non-Freeze
     // clip got it resolved above.
     for (auto& c : impl_->clips) {
-        if (c.is_freeze()) {
-            c.placed = PlacedClipMap::freeze(c.source_in, c.freeze_duration,
+        if (c.is_still()) {
+            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
                                              c.timeline_start);
             continue;
         }
@@ -883,7 +884,7 @@ Result<void> VideoTrack::advance_next(CachedFrame& out, bool& reached_eos) {
         // must NOT stream its source forward — it crosses straight to the next
         // clip, so the Compositor's hold-last sustains the frozen picture across
         // the whole span (ADR-0032).
-        if (!c.is_freeze()) {
+        if (!c.is_still()) {
             CachedFrame f;
             bool src_eos = false;
             if (auto rc = I.active_src->advance_next(f, src_eos); !rc) return rc;

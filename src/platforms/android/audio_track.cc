@@ -38,16 +38,17 @@ struct AudioTrack::Impl {
         // Animated Gain (Property Curve, ADR-0033). Empty = use the scalar `gain`
         // as a constant; non-empty overrides it, evaluated per block as a ramp.
         PropertyCurve gain_curve;
-        // Freeze frame (定格, ADR-0032). When valid (> 0) this clip is a Freeze:
-        // audio is silent across its stored timeline span (`freeze_duration`),
-        // so the AudioTrack treats it like a gap and never decodes its source.
-        ClockTime   freeze_duration{kClockTimeNone};
+        // Still clip stored duration (ADR-0032 Freeze / ADR-0036 Text Clip). When
+        // valid (> 0) the clip is silent across its stored timeline span
+        // (`still_duration`) — Freeze and Text Clip are both silent — so the
+        // AudioTrack treats it like a gap and never decodes its source.
+        ClockTime   still_duration{kClockTimeNone};
         // Placement + Speed remap; built in open() once source_out is resolved.
         // Single source of truth for timeline_end and the absolute remap (ADR-0017).
         PlacedClipMap placed;
 
-        bool is_freeze() const noexcept {
-            return freeze_duration.is_valid() && freeze_duration.nanoseconds() > 0;
+        bool is_still() const noexcept {
+            return still_duration.is_valid() && still_duration.nanoseconds() > 0;
         }
     };
 
@@ -326,7 +327,7 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
         rt.gain_curve      = std::move(c.gain_curve);  // animated Gain (ADR-0033)
         rt.speed           = c.speed;
         rt.pitch_follow    = c.pitch_follow;
-        rt.freeze_duration = c.freeze_duration;   // Freeze frame (ADR-0032)
+        rt.still_duration = c.still_duration;   // Freeze frame (ADR-0032)
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -340,17 +341,17 @@ Result<void> AudioTrack::open() {
     // Open the first clip to resolve a missing source_out (single non-Freeze
     // clip "to end" case). A Freeze (ADR-0032) ignores source_out and decodes no
     // audio, so don't open a source for it.
-    if (!impl_->clips[0].is_freeze()) {
+    if (!impl_->clips[0].is_still()) {
         if (auto rc = impl_->activate(0); !rc) return rc;
         if (!impl_->clips[0].source_out.is_valid()) {
             impl_->clips[0].source_out = impl_->active_src->duration();
         }
     }
     for (auto& c : impl_->clips) {
-        if (c.is_freeze()) {
+        if (c.is_still()) {
             // Silent span: the constant freeze map gives the right timeline_end
-            // (freeze_duration) for gap sizing; no source is decoded.
-            c.placed = PlacedClipMap::freeze(c.source_in, c.freeze_duration,
+            // (still_duration) for gap sizing; no source is decoded.
+            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
                                              c.timeline_start);
             continue;
         }
@@ -365,7 +366,7 @@ Result<void> AudioTrack::open() {
     // map is actually applied (ratio should ≈ speed).
     for (int i = 0; i < (int)impl_->clips.size(); ++i) {
         const auto& c = impl_->clips[i];
-        if (c.is_freeze()) {
+        if (c.is_still()) {
             AVF_INFO(TAG, "[%s] clip %d layout: FREEZE (silent) tl=[%lld,%lld]ms",
                      impl_->name.c_str(), i,
                      (long long)(c.timeline_start.nanoseconds() / 1'000'000),
@@ -424,7 +425,7 @@ Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) 
         I.emit_silence(out, frames);
         return ok();
     }
-    if (I.clips[ci].is_freeze()) {
+    if (I.clips[ci].is_still()) {
         // Freeze (ADR-0032): silent across its span. Treat like a gap — emit
         // silence up to the clip's end, decoding no audio. Leave active_ci=-1 so
         // the next advance_next re-resolves (and keeps emitting silence).
@@ -516,7 +517,7 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
 
         // Not streaming: decide what is at the cursor — a clip, a gap, or end.
         const int ci = I.find_clip_at(I.cursor_ns);
-        if (ci >= 0 && I.clips[ci].is_freeze()) {
+        if (ci >= 0 && I.clips[ci].is_still()) {
             // Freeze (ADR-0032): silent span. Emit silence up to its end without
             // decoding; cursor walks the span block by block until the next clip.
             const int64_t end = I.clips[ci].placed.timeline_end().nanoseconds();

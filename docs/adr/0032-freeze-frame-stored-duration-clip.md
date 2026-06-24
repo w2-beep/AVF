@@ -1,8 +1,12 @@
 # Freeze frame: a still clip with a stored duration
 
 Status: accepted (implemented — core `ClipTimeMap::freeze` /
-`PlacedClipMap::freeze`, `ClipDescriptor::freeze_duration`, VideoTrack held
+`PlacedClipMap::freeze`, `ClipDescriptor::still_duration`, VideoTrack held
 serving, AudioTrack silence, Compositor placement)
+
+Amendment (ADR-0036): the field originally named `freeze_duration` was
+generalized to `still_duration` — the one still-clip stored-duration field
+shared by Freeze and Text Clip. References below predate the rename.
 
 ## Context
 

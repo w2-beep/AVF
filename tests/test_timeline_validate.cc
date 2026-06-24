@@ -26,7 +26,7 @@ TimelineClipSpec freeze_clip(std::string track, int64_t in_ns, int64_t freeze_ns
     c.source_out      = kClockTimeNone;   // ignored for a Freeze
     c.speed           = 1.0;
     c.timeline_start  = ClockTime(start_ns);
-    c.freeze_duration = ClockTime(freeze_ns);
+    c.still_duration  = ClockTime(freeze_ns);
     return c;
 }
 

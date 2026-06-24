@@ -1271,7 +1271,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         // Valid only for a reversed clip: the rendition duration D used to mirror
         // both the trim and the Keyframes onto the reversed rendition (ADR-0033).
         ClockTime reverse_d = kClockTimeNone;
-        if (c.reversed && !c.freeze_duration.is_valid()) {
+        if (c.reversed && !c.still_duration.is_valid()) {
             if (work_dir_.empty()) {
                 return fail(ErrorCode::InvalidState,
                             "reverse: no work dir; call set_work_dir() first");
@@ -1311,7 +1311,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.speed          = std::clamp(c.speed > 0.0 ? c.speed : 1.0,
                                        ClipTimeMap::kMinSpeed, ClipTimeMap::kMaxSpeed);
         tc.pitch_follow   = c.pitch_follow;
-        tc.freeze_duration = c.freeze_duration;   // Freeze frame (ADR-0032)
+        tc.still_duration = c.still_duration;   // still clip: Freeze/Text (ADR-0032/0036)
         tc.opacity        = c.opacity;
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;
@@ -1357,7 +1357,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         specs.reserve(out_clips.size());
         for (const auto& tc : out_clips) {
             specs.push_back({tc.track_id, tc.source_in, tc.source_out, tc.speed,
-                             tc.timeline_start, tc.freeze_duration});
+                             tc.timeline_start, tc.still_duration});
         }
         if (auto v = validate_timeline_clips(specs); !v.ok) {
             return fail(ErrorCode::InvalidArgument, v.error.c_str());
@@ -1841,7 +1841,7 @@ Result<void> Editor::materialize_reversals(ProgressCallback progress_cb,
     // Collect the DISTINCT sources of reversed clips that still lack a rendition.
     std::vector<std::pair<std::string, std::string>> pending;  // {source_uri, out}
     for (const auto& c : impl_->clips) {
-        if (!c.reversed || c.freeze_duration.is_valid()) continue;
+        if (!c.reversed || c.still_duration.is_valid()) continue;
         const std::string out = impl_->rendition_path(c.source_uri);
         if (out.empty() || std::filesystem::exists(out)) continue;
         const bool seen = std::any_of(
