@@ -42,6 +42,7 @@ add_executable(avf_unit_tests
     test_text_shape.cc
     test_glyph_atlas.cc
     test_text_layout.cc
+    test_text_cjk.cc
     test_text_clip.cc
     test_scenario_matrix.cc)
 
@@ -54,7 +55,8 @@ target_link_libraries(avf_unit_tests
 # Path to the deterministic test font fixture (ADR-0036 / issue 0034). Not the
 # engine's runtime font — just a small Latin face for shaping tests.
 target_compile_definitions(avf_unit_tests PRIVATE
-    AVF_TEST_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/Roboto-Regular.ttf")
+    AVF_TEST_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/Roboto-Regular.ttf"
+    AVF_CJK_TEST_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/NotoSansSC-subset.ttf")
 
 include(GoogleTest)
 gtest_discover_tests(avf_unit_tests)
