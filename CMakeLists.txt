@@ -89,6 +89,13 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(avf-core PUBLIC Threads::Threads)
 
+# -------- text stack (FreeType + HarfBuzz, host + Android) --------
+# Text shaping/layout is host-testable core logic (ADR-0036), so the text
+# engine links into avf-core on every platform — including the host unit-test
+# build — not just Android.
+add_subdirectory(thirdparty/text)
+target_link_libraries(avf-core PUBLIC avf_text_stack)
+
 if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(avf-core PUBLIC ${CMAKE_DL_LIBS})
 endif()
