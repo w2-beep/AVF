@@ -29,7 +29,14 @@ ClockTime mirror_keyframe_source_time(ClockTime s,
         return s;
     }
     const int64_t d = source_duration.nanoseconds();
-    const int64_t v = s.is_valid() ? std::clamp<int64_t>(s.nanoseconds(), 0, d) : 0;
+    // Mirror WITHOUT clamping (unlike the trim, which must stay within the
+    // media). value_R(D - t) == value_forward(t) holds for all t only if every
+    // Keyframe maps by the exact affine s → D - s; clamping an out-of-[0,D]
+    // Keyframe onto a boundary breaks that symmetry and pulls a phantom anchor
+    // into the reversed window. Out-of-range times mirror to out-of-range times
+    // (negative or > D) and stay inert, matching forward (ADR-0033 #7: Reverse
+    // mirrors the curve, it does not alter it).
+    const int64_t v = s.is_valid() ? s.nanoseconds() : 0;
     return ClockTime(d - v);
 }
 

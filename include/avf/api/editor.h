@@ -112,10 +112,10 @@ struct TransitionInstance {
         : name(std::move(n)), params(std::move(p)) {}
 };
 
-// Which per-clip property a Property Curve animates (ADR-0033). MVP covers the
-// pure scalars that need no Layout change; transform (TranslateX/Y, Scale,
-// Rotation) and per-Effect-parameter channels are added later without changing
-// this list's shape.
+// Which per-clip property a Property Curve animates (ADR-0033). Covers the pure
+// scalars (Opacity, Gain) plus the Layout transform channels (Scale, TranslateX,
+// TranslateY, Rotation, ADR-0034). Per-Effect-parameter channels can be added
+// later without changing this list's shape.
 enum class AnimChannel : std::uint8_t {
     Opacity,     // video, [0,1]
     Gain,        // audio, linear gain

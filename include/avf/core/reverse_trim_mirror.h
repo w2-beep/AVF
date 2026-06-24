@@ -31,9 +31,13 @@ struct ReversedTrim {
     ClockTime source_duration) noexcept;
 
 // Mirror one Keyframe's source-time onto the reversed rendition (ADR-0033): a
-// source instant `s` in the original lives at `D - s` in R, clamped to [0, D].
-// An invalid/non-positive `source_duration` leaves `s` unchanged (the mirror is
-// undefined), matching mirror_reversed_trim's defensive fallback.
+// source instant `s` in the original lives at `D - s` in R. NOT clamped to
+// [0, D] — clamping would snap a Keyframe authored outside the media onto a
+// boundary and pull it into the reversed window as a phantom anchor. The exact
+// affine `s → D - s` makes value_R(D - t) == value_forward(t) for all t, so
+// out-of-range times mirror to out-of-range times and stay inert, matching
+// forward (ADR-0033 #7: Reverse mirrors the curve, it does not alter it). An
+// invalid/non-positive `source_duration` leaves `s` unchanged.
 [[nodiscard]] ClockTime mirror_keyframe_source_time(
     ClockTime s, ClockTime source_duration) noexcept;
 

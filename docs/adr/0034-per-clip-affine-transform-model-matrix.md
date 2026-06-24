@@ -25,10 +25,10 @@ matrix; the Compositor just uploads it and draws.
    rectangle stays a rectangle (merely rotated). Decisions #1–#3 exist to hold
    this invariant; separate X/Y scale would break it and is deliberately out.
 
-1. **One matrix, computed in pure core.** A new `clip_transform` core function
-   takes `dst_rect` + source dims + canvas dims + the four resolved transform
-   scalars (`scale`, `translate_x`, `translate_y`, `rotation_deg`) and returns an
-   NDC transform for the unit quad. The aspect-fit math from `layout_rect`
+1. **One matrix, computed in pure core.** A new `clip_model_matrix` core function
+   (in the `clip_transform` module) takes `dst_rect` + source dims + canvas dims +
+   the four resolved transform scalars (`scale`, `translate_x`, `translate_y`,
+   `rotation_deg`) and returns an NDC model matrix for the unit quad. The aspect-fit math from `layout_rect`
    (`fit_clip_viewport`) is reused — its output is reframed from a pixel viewport
    to a transform. This is the bug-prone geometry, so it lives in host-testable
    core next to the existing Layout math (the `ClipTimeMap`/`layout_rect`
@@ -62,7 +62,7 @@ matrix; the Compositor just uploads it and draws.
 
 - **`dst_rect_to_viewport` / `fit_clip_viewport` are no longer the placement path
   for the per-clip blit** (they may stay for any remaining viewport callers, but
-  composite placement now goes through `clip_transform`). The aspect-fit ratio
+  composite placement now goes through `clip_model_matrix`). The aspect-fit ratio
   math is shared, so Preview and Export stay pixel-identical by construction.
 
 - **Backward compatible at identity.** `scale=1, tx=0, ty=0, rot=0` with a

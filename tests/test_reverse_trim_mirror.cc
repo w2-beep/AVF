@@ -63,11 +63,27 @@ TEST(ReverseKeyframeMirror, ScalarMirrorsAroundDuration) {
     EXPECT_EQ(mirror_keyframe_source_time(kSec(10), kSec(10)), kSec(0));
 }
 
-TEST(ReverseKeyframeMirror, ScalarClampsAndHandlesInvalidD) {
-    EXPECT_EQ(mirror_keyframe_source_time(kSec(12), kSec(10)), kSec(0));  // clamp
-    EXPECT_EQ(mirror_keyframe_source_time(ClockTime(-3), kSec(10)), kSec(10));
+TEST(ReverseKeyframeMirror, OutOfWindowKeyMirrorsExactlyNotClamped) {
+    // ADR-0033 #7: Reverse mirrors but does not alter the curve. A Keyframe
+    // authored outside [0, D] must mirror by the exact affine D - s (so it lands
+    // out-of-window too), NOT snap onto a boundary where it would become a
+    // phantom anchor inside the reversed window.
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(12), kSec(10)), kSec(-2));
+    EXPECT_EQ(mirror_keyframe_source_time(kSec(-3), kSec(10)), kSec(13));
     // Invalid D leaves the time unchanged (mirror undefined).
     EXPECT_EQ(mirror_keyframe_source_time(kSec(2), kClockTimeNone), kSec(2));
+}
+
+TEST(ReverseKeyframeMirror, MirrorIsExactAcrossTheWindow) {
+    // value_R(D - t) == value_forward(t) for every t — the property clamping
+    // used to break. Keys span beyond the eventual trim; check the identity at
+    // several t over a 10s source.
+    PropertyCurve fwd({Keyframe{kSec(1), 0.2f}, Keyframe{kSec(7), 0.9f}});
+    PropertyCurve rev = mirror_property_curve(fwd, kSec(10));
+    for (int64_t t = 0; t <= 10; ++t) {
+        EXPECT_NEAR(rev.value_at(kSec(10 - t)), fwd.value_at(kSec(t)), 1e-5f)
+            << "t=" << t;
+    }
 }
 
 TEST(ReverseKeyframeMirror, CurveFadeInBecomesTimelineFadeOut) {
