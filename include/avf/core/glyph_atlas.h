@@ -39,6 +39,9 @@ public:
     // (e.g. a space). The returned pointer is stable for the atlas's lifetime.
     const GlyphAtlasEntry* ensure(std::uint32_t glyph_id);
 
+    // The fixed MSDF generation size (px-per-em) every entry is rasterized at;
+    // a consumer scales an entry's metrics by display_px / px_em.
+    [[nodiscard]] int px_em() const noexcept { return px_em_; }
     [[nodiscard]] int width() const noexcept { return width_; }
     [[nodiscard]] int height() const noexcept { return height_; }
     [[nodiscard]] const std::vector<float>& rgb() const noexcept { return rgb_; }

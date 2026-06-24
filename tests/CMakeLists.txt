@@ -41,6 +41,7 @@ add_executable(avf_unit_tests
     test_clip_transform.cc
     test_text_shape.cc
     test_glyph_atlas.cc
+    test_text_layout.cc
     test_text_clip.cc
     test_scenario_matrix.cc)
 
