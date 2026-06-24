@@ -1142,6 +1142,24 @@ struct Compositor::Impl {
         return applied;
     }
 
+    // Draw one plan clip into the currently-bound FBO target: derive its model
+    // matrix from the clip's Layout + transform (ADR-0034) and the source frame's
+    // pixel size, against the canvas, then blit. This is the single place where
+    // clip geometry meets the GL blit — every contributing-clip path (single
+    // clip, both transition sides, degenerate-transition hard cut) routes through
+    // here, so the canvas size comes straight from the FBO and callers never
+    // re-thread the placement scalars.
+    CompositorFbo::BlitResult draw_clip(const ClipRenderItem& item,
+                                        const CachedFrame& f) {
+        return fbo->blit_2d_transformed(
+            f.texture, item.opacity,
+            clip_model_matrix(item.layout.x, item.layout.y,
+                              item.layout.w, item.layout.h,
+                              f.width, f.height,
+                              fbo->output_width(), fbo->output_height(),
+                              item.transform));
+    }
+
     // Execute a synthesised FramePlan, leaving the composite in `out`.
     //
     // Render order (ADR-0016):
@@ -1196,20 +1214,10 @@ struct Compositor::Impl {
                     if (f.texture == 0) continue;
                     run_effect_chain(f, only.effects);
                     fbo->bind_for_blend();
-                    fbo->blit_2d_transformed(
-                        f.texture, only.opacity,
-                        clip_model_matrix(only.layout.x, only.layout.y,
-                                          only.layout.w, only.layout.h,
-                                          f.width, f.height,
-                                          fbo->output_width(),
-                                          fbo->output_height(),
-                                          only.transform));
+                    draw_clip(only, f);
                     any_drawn = true;
                     continue;
                 }
-
-                const DstRect& la = tr.clips[0].layout;
-                const DstRect& lb = tr.clips[1].layout;
 
                 // Render outgoing → from-texture, incoming → to-texture. Each
                 // side has its OWN target, so the two effect chains never alias
@@ -1217,24 +1225,12 @@ struct Compositor::Impl {
                 if (fbo->begin_transition_side(/*to=*/false)) {
                     run_effect_chain(fa, tr.clips[0].effects);
                     fbo->resume_transition_side(/*to=*/false);
-                    fbo->blit_2d_transformed(
-                        fa.texture, tr.clips[0].opacity,
-                        clip_model_matrix(la.x, la.y, la.w, la.h,
-                                          fa.width, fa.height,
-                                          fbo->output_width(),
-                                          fbo->output_height(),
-                                          tr.clips[0].transform));
+                    draw_clip(tr.clips[0], fa);
 
                     fbo->begin_transition_side(/*to=*/true);
                     run_effect_chain(fb, tr.clips[1].effects);
                     fbo->resume_transition_side(/*to=*/true);
-                    fbo->blit_2d_transformed(
-                        fb.texture, tr.clips[1].opacity,
-                        clip_model_matrix(lb.x, lb.y, lb.w, lb.h,
-                                          fb.width, fb.height,
-                                          fbo->output_width(),
-                                          fbo->output_height(),
-                                          tr.clips[1].transform));
+                    draw_clip(tr.clips[1], fb);
 
                     const uint32_t mixed =
                         fbo->run_transition(*def, p, tr.transition.params);
@@ -1255,20 +1251,14 @@ struct Compositor::Impl {
             }
 
             // Single contributing clip — the common case.
-            CachedFrame f = tr.clips.front().source;
-            const float opacity = tr.clips.front().opacity;
-            const DstRect& layout = tr.clips.front().layout;
+            const ClipRenderItem& item = tr.clips.front();
+            CachedFrame f = item.source;
 
-            bool bounced = run_effect_chain(f, tr.clips.front().effects);
+            bool bounced = run_effect_chain(f, item.effects);
             if (run_effect_chain(f, tr.track_fx)) bounced = true;
             if (bounced) fbo->bind_for_blend();
 
-            const auto br = fbo->blit_2d_transformed(
-                f.texture, opacity,
-                clip_model_matrix(layout.x, layout.y, layout.w, layout.h,
-                                  f.width, f.height,
-                                  fbo->output_width(), fbo->output_height(),
-                                  tr.clips.front().transform));
+            const auto br = draw_clip(item, f);
             if (br != CompositorFbo::BlitResult::kBlitOk) {
                 // synthesise_plan already gated tex==0 / opacity<=0; reaching
                 // here means a runtime no-op (deleted texture, malformed rect
@@ -1293,8 +1283,9 @@ struct Compositor::Impl {
                          name.c_str(), tr.track_id.c_str(),
                          plan.grid_t.is_valid()
                              ? plan.grid_t.nanoseconds() / 1e9 : -1.0,
-                         f.texture, f.width, f.height, opacity,
-                         layout.x, layout.y, layout.w, layout.h, why);
+                         f.texture, f.width, f.height, item.opacity,
+                         item.layout.x, item.layout.y, item.layout.w,
+                         item.layout.h, why);
             }
             any_drawn = true;
         }
