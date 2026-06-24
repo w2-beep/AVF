@@ -1317,6 +1317,10 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.dst_y          = c.dst_rect.y;
         tc.dst_w          = c.dst_rect.w;
         tc.dst_h          = c.dst_rect.h;
+        tc.scale          = c.scale;          // Layout transform (ADR-0034)
+        tc.translate_x    = c.translate_x;
+        tc.translate_y    = c.translate_y;
+        tc.rotation_deg   = c.rotation_deg;
         tc.effects        = c.effects;   // Clip Effect chain (applied by Compositor)
 
         // Demux the channel-tagged Property Curves into the typed fields the
@@ -1330,8 +1334,12 @@ Result<void> Editor::Impl::build_timeline_inputs(
                 reverse_d.is_valid() ? mirror_property_curve(ap.curve, reverse_d)
                                      : ap.curve;
             switch (ap.channel) {
-                case AnimChannel::Opacity: tc.opacity_curve = curve; break;
-                case AnimChannel::Gain:    tc.gain_curve    = curve; break;
+                case AnimChannel::Opacity:    tc.opacity_curve     = curve; break;
+                case AnimChannel::Gain:       tc.gain_curve        = curve; break;
+                case AnimChannel::Scale:      tc.scale_curve       = curve; break;
+                case AnimChannel::TranslateX: tc.translate_x_curve = curve; break;
+                case AnimChannel::TranslateY: tc.translate_y_curve = curve; break;
+                case AnimChannel::Rotation:   tc.rotation_curve    = curve; break;
             }
         }
         out_clips.push_back(std::move(tc));

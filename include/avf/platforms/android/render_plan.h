@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "avf/api/editor.h"  // EffectInstance
+#include "avf/core/clip_transform.h"  // ClipTransform (ADR-0034)
 #include "avf/core/clock_time.h"
 #include "avf/platforms/android/video_track_source.h"  // CachedFrame
 
@@ -53,6 +54,10 @@ struct ClipRenderItem {
     std::vector<EffectInstance>  effects;      // Clip Effects, run BEFORE layout
     DstRect                      layout;       // normalised to project resolution
     float                        opacity = 1.0f;
+    // Layout transform resolved for this frame (ADR-0033/0034): scale / translate
+    // / rotation on top of `layout`. Identity by default. The executor composes
+    // it with `layout` + source dims into a model matrix (clip_model_matrix).
+    ClipTransform                transform;
 };
 
 // One Track's contribution to a FramePlan.

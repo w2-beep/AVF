@@ -117,8 +117,12 @@ struct TransitionInstance {
 // Rotation) and per-Effect-parameter channels are added later without changing
 // this list's shape.
 enum class AnimChannel : std::uint8_t {
-    Opacity,  // video, [0,1]
-    Gain,     // audio, linear gain
+    Opacity,     // video, [0,1]
+    Gain,        // audio, linear gain
+    Scale,       // video, multiplier about the fitted box centre (1 = fit)
+    TranslateX,  // video, canvas fraction; 1 = full width, right +
+    TranslateY,  // video, canvas fraction; 1 = full height, down +
+    Rotation,    // video, degrees, clockwise +
 };
 
 // One animated property on a clip (ADR-0033): a channel-tagged Property Curve.
@@ -233,11 +237,26 @@ struct ClipDescriptor {
     };
     DstRect dst_rect;
 
-    // Keyframe animation (ADR-0033). Each entry animates one channel (Opacity,
-    // Gain) as a Property Curve of source-time; channels with no entry use the
-    // scalar fields above as constants. Keyframes are source-time anchored, so
-    // they stick to content under trim / Speed / Reverse (mirrored at prepare).
-    // M1 honours Opacity (video) and Gain (audio); other channels are reserved.
+    // Per-clip Layout transform (剪映 基础变换, ADR-0033/0034): a SIMILARITY
+    // transform layered on top of the aspect-fitted dst_rect. `scale` is a
+    // uniform multiplier about the fitted box centre (1 = fit, 2 = double, content
+    // outside the canvas is clipped); `translate_x/y` shift in canvas-normalised
+    // units (1 = a full canvas dimension; +x right, +y DOWN, matching the Layout
+    // top-left convention); `rotation_deg` rotates clockwise about the centre.
+    // Defaults are identity, so existing clips are unchanged. Shape is preserved
+    // (no shear / non-uniform stretch). No-op for audio. Each is also an
+    // AnimChannel, so it can be keyframed via `animated_properties`.
+    float scale        = 1.0f;
+    float translate_x  = 0.0f;
+    float translate_y  = 0.0f;
+    float rotation_deg = 0.0f;
+
+    // Keyframe animation (ADR-0033). Each entry animates one channel as a Property
+    // Curve of source-time; channels with no entry use the scalar fields above as
+    // constants. Keyframes are source-time anchored, so they stick to content
+    // under trim / Speed / Reverse (mirrored at prepare). Honoured channels:
+    // Opacity + Gain (audio) + the Layout transform (Scale / TranslateX /
+    // TranslateY / Rotation).
     std::vector<AnimatedProperty> animated_properties;
 };
 

@@ -1,6 +1,8 @@
 # Keyframe animation: per-property source-time Property Curves
 
-Status: proposed (design only — not yet implemented)
+Status: accepted — Opacity + Gain implemented; transform channels (Scale /
+TranslateX / TranslateY / Rotation) added in the follow-on slice (see ADR-0034
+for the geometry mechanism and the "Update" section below for the channels).
 
 ## Context
 
@@ -105,3 +107,36 @@ Seven decisions pin the design:
   upgrade (with anchor/pivot) that animated position/scale/rotation needs is
   called out by CONTEXT: *Layout* and deferred deliberately to keep the first
   slice to pure scalars.
+
+## Update — transform channels (Scale / TranslateX / TranslateY / Rotation)
+
+The follow-on slice promised in decision #4 and the Consequences. It adds four
+new scalar `AnimChannel`s, animated through the *same* Property Curve machinery
+(source-time anchored, linear+clamped, mirrored under Reverse) — no change to the
+curve type, the evaluation grain, or the authoring shape. Each new channel has a
+matching scalar fallback field on `ClipDescriptor` (`scale = 1`, `translate_x =
+0`, `translate_y = 0`, `rotation_deg = 0`), all identity by default, so existing
+timelines stay byte-identical.
+
+| Channel | Units / sign | Static fallback |
+|---|---|---|
+| `Scale` | multiplier; `1.0` = aspect-fitted size; about the fitted box centre | `scale` |
+| `TranslateX` | canvas-normalised fraction; `1.0` = full canvas width; **right +** | `translate_x` |
+| `TranslateY` | canvas-normalised fraction; `1.0` = full canvas height; **down +** (Layout top-left convention) | `translate_y` |
+| `Rotation` | degrees; **clockwise +** | `rotation_deg` |
+
+Three points specific to transform (the geometry itself is ADR-0034):
+
+- **Evaluated in `synthesise_render_plan`, like Opacity.** The four curves ride
+  on `SynthClip`; synth resolves them at the clip's source-time (live clip, or a
+  frozen Transition partner at its boundary) into four scalars on `TrackPick`.
+  The Compositor adapter feeds those scalars + `dst_rect` + source/canvas dims to
+  the pure-core transform (ADR-0034) to get the model matrix. Source-time is
+  evaluated in one tested place; the geometry math stays pure.
+
+- **Reverse reuses `mirror_property_curve` unchanged.** Only the source-time
+  anchor mirrors (`s → D − s`); the *values* are untouched — the position/angle
+  at a given source frame is the same content whether played forward or back, so
+  no negation of `tx`/`rotation`.
+
+- **No audio analog.** Transform is video-only; the Mixer path is unaffected.

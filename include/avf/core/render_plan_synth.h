@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "avf/core/clip_transform.h"
 #include "avf/core/clock_time.h"
 #include "avf/core/placed_clip_map.h"
 #include "avf/core/property_curve.h"
@@ -55,6 +56,16 @@ struct SynthClip {
     // grid_t; a frozen Transition partner: at its pinned boundary), and the
     // scalar `opacity` above is the ignored fallback. Empty = use `opacity`.
     PropertyCurve opacity_curve;
+
+    // Static Layout transform fallback + its animated curves (ADR-0033/0034).
+    // `transform` carries the scalar scale/translate/rotation; each curve, when
+    // non-empty, overrides its channel at the clip's source-time. The resolved
+    // transform is returned on TrackPick (geometry is built in the Adapter).
+    ClipTransform transform;
+    PropertyCurve scale_curve;
+    PropertyCurve translate_x_curve;
+    PropertyCurve translate_y_curve;
+    PropertyCurve rotation_curve;
 };
 
 // One track's per-frame synthesis input. `sample_black` is the Adapter's verdict
@@ -105,11 +116,19 @@ struct TrackPick {
     float opacity       = 1.0f;  // clamped to [0,1]
     int   track_fx_span = -1;  // index into spans, or -1 if none applies
 
+    // Resolved Layout transform for the LIVE clip at this frame (ADR-0033/0034):
+    // the static scalars with any animated channel evaluated at grid_t's
+    // source-time. The Adapter feeds this to clip_model_matrix.
+    ClipTransform transform;
+
     int        transition_index    = -1;     // index into input transitions, -1 = none
     float      transition_progress = 0.0f;  // p ∈ [0,1]
     int        partner_clip_index  = -1;     // FROZEN neighbour clip, or -1
     float      partner_opacity     = 1.0f;   // clamped to [0,1]
     FreezeEdge partner_freeze      = FreezeEdge::kNone;
+    // Resolved transform for the FROZEN partner, evaluated at its pinned boundary
+    // source-time (unused when transition_index < 0).
+    ClipTransform partner_transform;
 };
 
 // The synthesis verdict for one frame.

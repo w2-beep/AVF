@@ -169,11 +169,16 @@ the push-based Pipeline.
 _Avoid_: pipeline element, render pass (overloaded with Vulkan render pass).
 
 **Layout**:
-A clip's destination rectangle on the Project Resolution canvas: position + size
-in normalised coordinates [0..1], top-left origin (UI convention, y-down).
-Applied per-clip at composite time alongside Opacity, BEFORE track-scoped and
-global Effect Track spans. The future axis for keyframable transforms (scale /
-rotate / translate / anchor).
+A clip's BASE destination rectangle on the Project Resolution canvas: position +
+size in normalised coordinates [0..1], top-left origin (UI convention, y-down).
+The source is aspect-fitted into this rect. On top of it sits the **Layout
+transform** — keyframable Scale (multiplier about the fitted box centre),
+TranslateX/Y (canvas-normalised fraction; right/down positive) and Rotation
+(degrees, clockwise) — composed as fit → scale → rotate → translate into a single
+per-clip model matrix (ADR-0034). The whole placement is applied at composite
+time alongside Opacity, BEFORE track-scoped and global Effect Track spans. The
+transformed picture is clipped only by the canvas, not by the base rect — so
+translate/scale/rotate move content freely across the canvas (剪映 behaviour).
 _Avoid_: dst_rect (implementation name), position (overloaded — timeline-time
 is also a "position"), frame, bounding box.
 

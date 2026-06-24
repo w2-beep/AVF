@@ -41,6 +41,23 @@ float eval_opacity(const SynthClip& sc, ClockTime at_source) {
                                     : sc.opacity_curve.value_at(at_source);
 }
 
+// One channel: the curve evaluated at source-time when animated, else the static
+// scalar fallback (ADR-0033). Same rule as eval_opacity, for the transform.
+float eval_channel(const PropertyCurve& curve, float fallback, ClockTime at) {
+    return curve.empty() ? fallback : curve.value_at(at);
+}
+
+// Resolved Layout transform of a clip at an absolute source-time: the static
+// transform with each animated channel overridden (ADR-0033/0034).
+ClipTransform eval_transform(const SynthClip& sc, ClockTime at_source) {
+    ClipTransform r;
+    r.scale        = eval_channel(sc.scale_curve, sc.transform.scale, at_source);
+    r.translate_x  = eval_channel(sc.translate_x_curve, sc.transform.translate_x, at_source);
+    r.translate_y  = eval_channel(sc.translate_y_curve, sc.transform.translate_y, at_source);
+    r.rotation_deg = eval_channel(sc.rotation_curve, sc.transform.rotation_deg, at_source);
+    return r;
+}
+
 // The Transition (if any) whose window covers `t` on track `ti` (ADR-0029).
 // The window straddles the outgoing clip's placement end: [T0 - D/2, T0 + D/2].
 // First match wins; returns the transition's INDEX in `transitions` so the pick
@@ -100,8 +117,8 @@ RenderPlanPick synthesise_render_plan(
         // Property Curve at its source-time; otherwise the scalar is used. The
         // live clip samples at grid_t's source-time.
         const SynthClip& live_clip = tr.clips[static_cast<std::size_t>(ci)];
-        const float a = clamp01(eval_opacity(
-            live_clip, live_clip.placed.source_at_timeline(grid_t)));
+        const ClockTime live_src = live_clip.placed.source_at_timeline(grid_t);
+        const float a = clamp01(eval_opacity(live_clip, live_src));
         if (a <= 0.0f) {
             out.gates[i] = PlanGate::kDroppedZeroOpacity;
             continue;
@@ -112,6 +129,7 @@ RenderPlanPick synthesise_render_plan(
         pick.track_index   = static_cast<int>(i);
         pick.clip_index    = ci;
         pick.opacity       = a;
+        pick.transform     = eval_transform(live_clip, live_src);
         pick.track_fx_span = active_span_index(spans, grid_t, tr.id);
 
         // Transition (ADR-0029): if grid_t is inside a transition window, attach
@@ -139,6 +157,7 @@ RenderPlanPick synthesise_render_plan(
             const ClockTime partner_src = lead_in ? partner_clip.placed.source_in()
                                                   : partner_clip.placed.source_out();
             pick.partner_opacity = clamp01(eval_opacity(partner_clip, partner_src));
+            pick.partner_transform = eval_transform(partner_clip, partner_src);
             pick.partner_freeze =
                 lead_in ? FreezeEdge::kFirstFrame : FreezeEdge::kLastFrame;
             pick.transition_progress =

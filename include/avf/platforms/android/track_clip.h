@@ -70,13 +70,26 @@ struct TrackClip {
     float dst_w = 1.0f;
     float dst_h = 1.0f;
 
-    // Animated Opacity / Gain (Property Curves, ADR-0033). Empty = use the scalar
-    // `opacity` / `gain` above (degenerate constant). When non-empty the consuming
-    // layer evaluates the curve at the clip's source-time: the Compositor reads
-    // `opacity_curve` per frame, AudioTrack reads `gain_curve` per block. Demuxed
-    // from ClipDescriptor::animated_properties at the editor boundary.
+    // Per-clip Layout transform on top of the fitted dst_rect (ADR-0034). Uniform
+    // scale about the fitted box centre, canvas-normalised translate (+y down),
+    // clockwise rotation in degrees. Identity by default. The Compositor composes
+    // these (or the curves below) into a model matrix via clip_model_matrix.
+    float scale        = 1.0f;
+    float translate_x  = 0.0f;
+    float translate_y  = 0.0f;
+    float rotation_deg = 0.0f;
+
+    // Animated Property Curves (ADR-0033). Empty = use the matching scalar above
+    // (degenerate constant). When non-empty the consuming layer evaluates the
+    // curve at the clip's source-time: the Compositor reads `opacity_curve` and
+    // the transform curves per frame, AudioTrack reads `gain_curve` per block.
+    // Demuxed from ClipDescriptor::animated_properties at the editor boundary.
     PropertyCurve opacity_curve;
     PropertyCurve gain_curve;
+    PropertyCurve scale_curve;
+    PropertyCurve translate_x_curve;
+    PropertyCurve translate_y_curve;
+    PropertyCurve rotation_curve;
 
     // Per-clip effect chain (Clip Effect, ADR-0012). Applied by the Compositor
     // to THIS clip's picture while it is the active clip, in declaration order,

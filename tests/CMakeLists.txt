@@ -38,6 +38,7 @@ add_executable(avf_unit_tests
     test_render_plan_synth.cc
     test_reverse_trim_mirror.cc
     test_property_curve.cc
+    test_clip_transform.cc
     test_scenario_matrix.cc)
 
 target_link_libraries(avf_unit_tests

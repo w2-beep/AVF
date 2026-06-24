@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "avf/core/logger.h"
+#include "avf/core/clip_transform.h"                       // ADR-0034 per-clip model matrix
 #include "avf/core/layout_rect.h"                         // ADR-0024 dst_rect -> viewport + aspect-fit
 #include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
@@ -36,12 +37,17 @@ const char* const TAG = "avf::Compositor";
 // per-clip opacity to make a pre-multiplied RGBA, and blend "over" the
 // running FBO contents (started from solid black). Track order = z-order:
 // later tracks composite on top.
+// u_model (ADR-0034): per-clip Layout transform model matrix. Identity = the
+// pre-0034 full-screen quad (placement was via glViewport). For a per-clip blit
+// it maps the unit quad to the clip's aspect-fitted, scaled, rotated, translated
+// position; rotation needs a matrix (a viewport can only be axis-aligned).
 constexpr const char* kCompVertexShader = R"(#version 300 es
 in vec2 a_pos;
 in vec2 a_uv;
 out vec2 v_uv;
+uniform mat4 u_model;
 void main() {
-    gl_Position = vec4(a_pos, 0.0, 1.0);
+    gl_Position = u_model * vec4(a_pos, 0.0, 1.0);
     v_uv = a_uv;
 }
 )";
@@ -96,6 +102,7 @@ public:
         if (!program_) return false;
         u_tex_     = glGetUniformLocation(program_, "u_tex");
         u_opacity_ = glGetUniformLocation(program_, "u_opacity");
+        u_model_   = glGetUniformLocation(program_, "u_model");
         a_pos_     = glGetAttribLocation(program_, "a_pos");
         a_uv_      = glGetAttribLocation(program_, "a_uv");
 
@@ -182,6 +189,7 @@ public:
         glViewport(fv.vp.x, fv.vp.y, fv.vp.w, fv.vp.h);
 
         glUseProgram(program_);
+        set_identity_model();  // viewport carries placement here; no transform
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         glUniform1i(u_tex_, 0);
@@ -191,6 +199,43 @@ public:
         // behaves as before.
         glViewport(0, 0, out_w_, out_h_);
         return BlitResult::kBlitOk;
+    }
+
+    // Per-clip composite blit WITH a Layout transform (ADR-0034). Unlike the
+    // viewport path above, placement (aspect-fit + scale + rotate + translate) is
+    // baked into `model` and applied to the quad vertices, drawn into the FULL
+    // canvas viewport so a rotated/scaled picture spills across the canvas and is
+    // clipped only at its edge. `model` = clip_model_matrix(layout, src, canvas,
+    // transform). Pre-gated by synthesis for tex / opacity.
+    BlitResult blit_2d_transformed(uint32_t tex, float opacity, const Mat4& model) {
+        if (!tex)            return BlitResult::kSkipNoTex;
+        if (opacity <= 0.0f) return BlitResult::kSkipZeroOpacity;
+        if (opacity > 1.0f) opacity = 1.0f;
+
+        glViewport(0, 0, out_w_, out_h_);
+        glUseProgram(program_);
+        if (u_model_ >= 0) {
+            glUniformMatrix4fv(u_model_, 1, GL_FALSE, model.data());
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glUniform1i(u_tex_, 0);
+        if (u_opacity_ >= 0) glUniform1f(u_opacity_, opacity);
+        quad_.draw(a_pos_, a_uv_);
+        // Reset so subsequent full-screen passes (blit_2d, effect chains) draw
+        // unrotated, as they assume.
+        set_identity_model();
+        return BlitResult::kBlitOk;
+    }
+
+    // Reset the composite program's model matrix to identity (program must be in
+    // use). Keeps the viewport / full-screen blit paths and effect chains drawing
+    // unrotated after a transformed per-clip blit (ADR-0034).
+    void set_identity_model() {
+        if (u_model_ < 0) return;
+        static constexpr float kI[16] = {1, 0, 0, 0, 0, 1, 0, 0,
+                                         0, 0, 1, 0, 0, 0, 0, 1};
+        glUniformMatrix4fv(u_model_, 1, GL_FALSE, kI);
     }
 
     // Backwards-compatible full-screen, fill (no aspect-fit) blit — only for
@@ -451,6 +496,19 @@ private:
         std::vector<GLint>  param_locations;
     };
 
+    // Set a freshly-linked program's u_model uniform to identity (no-op if the
+    // program has no such uniform). Full-screen passes that share
+    // kCompVertexShader rely on this; without it u_model defaults to the zero
+    // matrix and the pass renders nothing (ADR-0034).
+    static void pin_identity_model(GLuint prog) {
+        const GLint loc = glGetUniformLocation(prog, "u_model");
+        if (loc < 0) return;
+        static constexpr float kI[16] = {1, 0, 0, 0, 0, 1, 0, 0,
+                                         0, 0, 1, 0, 0, 0, 0, 1};
+        glUseProgram(prog);
+        glUniformMatrix4fv(loc, 1, GL_FALSE, kI);
+    }
+
     EffectProg* get_effect_prog(const GLEffect& def) {
         auto it = effect_progs_.find(def.name);
         if (it != effect_progs_.end()) return &it->second;
@@ -461,6 +519,11 @@ private:
         ep.u_tex   = glGetUniformLocation(prog, "u_tex");
         ep.a_pos   = glGetAttribLocation(prog, "a_pos");
         ep.a_uv    = glGetAttribLocation(prog, "a_uv");
+        // Effects are full-screen passes that share kCompVertexShader (which now
+        // multiplies by u_model, ADR-0034) but never drive it. Pin u_model to
+        // identity once at link time, else it defaults to the zero matrix and
+        // the pass collapses to a point → black output.
+        pin_identity_model(prog);
         ep.param_locations.reserve(def.params.size());
         for (const auto& d : def.params) {
             ep.param_locations.push_back(
@@ -494,6 +557,8 @@ private:
         tp.u_progress = glGetUniformLocation(prog, "u_progress");
         tp.a_pos      = glGetAttribLocation(prog, "a_pos");
         tp.a_uv       = glGetAttribLocation(prog, "a_uv");
+        // Same full-screen u_model pinning as effects (see get_effect_prog).
+        pin_identity_model(prog);
         tp.param_locations.reserve(def.params.size());
         for (const auto& d : def.params) {
             tp.param_locations.push_back(glGetUniformLocation(prog, d.name));
@@ -591,6 +656,7 @@ private:
     GLuint     program_ = 0;
     GLint      u_tex_     = -1;
     GLint      u_opacity_ = -1;
+    GLint      u_model_   = -1;
     GLint      a_pos_     = -1;
     GLint      a_uv_      = -1;
     GLuint     fbo_     = 0;
@@ -921,9 +987,20 @@ struct Compositor::Impl {
             st.clips.reserve(pt.clips.size());
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 SynthClip sc;
+                const TrackClip& tcj = pt.clips[j];
                 sc.placed        = pt.placed[j];
-                sc.opacity       = pt.clips[j].opacity;
-                sc.opacity_curve = pt.clips[j].opacity_curve;  // animated (ADR-0033)
+                sc.opacity       = tcj.opacity;
+                sc.opacity_curve = tcj.opacity_curve;  // animated (ADR-0033)
+                // Layout transform (ADR-0034): static scalars + animated curves;
+                // synth resolves them at source-time into TrackPick.transform.
+                sc.transform.scale        = tcj.scale;
+                sc.transform.translate_x  = tcj.translate_x;
+                sc.transform.translate_y  = tcj.translate_y;
+                sc.transform.rotation_deg = tcj.rotation_deg;
+                sc.scale_curve        = tcj.scale_curve;
+                sc.translate_x_curve  = tcj.translate_x_curve;
+                sc.translate_y_curve  = tcj.translate_y_curve;
+                sc.rotation_curve     = tcj.rotation_curve;
                 st.clips.push_back(std::move(sc));
             }
             synth_tracks.push_back(std::move(st));
@@ -1007,13 +1084,14 @@ struct Compositor::Impl {
             tr.track_id = pt.id;
 
             auto make_item = [&](int clip_idx, const CachedFrame& src,
-                                 float op) {
+                                 float op, const ClipTransform& xf) {
                 const TrackClip& c = pt.clips[clip_idx];
                 ClipRenderItem item;
-                item.source  = src;
-                item.effects = c.effects;
-                item.layout  = DstRect{c.dst_x, c.dst_y, c.dst_w, c.dst_h};
-                item.opacity = op;
+                item.source    = src;
+                item.effects   = c.effects;
+                item.layout    = DstRect{c.dst_x, c.dst_y, c.dst_w, c.dst_h};
+                item.opacity   = op;
+                item.transform = xf;  // resolved by synth (ADR-0034)
                 return item;
             };
 
@@ -1032,9 +1110,10 @@ struct Compositor::Impl {
                 if (fetch_frozen_frame(tp.track_index, tp.partner_clip_index,
                                        first, frozen)) {
                     ClipRenderItem live_item =
-                        make_item(tp.clip_index, live, tp.opacity);
+                        make_item(tp.clip_index, live, tp.opacity, tp.transform);
                     ClipRenderItem frozen_item = make_item(
-                        tp.partner_clip_index, frozen, tp.partner_opacity);
+                        tp.partner_clip_index, frozen, tp.partner_opacity,
+                        tp.partner_transform);
                     // first-frame frozen ⇒ partner is the INCOMING clip (live
                     // is outgoing); last-frame frozen ⇒ partner is OUTGOING.
                     if (first) {
@@ -1053,7 +1132,8 @@ struct Compositor::Impl {
                 }
             }
             if (!as_transition) {
-                tr.clips.push_back(make_item(tp.clip_index, live, tp.opacity));
+                tr.clips.push_back(
+                    make_item(tp.clip_index, live, tp.opacity, tp.transform));
             }
 
             if (tp.track_fx_span >= 0) {
@@ -1163,10 +1243,14 @@ struct Compositor::Impl {
                     if (f.texture == 0) continue;
                     run_effect_chain(f, only.effects);
                     fbo->bind_for_blend();
-                    fbo->blit_2d_to_rect(f.texture, only.opacity,
-                                         only.layout.x, only.layout.y,
-                                         only.layout.w, only.layout.h,
-                                         f.width, f.height);
+                    fbo->blit_2d_transformed(
+                        f.texture, only.opacity,
+                        clip_model_matrix(only.layout.x, only.layout.y,
+                                          only.layout.w, only.layout.h,
+                                          f.width, f.height,
+                                          fbo->output_width(),
+                                          fbo->output_height(),
+                                          only.transform));
                     any_drawn = true;
                     continue;
                 }
@@ -1180,16 +1264,24 @@ struct Compositor::Impl {
                 if (fbo->begin_transition_side(/*to=*/false)) {
                     run_effect_chain(fa, tr.clips[0].effects);
                     fbo->resume_transition_side(/*to=*/false);
-                    fbo->blit_2d_to_rect(fa.texture, tr.clips[0].opacity,
-                                         la.x, la.y, la.w, la.h,
-                                         fa.width, fa.height);
+                    fbo->blit_2d_transformed(
+                        fa.texture, tr.clips[0].opacity,
+                        clip_model_matrix(la.x, la.y, la.w, la.h,
+                                          fa.width, fa.height,
+                                          fbo->output_width(),
+                                          fbo->output_height(),
+                                          tr.clips[0].transform));
 
                     fbo->begin_transition_side(/*to=*/true);
                     run_effect_chain(fb, tr.clips[1].effects);
                     fbo->resume_transition_side(/*to=*/true);
-                    fbo->blit_2d_to_rect(fb.texture, tr.clips[1].opacity,
-                                         lb.x, lb.y, lb.w, lb.h,
-                                         fb.width, fb.height);
+                    fbo->blit_2d_transformed(
+                        fb.texture, tr.clips[1].opacity,
+                        clip_model_matrix(lb.x, lb.y, lb.w, lb.h,
+                                          fb.width, fb.height,
+                                          fbo->output_width(),
+                                          fbo->output_height(),
+                                          tr.clips[1].transform));
 
                     const uint32_t mixed =
                         fbo->run_transition(*def, p, tr.transition.params);
@@ -1218,10 +1310,12 @@ struct Compositor::Impl {
             if (run_effect_chain(f, tr.track_fx)) bounced = true;
             if (bounced) fbo->bind_for_blend();
 
-            const auto br = fbo->blit_2d_to_rect(f.texture, opacity,
-                                                 layout.x, layout.y,
-                                                 layout.w, layout.h,
-                                                 f.width, f.height);
+            const auto br = fbo->blit_2d_transformed(
+                f.texture, opacity,
+                clip_model_matrix(layout.x, layout.y, layout.w, layout.h,
+                                  f.width, f.height,
+                                  fbo->output_width(), fbo->output_height(),
+                                  tr.clips.front().transform));
             if (br != CompositorFbo::BlitResult::kBlitOk) {
                 // synthesise_plan already gated tex==0 / opacity<=0; reaching
                 // here means a runtime no-op (deleted texture, malformed rect

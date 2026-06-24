@@ -84,6 +84,36 @@ TEST(RenderPlanSynth, OpacityCurveZeroGatesTrackOff) {
     EXPECT_EQ(p.gates[0], PlanGate::kDroppedZeroOpacity);
 }
 
+TEST(RenderPlanSynth, TransformStaticFallbackOnPick) {
+    // No transform curves: the pick carries the clip's static transform scalars.
+    SynthClip c = clip_at(0, 4 * kSec);
+    c.transform.scale        = 1.5f;
+    c.transform.translate_x  = 0.2f;
+    c.transform.rotation_deg = 30.0f;
+    std::vector<SynthTrack> tracks{track("A", {c})};
+
+    auto p = synth(ns(2 * kSec), tracks, {}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_FLOAT_EQ(p.tracks[0].transform.scale, 1.5f);
+    EXPECT_FLOAT_EQ(p.tracks[0].transform.translate_x, 0.2f);
+    EXPECT_FLOAT_EQ(p.tracks[0].transform.rotation_deg, 30.0f);
+}
+
+TEST(RenderPlanSynth, ScaleCurveAnimatesPickTransform) {
+    // Scale ramps 1->2 across the source span; the pick's resolved transform
+    // scale tracks it per frame, while un-animated channels keep their scalar.
+    SynthClip c = clip_at(0, 4 * kSec);
+    c.transform.translate_y = 0.1f;  // static channel, must survive
+    c.scale_curve = PropertyCurve(
+        {Keyframe{ns(0), 1.0f}, Keyframe{ns(4 * kSec), 2.0f}});
+    std::vector<SynthTrack> tracks{track("A", {c})};
+
+    auto p = synth(ns(1 * kSec), tracks, {}, 0, 0);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_NEAR(p.tracks[0].transform.scale, 1.25f, 1e-4f);
+    EXPECT_FLOAT_EQ(p.tracks[0].transform.translate_y, 0.1f);
+}
+
 TEST(RenderPlanSynth, ExplicitProjectResolution) {
     auto p = synth(ns(0), {}, {}, 1920, 1080);
     EXPECT_EQ(p.out_w, 1920);
