@@ -22,6 +22,42 @@ avf::FontFace load_test_face() {
 
 }  // namespace
 
+TEST(GlyphAtlas, PacksGuttersBetweenCellsToPreventBleed) {
+    // The Text Pass samples the atlas bilinearly; if two glyph cells abut, an
+    // edge sample of one glyph reads into the next and leaks coverage as a faint
+    // vertical seam between glyphs (ADR-0036). Adjacent cells must be separated by
+    // a transparent gutter: the first two glyphs land on the same shelf (y=0),
+    // packed left to right, so the second's left edge must clear the first's right
+    // edge, and the separating column must be fully transparent.
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/6);
+
+    const avf::ShapedLine line = avf::shape_run(face, "AV", /*px=*/48.0f);
+    ASSERT_GE(line.glyphs.size(), 2u);
+    const avf::GlyphAtlasEntry* a = atlas.ensure(line.glyphs[0].glyph_id);
+    const avf::GlyphAtlasEntry* b = atlas.ensure(line.glyphs[1].glyph_id);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(a->y, b->y);  // same shelf
+
+    // A clear gap separates the two cells horizontally.
+    EXPECT_GT(b->x, a->x + a->w);
+
+    // Every separating column (a's right edge .. b's left edge) is all-zero across
+    // a's row span — a transparent gutter, so a bilinear edge sample blends with
+    // transparency rather than the neighbouring glyph.
+    const std::vector<float>& rgb = atlas.rgb();
+    const int W = atlas.width();
+    for (int gx = a->x + a->w; gx < b->x; ++gx) {
+        for (int gy = a->y; gy < a->y + a->h; ++gy) {
+            const std::size_t o = (static_cast<std::size_t>(gy) * W + gx) * 3;
+            EXPECT_EQ(rgb[o + 0], 0.0f);
+            EXPECT_EQ(rgb[o + 1], 0.0f);
+            EXPECT_EQ(rgb[o + 2], 0.0f);
+        }
+    }
+}
+
 TEST(TextLayout, LaysGlyphsLeftToRightInsideTheOutputBox) {
     avf::FontFace   face = load_test_face();
     avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/4);

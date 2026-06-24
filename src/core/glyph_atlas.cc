@@ -36,6 +36,13 @@ const GlyphAtlasEntry* GlyphAtlas::ensure(std::uint32_t glyph_id) {
     const int gw = msdf->width;
     const int gh = msdf->height;
 
+    // A 1-texel transparent gutter between packed cells. Without it, the Text
+    // Pass's bilinear atlas sampling at a glyph quad's edge reads one texel into
+    // the NEIGHBOURING glyph's cell, leaking spurious coverage as faint vertical
+    // seams between glyphs (ADR-0036). The gutter columns/rows stay 0 (cleared by
+    // grow_height) so an edge sample blends with transparency, not a neighbour.
+    constexpr int kGutter = 1;
+
     // Shelf packing: advance along the current row, wrap to a new shelf when the
     // glyph would overflow the fixed atlas width.
     if (cursor_x_ + gw > width_) {
@@ -45,8 +52,8 @@ const GlyphAtlasEntry* GlyphAtlas::ensure(std::uint32_t glyph_id) {
     }
     const int x = cursor_x_;
     const int y = shelf_y_;
-    cursor_x_ += gw;
-    shelf_h_ = std::max(shelf_h_, gh);
+    cursor_x_ += gw + kGutter;
+    shelf_h_ = std::max(shelf_h_, gh + kGutter);
 
     if (const int needed_h = shelf_y_ + shelf_h_; needed_h > height_) {
         grow_height(needed_h);
