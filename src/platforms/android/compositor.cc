@@ -23,6 +23,7 @@
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
+#include "avf/platforms/android/text_pass.h"               // ADR-0036 Text Pass
 #include "avf/platforms/android/video_track_pump.h"             // preview decode pumps
 
 namespace avf {
@@ -71,6 +72,12 @@ void main() {
 }
 )";
 
+// Composite blit. Output is PREMULTIPLIED (the FBO over-blend is
+// GL_ONE/GL_ONE_MINUS_SRC_ALPHA). Opaque media frames carry alpha == 1, so
+// `c.a * u_opacity` reduces to the historic `u_opacity` for them — unchanged.
+// A Text Pass picture (ADR-0036) carries per-pixel coverage in alpha and is
+// already premultiplied (rgb = fill*coverage), so honouring `c.a` here is what
+// lets text composite OVER lower tracks with transparent gaps between glyphs.
 constexpr const char* kCompFragShader = R"(#version 300 es
 precision mediump float;
 in  vec2 v_uv;
@@ -79,7 +86,7 @@ uniform sampler2D u_tex;
 uniform float     u_opacity;
 void main() {
     vec4 c = texture(u_tex, v_uv);
-    frag = vec4(c.rgb * u_opacity, u_opacity);
+    frag = vec4(c.rgb * u_opacity, c.a * u_opacity);
 }
 )";
 
@@ -702,6 +709,56 @@ struct Compositor::Impl {
     std::vector<PerTrack>           tracks;
     std::unique_ptr<CompositorFbo>  fbo;  // lazy-init on first non-black frame
 
+    // Text Pass (ADR-0036). Default font bytes + the GL rasterizer that turns a
+    // Text Clip's TextSpec into one premultiplied RGBA texture, injected as that
+    // track's per-frame source before synthesis. Both lazy: text_pass_ is built
+    // on first text render, sharing the CompositorFbo's GL context.
+    std::vector<unsigned char>      font_bytes_;
+    std::unique_ptr<TextPass>       text_pass_;
+
+    // Replace `frames[i]` with the Text Pass picture for any track whose ACTIVE
+    // clip at `grid_t` is a Text Clip (ADR-0036). Runs after the per-track frame
+    // is pulled (the pump yields black for a Text Clip — no decodable source)
+    // and before synthesis, so the rendered text flows through the ordinary
+    // Layout/opacity/composite path exactly like a decoded frame. Requires the
+    // FBO (canvas size + shared GL context); a no-op if no font is registered.
+    void inject_text_frames(ClockTime grid_t, std::vector<CachedFrame>& frames) {
+        if (font_bytes_.empty()) return;
+        bool any = false;
+        for (size_t i = 0; i < tracks.size() && i < frames.size(); ++i) {
+            const auto& pt = tracks[i];
+            for (size_t j = 0; j < pt.clips.size(); ++j) {
+                if (pt.clips[j].text.content.empty()) continue;
+                if (j >= pt.placed.size() || !pt.placed[j].contains(grid_t)) {
+                    continue;
+                }
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+        if (!ensure_fbo() || !fbo->make_current()) return;
+        if (!text_pass_) text_pass_ = std::make_unique<TextPass>();
+        const int cw = fbo->output_width();
+        const int ch = fbo->output_height();
+        for (size_t i = 0; i < tracks.size() && i < frames.size(); ++i) {
+            const auto& pt = tracks[i];
+            for (size_t j = 0; j < pt.clips.size(); ++j) {
+                if (pt.clips[j].text.content.empty()) continue;
+                if (j >= pt.placed.size() || !pt.placed[j].contains(grid_t)) {
+                    continue;
+                }
+                CachedFrame tf =
+                    text_pass_->render(pt.clips[j].text, cw, ch, font_bytes_);
+                if (tf.texture != 0) {
+                    tf.pts    = grid_t;
+                    frames[i] = std::move(tf);
+                }
+                break;  // one active clip per track
+            }
+        }
+    }
+
     // Scrub direction (ADR-0013): updated on every seek() so the Proxy Frame
     // fallback can pick the frame on the trailing side of the drag — at-or-
     // before going forward, at-or-after going backward — so the proxy→exact
@@ -942,6 +999,7 @@ struct Compositor::Impl {
                 SynthClip sc;
                 const TrackClip& tcj = pt.clips[j];
                 sc.placed        = pt.placed[j];
+                sc.is_still      = tcj.is_still();  // Freeze/Text: timeline-time curves (ADR-0036)
                 sc.opacity       = tcj.opacity;
                 sc.opacity_curve = tcj.opacity_curve;  // animated (ADR-0033)
                 // Layout transform (ADR-0034): static scalars + animated curves;
@@ -1352,6 +1410,10 @@ void Compositor::set_shared_egl_context(void* display, void* share_context,
     impl_->egl_config  = config;
 }
 
+void Compositor::set_default_font_bytes(std::vector<unsigned char> bytes) {
+    impl_->font_bytes_ = std::move(bytes);
+}
+
 Result<void> Compositor::open() {
     if (!impl_->tracks.empty()) return ok();  // idempotent
     if (impl_->clips.empty()) {
@@ -1444,8 +1506,16 @@ void Compositor::close() {
     }
     impl_->tracks.clear();
     if (impl_->fbo) {
+        // Text Pass GL objects share the FBO's context — free them while it is
+        // still current, before the FBO context is torn down (ADR-0036).
+        if (impl_->text_pass_ && impl_->fbo->make_current()) {
+            impl_->text_pass_->teardown();
+        }
+        impl_->text_pass_.reset();
         impl_->fbo->teardown();
         impl_->fbo.reset();
+    } else {
+        impl_->text_pass_.reset();
     }
 }
 
@@ -1472,6 +1542,7 @@ Result<void> Compositor::get_frame_at(ClockTime timeline_time, CachedFrame& out)
         // advance_next() can continue sequentially (no per-frame re-seek).
         impl_->tracks[i].synced = true;
     }
+    impl_->inject_text_frames(timeline_time, frames);  // ADR-0036
     const FramePlan plan = impl_->synthesise_plan(timeline_time, frames);
     if (!impl_->execute_plan(plan, out)) {
         out         = CachedFrame{};
@@ -1527,6 +1598,7 @@ Result<void> Compositor::advance_next(CachedFrame& out, bool& reached_eos) {
         }
         if (!frames[i].black) all_eos = false;
     }
+    impl_->inject_text_frames(tl, frames);  // ADR-0036
     const FramePlan plan = impl_->synthesise_plan(tl, frames);
     if (!impl_->execute_plan(plan, out)) {
         out       = CachedFrame{};
@@ -1607,6 +1679,7 @@ Result<void> Compositor::advance_to(ClockTime grid_t, CachedFrame& out,
     // returned the source frame untouched, silently dropping Layout / Clip
     // Effects on single-track exports — Preview and Export now agree pixel-
     // for-pixel through the same synth+exec.
+    impl_->inject_text_frames(grid_t, frames);  // ADR-0036
     const FramePlan plan = impl_->synthesise_plan(grid_t, frames);
     if (!impl_->execute_plan(plan, out)) {
         out       = CachedFrame{};
@@ -1985,6 +2058,7 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     // vector; the IR path then handles Layout, Clip Effects and Effect Track
     // spans uniformly — single-track included (the pre-0016 fast path here
     // skipped Layout for the same reason as get_frame_at).
+    impl_->inject_text_frames(t, frames);  // ADR-0036
     const FramePlan plan = impl_->synthesise_plan(t, frames);
     if (!impl_->execute_plan(plan, out)) {
         out       = CachedFrame{};

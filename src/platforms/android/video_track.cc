@@ -66,6 +66,12 @@ struct VideoTrack::Impl {
         // `source_in` frame across the span (emit once at entry, advance_next
         // never streams forward). (Text Clip Text-Pass picture: later slice.)
         ClockTime   still_duration{kClockTimeNone};
+        // Text Clip (ADR-0036): no decodable source. is_still() is also true
+        // (Text Clips carry still_duration), so placement/crossing reuse the
+        // Freeze path; this flag tells activate()/first_frame()/get_frame_at()
+        // to emit a BLACK placeholder (no decode) — the Compositor's Text Pass
+        // overwrites the per-track frame with the rasterized text picture.
+        bool        is_text = false;
         // Placement + Speed remap for this clip; built in open() once source_out
         // is resolved. Single source of truth for the derived timeline_end and
         // for both directions of the absolute timeline<->source remap (ADR-0017).
@@ -321,6 +327,14 @@ struct VideoTrack::Impl {
 
             if (!src) {
                 if (fill_ci < 0 || fill_ci >= (int)clips.size()) break;
+                // Text Clip (ADR-0036): no decodable source to proxy. Skip it in
+                // the scrub-fill sweep (the Compositor's Text Pass rasterizes it
+                // live) instead of trying to open a source and logging a WARN.
+                if (clips[fill_ci].is_text) {
+                    fill_ci += 1;
+                    if (fill_ci >= (int)clips.size()) break;
+                    continue;
+                }
                 src = open_fill_source(fill_ci);
                 if (!src) {
                     AVF_WARN(TAG,
@@ -621,6 +635,15 @@ struct VideoTrack::Impl {
     // prefetch thread before mutating next_src so the worker never reads a
     // dangling pointer.
     Result<void> activate(int ci) {
+        // Text Clip (ADR-0036): no decodable source. Don't open/retire anything;
+        // just mark it active. Reads (first_frame/get_frame_at) emit black and
+        // the Compositor's Text Pass injects the real picture. active_src is left
+        // untouched but never read while a Text Clip is active (callers gate on
+        // is_text), so a stale prior source here is harmless.
+        if (ci >= 0 && ci < (int)clips.size() && clips[ci].is_text) {
+            active_ci = ci;
+            return ok();
+        }
         // active_src already holds clip ci (even if active_ci was forced to -1 by
         // a gap / clip-end): just re-adopt it, no retire/reopen.
         if (active_src && active_src_ci_ == ci) {
@@ -671,6 +694,11 @@ struct VideoTrack::Impl {
             next_src.reset(); next_ci = -1;
             return;
         }
+        if (clips[ci].is_text) {   // Text Clip has no source to pre-open (ADR-0036)
+            wait_prefetch_();
+            next_src.reset(); next_ci = -1;
+            return;
+        }
         if (next_ci == ci && next_src) return;   // already armed for this clip
 
         wait_prefetch_();   // any prior worker is done with the old next_src
@@ -717,6 +745,12 @@ struct VideoTrack::Impl {
     // the clip's timeline_start.
     Result<void> first_frame(int ci, CachedFrame& out) {
         if (auto rc = activate(ci); !rc) return rc;
+        if (clips[ci].is_text) {   // Text Clip: black placeholder, Compositor injects (ADR-0036)
+            fill_black(out, clips[ci].timeline_start);
+            cursor_tl   = out.pts;
+            gap_next_ci = -1;
+            return ok();
+        }
         CachedFrame f;
         if (auto rc = active_src->get_frame_at(clips[ci].source_in, f); !rc) return rc;
         fill_from(out, f, ci);
@@ -740,6 +774,7 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
         rt.timeline_start  = c.timeline_start;
         rt.speed           = c.speed;
         rt.still_duration = c.still_duration;   // Freeze frame (ADR-0032)
+        rt.is_text        = !c.text.content.empty();  // Text Clip (ADR-0036)
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -853,6 +888,13 @@ Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out,
         return ok();
     }
     if (auto rc = I.activate(ci); !rc) return rc;
+    if (I.clips[ci].is_text) {   // Text Clip: black placeholder, Compositor injects (ADR-0036)
+        Impl::fill_black(out, timeline_time);
+        I.cursor_tl   = timeline_time;
+        I.active_ci   = ci;
+        I.gap_next_ci = -1;
+        return ok();
+    }
     CachedFrame f;
     if (auto rc = I.active_src->get_frame_at(I.source_time_for(ci, timeline_time),
                                              f, force_decode); !rc)
@@ -916,6 +958,7 @@ Result<void> VideoTrack::advance_next(CachedFrame& out, bool& reached_eos) {
     // the next clip after it.
     const int c = I.find_clip_at(I.cursor_tl);
     if (c >= 0) {
+        if (I.clips[c].is_text) return I.first_frame(c, out);  // Text Clip (ADR-0036)
         if (auto rc = I.activate(c); !rc) return rc;
         CachedFrame f;
         if (auto rc = I.active_src->get_frame_at(I.source_time_for(c, I.cursor_tl), f); !rc)

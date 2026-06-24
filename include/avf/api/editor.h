@@ -403,6 +403,12 @@ class Editor {
     // prepare() / start_export(); a change while prepared rebuilds the canvas.
     Result<void> set_project_resolution(int width, int height);
 
+    // Register the default font used to rasterize Text Clips (ADR-0036). `bytes`
+    // is an in-memory TTF/OTF; the engine keeps it for the Text Pass. v1 supports
+    // a single default font (TextSpec::font_id is ignored). Call before prepare()
+    // if the timeline contains Text Clips; without it Text Clips render nothing.
+    Result<void> set_default_font(std::vector<unsigned char> bytes);
+
     // --- Timeline preview (ADR-0004 go-forward API) ------------------------
     // prepare() opens the (first) clip for random access WITHOUT starting
     // playback. It builds the lean preview graph — a standalone audio push

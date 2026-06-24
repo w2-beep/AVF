@@ -92,6 +92,7 @@ set(AVF_ANDROID_SOURCES
     scrub_cache.cc
     video_track.cc
     video_track_pump.cc
+    text_pass.cc
     compositor.cc
     audio_track_source.cc
     audio_track.cc

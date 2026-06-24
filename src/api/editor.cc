@@ -276,6 +276,10 @@ struct Editor::Impl {
     int                                   proj_w_ = 0;
     int                                   proj_h_ = 0;
 
+    // Default font bytes for Text Clip rasterization (ADR-0036). Set via
+    // set_default_font(); handed to the Compositor's Text Pass at prepare.
+    std::vector<unsigned char>            default_font_bytes_;
+
     // Reverse (倒放, ADR-0031). Host-owned work dir where reversed renditions
     // are written/cached; the materialize worker reverses each pending source
     // into <work_dir_>/reversed/<hash(source_uri)>.mp4 and prepare() maps a
@@ -1312,6 +1316,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
                                        ClipTimeMap::kMinSpeed, ClipTimeMap::kMaxSpeed);
         tc.pitch_follow   = c.pitch_follow;
         tc.still_duration = c.still_duration;   // still clip: Freeze/Text (ADR-0032/0036)
+        tc.text           = c.text;             // Text Clip content + style (ADR-0036)
         tc.opacity        = c.opacity;
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;
@@ -1429,6 +1434,9 @@ Result<void> Editor::prepare() {
     impl_->tl_comp->set_clips(track_clips);  // copy; the Mixer needs them too
     impl_->tl_comp->set_track_order(z_order);  // explicit z-order (issue 0016)
     impl_->tl_comp->set_project_resolution(impl_->proj_w_, impl_->proj_h_);  // ADR-0016
+    if (!impl_->default_font_bytes_.empty()) {                              // ADR-0036
+        impl_->tl_comp->set_default_font_bytes(impl_->default_font_bytes_);
+    }
 
     // 全局效果Track跨度（issue 0017）：对于这个切片，每个跨度都是全局范围，所以它们直接平铺到Compositor的复合传递中。
     if (!impl_->effect_spans.empty()) {
@@ -1748,6 +1756,18 @@ Result<void> Editor::set_project_resolution(int width, int height) {
     }
     AVF_INFO(TAG, "project resolution set to %dx%d (effective %dx%d)", width,
              height, cs.width, cs.height);
+    return ok();
+}
+
+Result<void> Editor::set_default_font(std::vector<unsigned char> bytes) {
+    if (bytes.empty()) {
+        return fail(ErrorCode::InvalidArgument, "set_default_font: empty bytes");
+    }
+    impl_->default_font_bytes_ = std::move(bytes);
+    if (impl_->prepared_tl && impl_->tl_comp) {
+        impl_->tl_comp->set_default_font_bytes(impl_->default_font_bytes_);
+    }
+    AVF_INFO(TAG, "default font set (%zu bytes)", impl_->default_font_bytes_.size());
     return ok();
 }
 

@@ -54,6 +54,13 @@ struct TrackClip {
     // duration. (Text Clip picture from a Text Pass arrives in a later slice.)
     ClockTime   still_duration{kClockTimeNone};
 
+    // Text Clip content + style (ADR-0036). Non-empty `text.content` marks this a
+    // Text Clip: it has no decodable `source_uri`; the Compositor's Text Pass
+    // rasterizes `text` into a picture held across `still_duration` (a Text Clip
+    // is always also a still). VideoTrack decodes nothing for it; AudioTrack
+    // treats it as a silent still. Empty (default) leaves an ordinary media clip.
+    TextSpec    text;
+
     // Per-clip Pitch Follow (声音变调, ADR-0017 / M1-03). Consulted by AudioTrack
     // only. false (default) = pitch preserved across Speed; true = pitch tracks
     // Speed via a 12·log2(Speed)-semitone transpose on the same AudioStretch
@@ -90,6 +97,14 @@ struct TrackClip {
     PropertyCurve translate_x_curve;
     PropertyCurve translate_y_curve;
     PropertyCurve rotation_curve;
+
+    // True iff this clip shows a fixed picture for a stored timeline duration
+    // (Freeze, ADR-0032 / Text Clip, ADR-0036). Its source-time is constant
+    // across the span, so the Compositor evaluates animated curves in
+    // clip-relative timeline-time for it (render_plan_synth).
+    [[nodiscard]] bool is_still() const noexcept {
+        return still_duration.is_valid() && still_duration.nanoseconds() > 0;
+    }
 
     // Per-clip effect chain (Clip Effect, ADR-0012). Applied by the Compositor
     // to THIS clip's picture while it is the active clip, in declaration order,

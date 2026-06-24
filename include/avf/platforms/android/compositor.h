@@ -115,6 +115,13 @@ public:
     void set_shared_egl_context(void* display, void* share_context,
                                 void* config) noexcept;
 
+    // Default font bytes (in-memory TTF/OTF) for the Text Pass (ADR-0036). The
+    // Compositor lazily builds a FontFace + Glyph Atlas from these the first time
+    // a Text Clip needs rasterizing, then injects the rendered picture as that
+    // track's per-frame texture. Without it, Text Clips contribute nothing. Safe
+    // before open(); a Text Clip with no registered font renders empty.
+    void set_default_font_bytes(std::vector<unsigned char> bytes);
+
     // --- lifecycle ---------------------------------------------------------
     Result<void> open();
     void         close();
