@@ -15,6 +15,10 @@
 
 namespace avf {
 
+// Internal font handle storage (HarfBuzz + FreeType), defined in
+// src/core/font_face_impl.h. Opaque to public callers.
+struct FontFaceImpl;
+
 // One shaped glyph positioned along a single line, in pixels relative to the
 // line's start pen origin (y-down). `glyph_id` is the font's OWN glyph index
 // (not a Unicode codepoint). `advance` is the horizontal pen advance HarfBuzz
@@ -49,13 +53,14 @@ public:
     FontFace(const FontFace&)            = delete;
     FontFace& operator=(const FontFace&) = delete;
 
-private:
-    struct Impl;
-    explicit FontFace(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    // Internal accessor for core font routines (shaping, MSDF generation). The
+    // returned type is opaque to public callers; core TUs include
+    // font_face_impl.h to dereference it. Not part of the public contract.
+    [[nodiscard]] const FontFaceImpl* impl() const noexcept { return impl_.get(); }
 
-    friend ShapedLine shape_run(const FontFace& face, std::string_view utf8,
-                                float px);
+private:
+    explicit FontFace(std::unique_ptr<FontFaceImpl> impl);
+    std::unique_ptr<FontFaceImpl> impl_;
 };
 
 // Shape one run of left-to-right text in `face` at `px` pixels-per-em.

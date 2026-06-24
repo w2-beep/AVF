@@ -1,16 +1,17 @@
 // Core text shaping/layout via HarfBuzz (ADR-0036, issue 0034).
 //
 // HarfBuzz shapes straight from the font blob using its built-in OpenType
-// engine (hb-ot) — no FreeType integration here (see thirdparty/text). Glyph
-// positions are emitted in pixels: HarfBuzz works in integer "scaled units", so
-// we set the font scale to px * 64 and divide outputs by 64, giving 1/64-px
-// precision in the float positions.
+// engine (hb-ot) — no FreeType integration in HarfBuzz (see thirdparty/text).
+// FontFace also opens a FreeType face from the same bytes for glyph outlines /
+// MSDF (used by glyph_msdf.cc). Glyph positions are emitted in pixels:
+// HarfBuzz works in integer "scaled units", so we set the font scale to px*64
+// and divide outputs by 64, giving 1/64-px precision in the float positions.
 #include "avf/core/text_shape.h"
 
 #include <cmath>
 #include <utility>
 
-#include <hb.h>
+#include "font_face_impl.h"
 
 namespace avf {
 
@@ -18,20 +19,7 @@ namespace {
 constexpr double kHbScale = 64.0;  // 26.6-style fixed point for sub-pixel positions
 }
 
-struct FontFace::Impl {
-    std::vector<unsigned char> bytes;
-    hb_blob_t*                 blob = nullptr;
-    hb_face_t*                 face = nullptr;
-    hb_font_t*                 font = nullptr;
-
-    ~Impl() {
-        if (font) hb_font_destroy(font);
-        if (face) hb_face_destroy(face);
-        if (blob) hb_blob_destroy(blob);
-    }
-};
-
-FontFace::FontFace(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+FontFace::FontFace(std::unique_ptr<FontFaceImpl> impl) : impl_(std::move(impl)) {}
 FontFace::FontFace(FontFace&&) noexcept            = default;
 FontFace& FontFace::operator=(FontFace&&) noexcept = default;
 FontFace::~FontFace()                              = default;
@@ -39,10 +27,10 @@ FontFace::~FontFace()                              = default;
 std::optional<FontFace> FontFace::from_bytes(std::vector<unsigned char> bytes) {
     if (bytes.empty()) return std::nullopt;
 
-    auto impl   = std::make_unique<Impl>();
+    auto impl   = std::make_unique<FontFaceImpl>();
     impl->bytes = std::move(bytes);
 
-    // READONLY: the blob references impl->bytes, which outlive it (same Impl).
+    // HarfBuzz: READONLY blob references impl->bytes, which outlive it.
     impl->blob = hb_blob_create(reinterpret_cast<const char*>(impl->bytes.data()),
                                 static_cast<unsigned>(impl->bytes.size()),
                                 HB_MEMORY_MODE_READONLY, nullptr, nullptr);
@@ -52,12 +40,21 @@ std::optional<FontFace> FontFace::from_bytes(std::vector<unsigned char> bytes) {
     if (hb_face_get_glyph_count(impl->face) == 0) return std::nullopt;
 
     impl->font = hb_font_create(impl->face);
+
+    // FreeType: a face over the same in-memory bytes for glyph outlines / MSDF.
+    if (FT_Init_FreeType(&impl->ft_lib) != 0) return std::nullopt;
+    if (FT_New_Memory_Face(impl->ft_lib, impl->bytes.data(),
+                           static_cast<FT_Long>(impl->bytes.size()), 0,
+                           &impl->ft_face) != 0) {
+        return std::nullopt;
+    }
+
     return FontFace(std::move(impl));
 }
 
 ShapedLine shape_run(const FontFace& face, std::string_view utf8, float px) {
     ShapedLine out;
-    hb_font_t* font = face.impl_->font;
+    hb_font_t* font = face.impl()->font;
 
     const int scale = static_cast<int>(std::lround(px * kHbScale));
     hb_font_set_scale(font, scale, scale);
@@ -70,7 +67,7 @@ ShapedLine shape_run(const FontFace& face, std::string_view utf8, float px) {
 
     hb_shape(font, buf, nullptr, 0);
 
-    const unsigned       n    = hb_buffer_get_length(buf);
+    const unsigned             n    = hb_buffer_get_length(buf);
     const hb_glyph_info_t*     info = hb_buffer_get_glyph_infos(buf, nullptr);
     const hb_glyph_position_t* pos  = hb_buffer_get_glyph_positions(buf, nullptr);
 

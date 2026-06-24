@@ -5,6 +5,10 @@
 // width == sum-of-advances are properties of correct shaping, not of Roboto.
 #include "avf/core/text_shape.h"
 
+#include "avf/core/glyph_msdf.h"
+
+#include <algorithm>
+#include <cstddef>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -64,4 +68,42 @@ TEST(TextShape, AdvanceScalesWithPixelSize) {
     // Doubling pixels-per-em doubles the line width — guards the px*64 / /64
     // fixed-point scale mapping we author in shape_run (1/64-px rounding only).
     EXPECT_NEAR(big.width, small.width * 2.0f, small.width * 0.02f);
+}
+
+namespace {
+float median3(float a, float b, float c) {
+    return std::max(std::min(a, b), std::min(std::max(a, b), c));
+}
+}  // namespace
+
+TEST(GlyphMsdf, GeneratesFieldWithGlyphInsideAndPaddingOutside) {
+    avf::FontFace face = load_test_face();
+
+    // Resolve a real glyph id for 'A' via shaping.
+    avf::ShapedLine line = avf::shape_run(face, "A", 64.0f);
+    ASSERT_EQ(line.glyphs.size(), 1u);
+    const std::uint32_t gid = line.glyphs.front().glyph_id;
+
+    const int pad = 4;
+    auto m = avf::generate_glyph_msdf(face, gid, /*px_em=*/48, pad);
+    ASSERT_TRUE(m.has_value());
+
+    EXPECT_GT(m->width, 0);
+    EXPECT_GT(m->height, 0);
+    ASSERT_EQ(m->rgb.size(),
+              static_cast<std::size_t>(m->width) * m->height * 3);
+
+    // The padding corner is OUTSIDE the glyph: reconstructed distance < 0.5.
+    EXPECT_LT(median3(m->rgb[0], m->rgb[1], m->rgb[2]), 0.5f);
+
+    // Somewhere INSIDE the glyph the reconstructed distance exceeds 0.5 — i.e.
+    // a real signed field with both interior and exterior, not a flat buffer.
+    bool any_inside = false;
+    for (std::size_t i = 0; i + 2 < m->rgb.size(); i += 3) {
+        if (median3(m->rgb[i], m->rgb[i + 1], m->rgb[i + 2]) > 0.5f) {
+            any_inside = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(any_inside);
 }
