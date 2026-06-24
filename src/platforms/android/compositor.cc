@@ -37,11 +37,30 @@ const char* const TAG = "avf::Compositor";
 // per-clip opacity to make a pre-multiplied RGBA, and blend "over" the
 // running FBO contents (started from solid black). Track order = z-order:
 // later tracks composite on top.
+// Plain full-screen vertex shader: maps the unit quad straight to NDC. Shared by
+// every pass that has no per-clip placement — Effect Definitions and Transition
+// Definitions (full-screen passes over an already-composited texture). It has NO
+// u_model on purpose: those programs must not carry a transform uniform they
+// never drive, or it defaults to the zero matrix and the pass renders black
+// (ADR-0034). The per-clip composite path uses kCompModelVertexShader instead.
+constexpr const char* kCompVertexShader = R"(#version 300 es
+in vec2 a_pos;
+in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_uv = a_uv;
+}
+)";
+
 // u_model (ADR-0034): per-clip Layout transform model matrix. Identity = the
 // pre-0034 full-screen quad (placement was via glViewport). For a per-clip blit
 // it maps the unit quad to the clip's aspect-fitted, scaled, rotated, translated
-// position; rotation needs a matrix (a viewport can only be axis-aligned).
-constexpr const char* kCompVertexShader = R"(#version 300 es
+// position; rotation needs a matrix (a viewport can only be axis-aligned). Used
+// ONLY by the composite program_ (the one path that places clips); keeping
+// u_model off the shared shader above means effect/transition programs cannot
+// regress into the zero-matrix black-screen trap.
+constexpr const char* kCompModelVertexShader = R"(#version 300 es
 in vec2 a_pos;
 in vec2 a_uv;
 out vec2 v_uv;
@@ -98,7 +117,7 @@ public:
 
         glGenFramebuffers(1, &fbo_);
 
-        program_ = gl_build_program(kCompVertexShader, kCompFragShader);
+        program_ = gl_build_program(kCompModelVertexShader, kCompFragShader);
         if (!program_) return false;
         u_tex_     = glGetUniformLocation(program_, "u_tex");
         u_opacity_ = glGetUniformLocation(program_, "u_opacity");
@@ -163,50 +182,14 @@ public:
     enum class BlitResult {
         kBlitOk, kSkipNoTex, kSkipZeroOpacity, kSkipBadRect, kSkipClampedAway,
     };
-    // Composite a source frame (src_w×src_h) into the canvas at the normalised
-    // dst_rect, preserving the source's own aspect ratio (letterbox/pillarbox
-    // inside the rect). Because the canvas is now the Project Resolution
-    // (ADR-0016), not the source size, a full-screen clip must be aspect-fitted
-    // here — otherwise a landscape source stretches into a portrait canvas. The
-    // fit math is the shared core (aspect_fit + dst_rect_to_viewport), so Preview
-    // and Export — which both sample this one composite texture — stay identical.
-    // src_w/src_h <= 0 falls back to filling the rect (legacy stretch).
-    BlitResult blit_2d_to_rect(uint32_t tex, float opacity,
-                               float dst_x, float dst_y,
-                               float dst_w, float dst_h,
-                               int src_w, int src_h) {
-        if (!tex)               return BlitResult::kSkipNoTex;
-        if (opacity <= 0.0f)    return BlitResult::kSkipZeroOpacity;
-        if (opacity > 1.0f) opacity = 1.0f;
-
-        // Defensive clamp: a malformed rect should be a no-op rather than
-        // a GL error 50ms later inside drawArrays.
-        if (dst_w <= 0.0f || dst_h <= 0.0f) return BlitResult::kSkipBadRect;
-        // Allocated box in the canvas, aspect-fitted to the source (core).
-        const FitViewport fv = fit_clip_viewport(dst_x, dst_y, dst_w, dst_h,
-                                                 src_w, src_h, out_w_, out_h_);
-        if (!fv.visible) return BlitResult::kSkipClampedAway;
-        glViewport(fv.vp.x, fv.vp.y, fv.vp.w, fv.vp.h);
-
-        glUseProgram(program_);
-        set_identity_model();  // viewport carries placement here; no transform
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform1i(u_tex_, 0);
-        if (u_opacity_ >= 0) glUniform1f(u_opacity_, opacity);
-        quad_.draw(a_pos_, a_uv_);
-        // Restore the full-FBO viewport so the next blit / effect pass / clear
-        // behaves as before.
-        glViewport(0, 0, out_w_, out_h_);
-        return BlitResult::kBlitOk;
-    }
-
-    // Per-clip composite blit WITH a Layout transform (ADR-0034). Unlike the
-    // viewport path above, placement (aspect-fit + scale + rotate + translate) is
-    // baked into `model` and applied to the quad vertices, drawn into the FULL
-    // canvas viewport so a rotated/scaled picture spills across the canvas and is
-    // clipped only at its edge. `model` = clip_model_matrix(layout, src, canvas,
-    // transform). Pre-gated by synthesis for tex / opacity.
+    // The single composite drawing primitive (ADR-0034). `model` places the unit
+    // quad: aspect-fit + scale + rotate + translate baked into the matrix, drawn
+    // into the FULL canvas viewport so a rotated/scaled picture spills across the
+    // canvas and is clipped only at its edge. `model` = clip_model_matrix(layout,
+    // src, canvas, transform); pass the identity matrix for a plain full-screen
+    // blit (see blit_2d). Pre-gated by synthesis for tex / opacity. Since this is
+    // the only path through program_, every draw sets u_model explicitly — there
+    // is no shared mutable model state to reset between passes.
     BlitResult blit_2d_transformed(uint32_t tex, float opacity, const Mat4& model) {
         if (!tex)            return BlitResult::kSkipNoTex;
         if (opacity <= 0.0f) return BlitResult::kSkipZeroOpacity;
@@ -222,26 +205,16 @@ public:
         glUniform1i(u_tex_, 0);
         if (u_opacity_ >= 0) glUniform1f(u_opacity_, opacity);
         quad_.draw(a_pos_, a_uv_);
-        // Reset so subsequent full-screen passes (blit_2d, effect chains) draw
-        // unrotated, as they assume.
-        set_identity_model();
         return BlitResult::kBlitOk;
     }
 
-    // Reset the composite program's model matrix to identity (program must be in
-    // use). Keeps the viewport / full-screen blit paths and effect chains drawing
-    // unrotated after a transformed per-clip blit (ADR-0034).
-    void set_identity_model() {
-        if (u_model_ < 0) return;
-        static constexpr float kI[16] = {1, 0, 0, 0, 0, 1, 0, 0,
-                                         0, 0, 1, 0, 0, 0, 0, 1};
-        glUniformMatrix4fv(u_model_, 1, GL_FALSE, kI);
-    }
-
-    // Backwards-compatible full-screen, fill (no aspect-fit) blit — only for
-    // canvas→canvas passes that have no intrinsic source aspect.
+    // Full-screen, fill blit (no per-clip placement) — for canvas→canvas passes
+    // that have no intrinsic source aspect (transition-mixed output, etc.). The
+    // identity model maps the unit quad to the full canvas.
     BlitResult blit_2d(uint32_t tex, float opacity) {
-        return blit_2d_to_rect(tex, opacity, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0);
+        static constexpr Mat4 kIdentity{1, 0, 0, 0, 0, 1, 0, 0,
+                                        0, 0, 1, 0, 0, 0, 0, 1};
+        return blit_2d_transformed(tex, opacity, kIdentity);
     }
 
     // End the composite pass: unbind the FBO, disable blending, and block
@@ -256,7 +229,7 @@ public:
     // different EGL contexts; the sink reads out_tex_ from `scrub present`
     // as soon as `present_external_2d` notifies it. Without a barrier, the
     // sink's sample-and-draw can hit the GPU between our `glClear` and our
-    // last `blit_2d_to_rect`, sampling a partially- (or fully-) cleared
+    // last `blit_2d_transformed`, sampling a partially- (or fully-) cleared
     // FBO. That is the exact failure mode behind the random "flash black"
     // observed in preview, including the rarer all-tracks-black moment
     // (sink read landed between clear and the first blit).
@@ -496,19 +469,6 @@ private:
         std::vector<GLint>  param_locations;
     };
 
-    // Set a freshly-linked program's u_model uniform to identity (no-op if the
-    // program has no such uniform). Full-screen passes that share
-    // kCompVertexShader rely on this; without it u_model defaults to the zero
-    // matrix and the pass renders nothing (ADR-0034).
-    static void pin_identity_model(GLuint prog) {
-        const GLint loc = glGetUniformLocation(prog, "u_model");
-        if (loc < 0) return;
-        static constexpr float kI[16] = {1, 0, 0, 0, 0, 1, 0, 0,
-                                         0, 0, 1, 0, 0, 0, 0, 1};
-        glUseProgram(prog);
-        glUniformMatrix4fv(loc, 1, GL_FALSE, kI);
-    }
-
     EffectProg* get_effect_prog(const GLEffect& def) {
         auto it = effect_progs_.find(def.name);
         if (it != effect_progs_.end()) return &it->second;
@@ -519,11 +479,6 @@ private:
         ep.u_tex   = glGetUniformLocation(prog, "u_tex");
         ep.a_pos   = glGetAttribLocation(prog, "a_pos");
         ep.a_uv    = glGetAttribLocation(prog, "a_uv");
-        // Effects are full-screen passes that share kCompVertexShader (which now
-        // multiplies by u_model, ADR-0034) but never drive it. Pin u_model to
-        // identity once at link time, else it defaults to the zero matrix and
-        // the pass collapses to a point → black output.
-        pin_identity_model(prog);
         ep.param_locations.reserve(def.params.size());
         for (const auto& d : def.params) {
             ep.param_locations.push_back(
@@ -557,8 +512,6 @@ private:
         tp.u_progress = glGetUniformLocation(prog, "u_progress");
         tp.a_pos      = glGetAttribLocation(prog, "a_pos");
         tp.a_uv       = glGetAttribLocation(prog, "a_uv");
-        // Same full-screen u_model pinning as effects (see get_effect_prog).
-        pin_identity_model(prog);
         tp.param_locations.reserve(def.params.size());
         for (const auto& d : def.params) {
             tp.param_locations.push_back(glGetUniformLocation(prog, d.name));
