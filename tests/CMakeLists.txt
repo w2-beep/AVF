@@ -39,6 +39,7 @@ add_executable(avf_unit_tests
     test_reverse_trim_mirror.cc
     test_property_curve.cc
     test_clip_transform.cc
+    test_text_shape.cc
     test_scenario_matrix.cc)
 
 target_link_libraries(avf_unit_tests
@@ -46,6 +47,11 @@ target_link_libraries(avf_unit_tests
         avf::core
         GTest::gtest
         GTest::gtest_main)
+
+# Path to the deterministic test font fixture (ADR-0036 / issue 0034). Not the
+# engine's runtime font — just a small Latin face for shaping tests.
+target_compile_definitions(avf_unit_tests PRIVATE
+    AVF_TEST_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/Roboto-Regular.ttf")
 
 include(GoogleTest)
 gtest_discover_tests(avf_unit_tests)
