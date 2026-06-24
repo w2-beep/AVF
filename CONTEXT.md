@@ -22,8 +22,9 @@ A positioned reference to a segment of a source: a source URI plus an in/out
 trim (source-time), a position on a track (timeline-time), and a Speed. Its
 timeline duration is _derived_, not stored: it is the trimmed source span
 remapped through the clip's Speed (at Speed 1.0 they are equal). The exception
-is a still clip (a Freeze frame, later an imported image): it shows one fixed
-picture and has no intrinsic source span, so it stores its timeline duration.
+is a still clip (a Freeze frame, a Text Clip, later an imported image): it shows
+one fixed picture and has no intrinsic source span, so it stores its timeline
+duration.
 _Avoid_: segment (means a GStreamer playback range elsewhere in the codebase).
 
 **PlacedClipMap**:
@@ -135,6 +136,17 @@ silent across a Freeze. See ADR-0032.
 _Avoid_: pause, hold (overloaded with playback pause), 静帧 alone, Still Source
 (retired mechanism name).
 
+**Text Clip (文字/字幕)**:
+A still clip whose picture is rasterized styled text rather than decoded media:
+it shows text for an explicit *stored* timeline duration, silent, and otherwise
+behaves as an ordinary clip — composing with Layout transform, opacity, Clip
+Effects, transitions and z-order exactly like a Freeze. Its picture comes from a
+Text Pass (not a VideoTrackSource); multiple simultaneous on-screen texts are
+multiple Text Clips on multiple (stacked, non-overlapping-per-track) video
+tracks, 剪映's 文本轨道 modelled without a new overlapping-track kind.
+_Avoid_: caption / subtitle (name a *use*; the clip is a Text Clip), text layer,
+sticker (a future image overlay, not text), 文本框 (UI term).
+
 **Pitch Follow (声音变调)**:
 A per-Clip audio flag governing how pitch responds to Speed. Off (the default):
 time-stretch preserves the source's original pitch as Speed changes (the Mixer
@@ -167,6 +179,42 @@ one output texture; the Compositor's executor dispatches them. Distinct from a
 Pipeline Element — Render Nodes are Compositor-internal data, never wired into
 the push-based Pipeline.
 _Avoid_: pipeline element, render pass (overloaded with Vulkan render pass).
+
+**Text Pass**:
+The Render Node that turns a Text Clip into one output texture: it shapes and
+positions glyphs (HarfBuzz), rasterizes them from a glyph atlas (FreeType), and
+applies per-glyph styling and per-glyph animation *internally*. Its single
+texture output then flows through the ordinary clip render path (Layout
+transform, opacity, Clip Effects, composite) like any picture — so every
+per-glyph concern stays encapsulated inside the Text Pass and the "one clip =
+one source texture" RenderPlan invariant holds (the two-level seam). Per-glyph
+quads are Text-Pass-internal, NOT Render Nodes in the FramePlan.
+_Avoid_: glyph node (per-glyph quads are not Render Nodes), text layer.
+
+**TextSpec**:
+The content + style value that defines a Text Clip's picture: the text string
+(multi-line UTF-8), the font reference, size (Project-Resolution-relative, so it
+is resolution-independent), fill colour, outline (描边), shadow (阴影),
+background, alignment, letter spacing (字间距), line spacing (行距) and optional
+wrap width. It is the single source of truth for what a Text Clip renders;
+changing it tears down and rebuilds the clip's shaped layout + Glyph Atlas (the
+Effect Instance "args live on the descriptor" rule, ADR-0012). Crosses JNI as a
+Kotlin data class with cached FieldIDs, like Effect Instance. Per-glyph
+animation is NOT a TextSpec field — it is driven by Property Curves plus a
+Text-Pass-internal stagger.
+_Avoid_: TextConfig / TextStyle alone (the value is a TextSpec; style is one part
+of it), font (the font is one field of a TextSpec).
+
+**Glyph Atlas**:
+The cached texture of rasterized glyphs a Text Pass draws from, filled on demand
+(CJK cannot be pre-baked) and LRU-evicted. Two kinds of glyph coexist: outline
+glyphs stored as a multi-channel signed distance field (MSDF) — resolution-
+independent, so one entry serves every size and outline/glow/shadow are cheap
+GPU threshold bands — and colour glyphs (emoji) stored as plain colour bitmaps on
+a separate path that takes positioning/opacity but NOT the SDF style effects.
+Keyed by (font, glyph id); independent of font size for the MSDF kind.
+_Avoid_: font cache (it caches rasterized glyphs, not font files), texture atlas
+(say Glyph Atlas), bitmap (the MSDF kind is a distance field, not a bitmap).
 
 **Layout**:
 A clip's BASE destination rectangle on the Project Resolution canvas: position +
