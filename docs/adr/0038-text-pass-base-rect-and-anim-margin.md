@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: ADR-0036 (the Text Pass output texture was tightly the styled-text box; per-glyph animation requires growing it)
 ---
 
@@ -31,17 +31,29 @@ different UX:
 **The Text Pass output texture carries an explicit `base_rect_in_texture` (the
 static styled-text box inside the texture); the texture itself is `base_rect +
 anim_margin` on each side. The Compositor fits `base_rect` (not the texture
-size) into the clip's Layout via `clip_model_matrix`. The animation margin, by
-construction, sits outside Layout and is clipped only by the canvas — the same
-freedom ADR-0034 already grants whole-clip transforms, extended to per-glyph
-motion inside the Text Pass.**
+size) into the clip's Layout, so the animation margin sits outside Layout and is
+clipped only by the canvas — the same freedom ADR-0034 already grants whole-clip
+transforms, extended to per-glyph motion inside the Text Pass.**
 
-- `anim_margin` is computed in **host-testable core** by
-  `compute_anim_extents(TextAnim, TextLayout)` — scan each Property Curve's
-  keyframe value range, derive per-glyph reach under scale (half-diagonal),
-  rotation, and translate, and take the per-side max across glyphs. Same shape
-  as `compute_ink_insets` / `resolve_text_style` (ADR-0037): core decides the
-  box, the platform layer only draws.
+- The fit is realised by **pre-expanding the Layout rect**, not by changing
+  `clip_model_matrix`. Core `expand_layout_for_base_rect(layout, base_rect,
+  tex_w, tex_h)` (in `core/layout_rect`, next to `fit_clip_viewport`) returns
+  the enlarged Layout rect that makes `base_rect` land on the original Layout;
+  `clip_model_matrix` then consumes that rect with the *full* texture size,
+  unchanged. The math (and the "whole texture is the base rect" sentinel) stays
+  pure and host-tested in core; the Compositor just calls it. This was chosen
+  over teaching `clip_model_matrix` about `base_rect` so the matrix builder
+  keeps a single responsibility (aspect-fit + rotate a rect) and the base_rect
+  geometry composes as one more normalised-rect transform alongside
+  `clamp_dst_rect` / `fit_clip_viewport`.
+- `anim_margin` is computed in **host-testable core** by `compute_anim_extents`
+  — scan each Property Curve's keyframe value range, derive per-glyph reach
+  under scale, rotation (bounded from the angle range, not a blanket diagonal),
+  and translate, and take the per-side max across glyphs. Same shape as
+  `compute_ink_insets` / `resolve_text_style` (ADR-0037): core decides the box,
+  the platform layer only draws. The shipped signature decomposes `TextLayout`
+  into the values it actually needs:
+  `compute_anim_extents(TextAnim, em_px, tight_w, tight_h, quads)`.
 - **Static text (`TextAnim` empty) ⇒ `anim_margin = 0`, `base_rect = full
   texture`.** The ADR-0036 §8 static cache fast path, every existing styling
   test, and the current `clip_model_matrix(... f.width, f.height ...)` call site
@@ -67,12 +79,13 @@ motion inside the Text Pass.**
 
 ## Consequences
 
-- `ClipRenderItem.source` / `CachedFrame` (or the equivalent Text Pass output
-  handle) gains a `base_rect_in_texture` field; `clip_model_matrix` is updated
-  to fit `base_rect`, not the full texture. For non-text and static-text
-  clips the base rect equals the full texture, so the new field is
-  backwards-compatible (defaults collapse to today's behaviour and no existing
-  call site changes meaning).
+- `CachedFrame` (the Text Pass output handle, shared with decoded video) gains
+  the base rect as four scalar fields `base_rect_{x,y,w,h}` (px). `base_w == 0
+  || base_h == 0` is the sentinel "the whole texture IS the base rect"; decoded
+  video and static-text frames leave the defaults (0), so `draw_clip` →
+  `expand_layout_for_base_rect` collapses to today's blit bit-for-bit and no
+  existing call site changes meaning. `clip_model_matrix` is NOT modified — the
+  Compositor expands the Layout rect before calling it (see Decision).
 - `compute_anim_extents` joins the core "decide the box" cluster
   (`compute_ink_insets`, `resolve_text_style`), host-tested against curve
   keyframe value ranges. The platform Text Pass becomes a thin GL binder for

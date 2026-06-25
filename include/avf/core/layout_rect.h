@@ -48,6 +48,29 @@ struct FitViewport {
     bool          visible = false;
 };
 
+// A normalised top-left rect [0,1] with NO clamp semantics — distinct from
+// ClampedRect, which carries `visible` to mark a rect clamped off-canvas. Used
+// for Layout-space rects that are computed BEFORE clamping (clamping happens
+// downstream in fit_clip_viewport).
+struct LayoutRect {
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+};
+
+// Expand a clip's `layout` so that a sub-rect of its source texture — the
+// `base_rect_in_texture` (ADR-0038): the static-content box inside a Text Pass
+// texture that ALSO carries per-glyph animation margin — lands exactly on the
+// original `layout`, while the surrounding margin overhangs outside Layout
+// (clipped only by the canvas, the same freedom ADR-0034 grants whole-clip
+// transforms). The returned rect feeds clip_model_matrix unchanged.
+//
+// `layout` is normalised [0,1]; `base_*` and `tex_*` are texture px. The
+// sentinel `base_w <= 0 || base_h <= 0` means "the whole texture IS the base
+// rect" (decoded video frames, static text) and returns `layout` unchanged, so
+// every non-animated producer collapses to the pre-ADR-0038 blit bit-for-bit.
+[[nodiscard]] LayoutRect expand_layout_for_base_rect(
+    LayoutRect layout, float base_x, float base_y, float base_w, float base_h,
+    int tex_w, int tex_h) noexcept;
+
 // Place a source of size src_w x src_h into the normalised top-left dst_rect on
 // an out_w x out_h canvas, PRESERVING the source aspect ratio (letterbox/
 // pillarbox centered inside the rect). Composes clamp_dst_rect ->

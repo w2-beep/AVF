@@ -120,3 +120,52 @@ TEST(FitClipViewport, ClampedAwayInvisible) {
     auto fv = fit_clip_viewport(1.5f, 0.0f, 0.4f, 1.0f, 1920, 1080, 720, 1280);
     EXPECT_FALSE(fv.visible);
 }
+
+// --- expand_layout_for_base_rect (ADR-0038 base_rect → Layout) --------------
+
+TEST(ExpandLayoutForBaseRect, ZeroBaseIsSentinelReturnsLayoutUnchanged) {
+    // Decoded video / static text: base_w/h == 0 ⇒ whole texture IS the base.
+    LayoutRect in{0.2f, 0.3f, 0.4f, 0.5f};
+    auto r = expand_layout_for_base_rect(in, 0.0f, 0.0f, 0.0f, 0.0f, 1280, 720);
+    EXPECT_FLOAT_EQ(r.x, 0.2f);
+    EXPECT_FLOAT_EQ(r.y, 0.3f);
+    EXPECT_FLOAT_EQ(r.w, 0.4f);
+    EXPECT_FLOAT_EQ(r.h, 0.5f);
+}
+
+TEST(ExpandLayoutForBaseRect, BaseEqualsFullTextureIsIdentity) {
+    // Static-text Text Pass output: base rect == the whole texture ⇒ no change.
+    LayoutRect in{0.1f, 0.1f, 0.8f, 0.8f};
+    auto r = expand_layout_for_base_rect(in, 0.0f, 0.0f, 100.0f, 100.0f, 100, 100);
+    EXPECT_FLOAT_EQ(r.x, 0.1f);
+    EXPECT_FLOAT_EQ(r.y, 0.1f);
+    EXPECT_FLOAT_EQ(r.w, 0.8f);
+    EXPECT_FLOAT_EQ(r.h, 0.8f);
+}
+
+TEST(ExpandLayoutForBaseRect, CentredMarginExpandsRectAndShiftsOrigin) {
+    // Texture 100x100, base sub-rect at (10,20) size 80x60. The base must land
+    // on the original layout, the margin overhangs.
+    LayoutRect in{0.2f, 0.3f, 0.4f, 0.5f};
+    auto r = expand_layout_for_base_rect(in, 10.0f, 20.0f, 80.0f, 60.0f, 100, 100);
+    // rx = 100/80 = 1.25 ; ry = 100/60 = 1.6667
+    EXPECT_FLOAT_EQ(r.w, 0.4f * 1.25f);                 // 0.5
+    EXPECT_NEAR(r.h, 0.5f * (100.0f / 60.0f), 1e-6f);   // 0.83333
+    // ex_x = 0.2 - (10/100)*0.5 = 0.15
+    EXPECT_FLOAT_EQ(r.x, 0.15f);
+    // ex_y = 0.3 - (20/100)*0.83333 = 0.13333
+    EXPECT_NEAR(r.y, 0.3f - 0.2f * (0.5f * 100.0f / 60.0f), 1e-6f);
+}
+
+TEST(ExpandLayoutForBaseRect, TopMarginOnlyOverhangsAboveCanvas) {
+    // The DropDown device case: tex 891x467, base 891x390 offset 77px down
+    // (top-only anim margin). Full-canvas layout ⇒ static text stays {0,0,1,1}
+    // and the 77px top margin pushes the expanded rect's origin above the top.
+    LayoutRect in{0.0f, 0.0f, 1.0f, 1.0f};
+    auto r = expand_layout_for_base_rect(in, 0.0f, 77.0f, 891.0f, 390.0f, 891, 467);
+    EXPECT_FLOAT_EQ(r.x, 0.0f);
+    EXPECT_FLOAT_EQ(r.w, 1.0f);                          // rx = 891/891 = 1
+    EXPECT_NEAR(r.h, 467.0f / 390.0f, 1e-6f);            // ry ≈ 1.1974
+    EXPECT_LT(r.y, 0.0f);                                // origin above canvas top
+    EXPECT_NEAR(r.y, -(77.0f / 467.0f) * (467.0f / 390.0f), 1e-6f);
+}

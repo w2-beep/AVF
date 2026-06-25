@@ -48,7 +48,9 @@ TextAnimFrame compute_anim_frame(const TextAnim& anim,
 
         GlyphAnim g;
         if (!anim.opacity.empty()) {
-            g.opacity = anim.opacity.value_at(local_t);
+            // opacity is a [0,1] multiplier (text_anim.h); clamp so an
+            // overshooting curve can't emit alpha outside the unit range.
+            g.opacity = std::clamp(anim.opacity.value_at(local_t), 0.0f, 1.0f);
         }
         // Pivot → scale → rotate → translate (ADR-0034 order, per glyph).
         // M = R · S; t = pivot − M·pivot + anim_translate_px.
@@ -84,6 +86,28 @@ CurveRange curve_range_or(const PropertyCurve& c, float identity) {
     return {lo, hi};
 }
 
+// Does the closed interval [lo, hi] contain a point `phase + k·period`?
+bool interval_hits(float lo, float hi, float phase, float period) {
+    const float k = std::ceil((lo - phase) / period);
+    return phase + k * period <= hi + 1e-6f;
+}
+
+// Max of |cos θ| / |sin θ| over a closed angle interval [lo, hi] (radians). cos
+// peaks (±1) at θ = kπ, sin at θ = π/2 + kπ; if the interval straddles a peak
+// the max is 1, otherwise it sits at an endpoint. This bounds a rotated glyph's
+// axis-aligned half-extent from the rotation curve's ACTUAL value range — so a
+// small wobble reserves a small margin instead of the blanket 45° half-diagonal
+// (issue 0038 review A1). max(reach) ≤ hx·max|cos| + hy·max|sin| always holds
+// (max of a sum ≤ sum of maxes), so the margin never under-reserves.
+float max_abs_cos(float lo, float hi) {
+    if (interval_hits(lo, hi, 0.0f, kPi)) return 1.0f;
+    return std::max(std::abs(std::cos(lo)), std::abs(std::cos(hi)));
+}
+float max_abs_sin(float lo, float hi) {
+    if (interval_hits(lo, hi, kPi * 0.5f, kPi)) return 1.0f;
+    return std::max(std::abs(std::sin(lo)), std::abs(std::sin(hi)));
+}
+
 }  // namespace
 
 AnimInsets compute_anim_extents(const TextAnim& anim,
@@ -105,19 +129,25 @@ AnimInsets compute_anim_extents(const TextAnim& anim,
     const float tx_lo_px = tx_r.lo * em_px, tx_hi_px = tx_r.hi * em_px;
     const float ty_lo_px = ty_r.lo * em_px, ty_hi_px = ty_r.hi * em_px;
 
+    // Rotation range (degrees → radians). The worst-case |cos|/|sin| over the
+    // range bounds the rotated half-extent (see max_abs_cos/sin). Empty rotation
+    // ⇒ {0, 0} ⇒ mc=1, ms=0 ⇒ axis-aligned reach, so static text keeps margin 0.
+    const CurveRange rot_r = curve_range_or(anim.rotation, 0.0f);
+    const float rot_lo = rot_r.lo * kPi / 180.0f;
+    const float rot_hi = rot_r.hi * kPi / 180.0f;
+    const float mc = max_abs_cos(rot_lo, rot_hi);
+    const float ms = max_abs_sin(rot_lo, rot_hi);
+
     for (const TextQuad& q : quads) {
         const float hx = q.dst_w * 0.5f;
         const float hy = q.dst_h * 0.5f;
         const float cx = q.dst_x + hx;
         const float cy = q.dst_y + hy;
 
-        // Axis-aligned transformed half-extent. v1 is rotation-conservative
-        // ONLY when rotation is animated: with no rotation curve the bound is
-        // axis-aligned (no overshoot), so empty TextAnim keeps margins at 0.
-        const float reach_x =
-            anim.rotation.empty() ? s_abs * hx : s_abs * std::hypot(hx, hy);
-        const float reach_y =
-            anim.rotation.empty() ? s_abs * hy : s_abs * std::hypot(hx, hy);
+        // Axis-aligned half-extent of the scaled, rotated glyph box, bounded
+        // from the rotation curve's value range rather than a blanket diagonal.
+        const float reach_x = s_abs * (hx * mc + hy * ms);
+        const float reach_y = s_abs * (hx * ms + hy * mc);
 
         // Per-side animated extreme = static reach + worst translate in that
         // direction (use min(0, .) on the rightward extreme: rightward motion

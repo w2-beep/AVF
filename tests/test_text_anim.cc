@@ -23,6 +23,24 @@ avf::TextQuad make_quad(int stagger_index, float cx = 0.0f, float cy = 0.0f,
 
 }  // namespace
 
+TEST(TextAnim, EmptyIsTrueForDefaultAndStaggerOnly) {
+    // Default-constructed ⇒ empty (static cache fast path).
+    EXPECT_TRUE(avf::TextAnim{}.empty());
+    // stagger alone animates nothing (all curves identity regardless of phase),
+    // so it stays empty — the gate must not re-render for a pointless stagger.
+    avf::TextAnim stagger_only;
+    stagger_only.stagger_step = avf::ClockTime::from_milliseconds(80);
+    EXPECT_TRUE(stagger_only.empty());
+}
+
+TEST(TextAnim, EmptyIsFalseWhenAnyChannelHasKeys) {
+    avf::TextAnim a;
+    a.opacity = avf::PropertyCurve({{avf::ClockTime{0}, 0.0f, avf::Interp::Linear},
+                                    {avf::ClockTime::from_milliseconds(200), 1.0f,
+                                     avf::Interp::Linear}});
+    EXPECT_FALSE(a.empty());
+}
+
 TEST(TextAnim, StaggerKeepsKeyframeClampingForGlyphsOutsideTheCurveRange) {
     // 0038 acceptance: Keyframe before/after clamping is preserved for glyphs
     // whose local time falls outside the curve's anchored range. With a ramp
@@ -212,13 +230,13 @@ TEST(TextAnim, ExtentsTakePerSideMaxAcrossAllGlyphs) {
     EXPECT_FLOAT_EQ(m.bottom, 0.0f);
 }
 
-TEST(TextAnim, ExtentsUseDiagonalBoundOnceRotationIsAnimated) {
-    // ADR-0038 conservative bound: with rotation animated, the per-glyph reach
-    // becomes the diagonal s·√(hx² + hy²) (worst case at 45°). For a 10×10
-    // quad filling a 10×10 tight box, no-rotation reach = 5 (no overflow), but
-    // any rotation animation widens reach to √50 ≈ 7.071 → per-side overflow
-    // ≈ 2.071. (Empty rotation must keep axis-aligned bounds so static text
-    // collapses to zero margin, as exercised above.)
+TEST(TextAnim, ExtentsRotationMarginFollowsTheAngleRange) {
+    // issue 0038 review A1: the rotation margin is derived from the curve's
+    // ACTUAL value range, not a blanket 45° half-diagonal. A single 30° key
+    // gives the exact rotated half-extent hx·|cos30| + hy·|sin30| for a 10×10
+    // quad filling a 10×10 tight box: reach = 5·(cos30 + sin30) ≈ 6.83, so the
+    // per-side overflow ≈ 1.83 — tighter than the old √50−5 ≈ 2.071 worst case.
+    constexpr float kPi = 3.14159265358979323846f;
     avf::TextAnim anim;
     anim.rotation = avf::PropertyCurve(
         {{avf::ClockTime{0}, 30.0f, avf::Interp::Linear}});
@@ -229,11 +247,56 @@ TEST(TextAnim, ExtentsUseDiagonalBoundOnceRotationIsAnimated) {
     const avf::AnimInsets m = avf::compute_anim_extents(
         anim, /*em_px=*/48.0f, /*tight_w=*/10, /*tight_h=*/10, quads);
 
-    const float expected = std::hypot(5.0f, 5.0f) - 5.0f;  // ≈ 2.071
+    const float reach = 5.0f * (std::cos(30.0f * kPi / 180.0f) +
+                                std::sin(30.0f * kPi / 180.0f));
+    const float expected = reach - 5.0f;  // ≈ 1.83
     EXPECT_NEAR(m.left,   expected, 1e-4f);
     EXPECT_NEAR(m.top,    expected, 1e-4f);
     EXPECT_NEAR(m.right,  expected, 1e-4f);
     EXPECT_NEAR(m.bottom, expected, 1e-4f);
+}
+
+TEST(TextAnim, ExtentsRotationMarginGrowsWithWiderAngleRange) {
+    // A wider rotation swing reserves more margin than a narrow wobble — the
+    // point of deriving from the value range. A 5° wobble must stay well under
+    // the old blanket √50−5 ≈ 2.071, while an 80° swing exceeds it.
+    auto make = [](float deg) {
+        avf::TextAnim a;
+        a.rotation = avf::PropertyCurve({
+            {avf::ClockTime{0},             0.0f, avf::Interp::Linear},
+            {avf::ClockTime{100'000'000ll}, deg,  avf::Interp::Linear},
+        });
+        return a;
+    };
+    const std::vector<avf::TextQuad> quads = {
+        make_quad(0, /*cx=*/5, /*cy=*/5, /*w=*/10, /*h=*/10),
+    };
+    const avf::AnimInsets narrow = avf::compute_anim_extents(
+        make(5.0f), /*em_px=*/48.0f, /*tight_w=*/10, /*tight_h=*/10, quads);
+    const avf::AnimInsets wide = avf::compute_anim_extents(
+        make(80.0f), /*em_px=*/48.0f, /*tight_w=*/10, /*tight_h=*/10, quads);
+
+    EXPECT_GT(wide.top, narrow.top);
+    EXPECT_LT(narrow.top, 2.071f);
+}
+
+TEST(TextAnim, OpacityIsClampedToUnitRange) {
+    // text_anim.h documents opacity as a [0,1] multiplier; an overshooting curve
+    // must not emit alpha >1 or <0 (issue 0038 review A2).
+    avf::TextAnim anim;
+    anim.opacity = avf::PropertyCurve({
+        {avf::ClockTime{0},             1.8f,  avf::Interp::Linear},
+        {avf::ClockTime{100'000'000ll}, -0.5f, avf::Interp::Linear},
+    });
+    const std::vector<avf::TextQuad> quads = {make_quad(0)};
+
+    const avf::TextAnimFrame hi =
+        avf::compute_anim_frame(anim, avf::ClockTime{0}, 48.0f, quads);
+    const avf::TextAnimFrame lo = avf::compute_anim_frame(
+        anim, avf::ClockTime{100'000'000ll}, 48.0f, quads);
+
+    EXPECT_FLOAT_EQ(hi.per_glyph[0].opacity, 1.0f);
+    EXPECT_FLOAT_EQ(lo.per_glyph[0].opacity, 0.0f);
 }
 
 TEST(TextAnim, ExtentsExpandUnderScaleAroundGlyphCentre) {

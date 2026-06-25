@@ -31,6 +31,27 @@ PixelViewport dst_rect_to_viewport(float x, float y, float w, float h, int out_w
     return vp;
 }
 
+LayoutRect expand_layout_for_base_rect(LayoutRect layout, float base_x,
+                                       float base_y, float base_w, float base_h,
+                                       int tex_w, int tex_h) noexcept {
+    // Sentinel: the whole texture IS the base rect (decoded video, static text).
+    if (base_w <= 0.0f || base_h <= 0.0f) return layout;
+
+    const float tw = static_cast<float>(tex_w);
+    const float th = static_cast<float>(tex_h);
+    // The base rect occupies base_w×base_h of the texture and must map onto
+    // `layout`, so the FULL texture maps to layout scaled by tex/base. The
+    // texture origin then shifts so base_x/base_y px land at layout's origin.
+    const float rx = tw / base_w;
+    const float ry = th / base_h;
+    LayoutRect r;
+    r.w = layout.w * rx;
+    r.h = layout.h * ry;
+    r.x = layout.x - (base_x / tw) * r.w;
+    r.y = layout.y - (base_y / th) * r.h;
+    return r;
+}
+
 FitViewport fit_clip_viewport(float x, float y, float w, float h, int src_w,
                               int src_h, int out_w, int out_h) noexcept {
     FitViewport r;

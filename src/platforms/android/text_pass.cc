@@ -256,10 +256,9 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
     // moment any curve is non-empty, every grid_t evaluates a different
     // per-glyph state, so the cache would store stale results. Empty anim ⇒
     // identical to the pre-issue-0038 path (bit-for-bit cache key, identity
-    // GlyphAnim implicitly via nullptr xforms below).
-    const bool has_anim = !(anim.opacity.empty() && anim.scale.empty() &&
-                            anim.translate_x.empty() &&
-                            anim.translate_y.empty() && anim.rotation.empty());
+    // GlyphAnim implicitly via nullptr xforms below). The "does this anim do
+    // anything" predicate is owned by TextAnim itself (issue 0038).
+    const bool has_anim = !anim.empty();
 
     // Cache key: identical text + style + size/canvas reuses its texture.
     char buf[256];

@@ -39,6 +39,18 @@ struct TextAnim {
     PropertyCurve translate_y;   // em fraction; down +; empty ⇒ 0
     PropertyCurve rotation;      // degrees, clockwise +; empty ⇒ 0
     ClockTime     stagger_step{0};
+
+    // True when every channel is empty — the whole TextAnim is a visual no-op,
+    // so the Text Pass takes the ADR-0036 §8 static cache fast path. stagger
+    // alone is deliberately NOT counted: with all curves empty every glyph
+    // evaluates to identity regardless of its phase-shifted local time, so a
+    // stagger-only TextAnim still animates nothing. The single source of truth
+    // for "does this anim do anything?" (issue 0038) — the Text Pass gate and
+    // any future caller ask the type, not re-derive the conjunction.
+    [[nodiscard]] bool empty() const noexcept {
+        return opacity.empty() && scale.empty() && translate_x.empty() &&
+               translate_y.empty() && rotation.empty();
+    }
 };
 
 // One glyph's animated state for the Text Pass: opacity scalar plus a 2×3
