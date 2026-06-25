@@ -1317,6 +1317,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.pitch_follow   = c.pitch_follow;
         tc.still_duration = c.still_duration;   // still clip: Freeze/Text (ADR-0032/0036)
         tc.text           = c.text;             // Text Clip content + style (ADR-0036)
+        tc.text_anim      = c.text_anim;        // Per-glyph stagger animation (issue 0038)
         tc.opacity        = c.opacity;
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;

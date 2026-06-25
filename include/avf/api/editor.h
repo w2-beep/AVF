@@ -23,6 +23,7 @@
 
 #include "avf/core/clock_time.h"
 #include "avf/core/property_curve.h"
+#include "avf/core/text_anim.h"
 #include "avf/core/result.h"
 
 namespace avf {
@@ -256,6 +257,15 @@ struct ClipDescriptor {
     // from a Text Pass, occupying its `still_duration` on a video track. Empty
     // (the default) leaves it an ordinary media clip. See is_text_clip().
     TextSpec text;
+
+    // Per-glyph animation (ADR-0036 §9 / ADR-0038 / issue 0038; CONTEXT
+    // TextAnim). Parallel to TextSpec, orthogonal to the whole-block Property
+    // Curves below — five channels (opacity / scale / translate_x|y /
+    // rotation) plus a single stagger_step that phase-shifts each glyph's
+    // local time. Empty (default) ⇒ ADR-0036 §8 static cache fast path; non-
+    // empty ⇒ the Text Pass evaluates it per frame in clip-relative time and
+    // re-renders without caching.
+    TextAnim text_anim;
 
     // Reverse (剪映's 倒放, ADR-0031). When true, this clip plays its trimmed
     // source span BACKWARDS. Realised by materialising a reversed rendition of

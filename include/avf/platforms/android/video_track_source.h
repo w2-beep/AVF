@@ -55,6 +55,18 @@ struct CachedFrame {
     // compositor hold-last, or sink-facing preview path. `texture` remains the
     // draw handle for existing call sites; this lease is the lifetime owner.
     std::shared_ptr<TextureLease> texture_lease;
+
+    // The static-content sub-rect inside `texture` (ADR-0038, issue 0038). The
+    // Compositor fits THIS rect — not the texture's `width × height` — into
+    // Layout, so per-glyph TextAnim margin overdraws outside Layout and is
+    // clipped only by the canvas. `base_rect_w == 0 || base_rect_h == 0` is
+    // the sentinel "treat the full texture as the base rect" — true for
+    // decoded video frames and static-text Text Pass output (ADR-0036 §8 cache
+    // fast path), so every existing producer collapses to today's behaviour.
+    float base_rect_x = 0.0f;
+    float base_rect_y = 0.0f;
+    float base_rect_w = 0.0f;
+    float base_rect_h = 0.0f;
 };
 
 class VideoTrackSource {

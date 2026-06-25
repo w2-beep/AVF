@@ -748,8 +748,15 @@ struct Compositor::Impl {
                 if (j >= pt.placed.size() || !pt.placed[j].contains(grid_t)) {
                     continue;
                 }
-                CachedFrame tf =
-                    text_pass_->render(pt.clips[j].text, cw, ch, font_bytes_);
+                // Per-glyph animation (issue 0038): pass `text_anim` plus the
+                // clip-relative time so the Text Pass can phase-shift each
+                // glyph's local curve. Empty TextAnim collapses to the
+                // ADR-0036 §8 cache fast path inside TextPass::render.
+                const ClockTime clip_rel_t =
+                    grid_t - pt.placed[j].timeline_start();
+                CachedFrame tf = text_pass_->render(
+                    pt.clips[j].text, pt.clips[j].text_anim, clip_rel_t,
+                    cw, ch, font_bytes_);
                 if (tf.texture != 0) {
                     tf.pts    = grid_t;
                     frames[i] = std::move(tf);
@@ -1209,10 +1216,29 @@ struct Compositor::Impl {
     // re-thread the placement scalars.
     CompositorFbo::BlitResult draw_clip(const ClipRenderItem& item,
                                         const CachedFrame& f) {
+        // ADR-0038 base_rect: fit the static-content sub-rect of `f.texture`
+        // (not the full texture) into Layout, so a Text Pass anim margin
+        // (issue 0038) spills outside Layout and clips only at the canvas.
+        // For decoded video and static text, base_rect_w/h are 0 (the
+        // sentinel for "use the full texture") and the math below collapses
+        // to the pre-0038 path bit-for-bit.
+        const bool has_base = f.base_rect_w > 0.0f && f.base_rect_h > 0.0f;
+        const float br_w = has_base ? f.base_rect_w : static_cast<float>(f.width);
+        const float br_h = has_base ? f.base_rect_h : static_cast<float>(f.height);
+        const float br_x = has_base ? f.base_rect_x : 0.0f;
+        const float br_y = has_base ? f.base_rect_y : 0.0f;
+        const float rx   = static_cast<float>(f.width)  / br_w;
+        const float ry   = static_cast<float>(f.height) / br_h;
+        const float exp_dst_w = item.layout.w * rx;
+        const float exp_dst_h = item.layout.h * ry;
+        const float exp_dst_x =
+            item.layout.x - (br_x / static_cast<float>(f.width))  * exp_dst_w;
+        const float exp_dst_y =
+            item.layout.y - (br_y / static_cast<float>(f.height)) * exp_dst_h;
         return fbo->blit_2d_transformed(
             f.texture, item.opacity,
-            clip_model_matrix(item.layout.x, item.layout.y,
-                              item.layout.w, item.layout.h,
+            clip_model_matrix(exp_dst_x, exp_dst_y,
+                              exp_dst_w, exp_dst_h,
                               f.width, f.height,
                               fbo->output_width(), fbo->output_height(),
                               item.transform));

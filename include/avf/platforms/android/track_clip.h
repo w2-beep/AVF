@@ -9,6 +9,7 @@
 #include "avf/api/editor.h"  // EffectInstance
 #include "avf/core/clock_time.h"
 #include "avf/core/property_curve.h"  // animated Opacity / Gain (ADR-0033)
+#include "avf/core/text_anim.h"       // TextAnim (issue 0038)
 
 namespace avf {
 namespace android {
@@ -60,6 +61,12 @@ struct TrackClip {
     // is always also a still). VideoTrack decodes nothing for it; AudioTrack
     // treats it as a silent still. Empty (default) leaves an ordinary media clip.
     TextSpec    text;
+
+    // Per-glyph stagger animation for this Text Clip (issue 0038). Demuxed
+    // from ClipDescriptor::text_anim. Empty (default) ⇒ Text Pass walks its
+    // ADR-0036 §8 static cache fast path; non-empty ⇒ re-rasterised every
+    // grid_t at `(grid_t - placed.timeline_start())` clip-relative time.
+    TextAnim    text_anim;
 
     // Per-clip Pitch Follow (声音变调, ADR-0017 / M1-03). Consulted by AudioTrack
     // only. false (default) = pitch preserved across Speed; true = pitch tracks

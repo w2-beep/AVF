@@ -4,9 +4,11 @@
 #include "avf/platforms/android/text_pass.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 #include "avf/core/logger.h"
+#include "avf/core/text_anim.h"
 #include "avf/core/text_layout.h"
 #include "avf/platforms/android/gl_util.h"  // gl_build_program
 
@@ -23,13 +25,19 @@ constexpr const char* TAG = "TextPass";
 constexpr int kAtlasPxEm = 48;
 constexpr int kAtlasPad  = 6;
 
+// Per-vertex alpha rides alongside pos/uv so per-glyph TextAnim opacity (issue
+// 0038) attenuates the MSDF coverage on the way out. Static text just sets
+// every vertex's alpha to 1.0 so the static path is bit-identical to before.
 constexpr const char* kTextVertexShader = R"(#version 300 es
 in vec2 a_pos;
 in vec2 a_uv;
+in float a_alpha;
 out vec2 v_uv;
+out float v_alpha;
 void main() {
     gl_Position = vec4(a_pos, 0.0, 1.0);
     v_uv = a_uv;
+    v_alpha = a_alpha;
 }
 )";
 
@@ -48,6 +56,7 @@ void main() {
 constexpr const char* kTextFragShader = R"(#version 300 es
 precision highp float;
 in  vec2 v_uv;
+in  float v_alpha;
 out vec4 o;
 uniform sampler2D u_atlas;
 uniform vec4      u_fill;      // straight RGBA
@@ -63,6 +72,10 @@ void main() {
         float cov = smoothstep(-aa, aa, d + u_outlineT);
         float a   = u_outline.a * cov;
         o = vec4(u_outline.rgb * a, a);
+        // Per-glyph anim opacity attenuates the already-premultiplied output
+        // (issue 0038): scale RGB and A together so the result stays
+        // premultiplied for the OVER blend that composes the glyph quad.
+        o *= v_alpha;
         return;
     }
     float covO = smoothstep(-aa, aa, d + u_outlineT);
@@ -74,6 +87,7 @@ void main() {
     // fill OVER outline (both premultiplied).
     o.rgb = fc + oc * (1.0 - fa);
     o.a   = fa + oa * (1.0 - fa);
+    o *= v_alpha;
 }
 )";
 
@@ -137,6 +151,7 @@ bool TextPass::ensure_program() noexcept {
     }
     a_pos_      = glGetAttribLocation(program_, "a_pos");
     a_uv_       = glGetAttribLocation(program_, "a_uv");
+    a_alpha_    = glGetAttribLocation(program_, "a_alpha");
     u_atlas_    = glGetUniformLocation(program_, "u_atlas");
     u_fill_     = glGetUniformLocation(program_, "u_fill");
     u_outline_  = glGetUniformLocation(program_, "u_outline");
@@ -216,10 +231,19 @@ CachedFrame TextPass::as_frame(const Entry& e) const {
     // like a normal CachedFrame. Its deleter frees the lease struct, not the GL
     // texture (teardown() owns that), matching VideoTrackSource's contract.
     f.texture_lease = std::make_shared<TextureLease>(e.tex, 0);
+    // Static-text cache path (ADR-0038): no anim margin, base_rect equals the
+    // full texture so the Compositor's existing fit-to-texture behaviour stays
+    // bit-identical.
+    f.base_rect_x = 0.0f;
+    f.base_rect_y = 0.0f;
+    f.base_rect_w = static_cast<float>(e.w);
+    f.base_rect_h = static_cast<float>(e.h);
     return f;
 }
 
-CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
+CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
+                             ClockTime clip_relative_t,
+                             int canvas_w, int canvas_h,
                              const std::vector<unsigned char>& font_bytes) {
     CachedFrame empty;
     if (spec.content.empty() || canvas_w <= 0 || canvas_h <= 0) return empty;
@@ -227,6 +251,15 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
     const float display_px = spec.size * static_cast<float>(canvas_h);
     if (display_px <= 0.0f) return empty;
     const float em = display_px;
+
+    // ADR-0036 §8 static-cache fast path requires an EMPTY TextAnim: the
+    // moment any curve is non-empty, every grid_t evaluates a different
+    // per-glyph state, so the cache would store stale results. Empty anim ⇒
+    // identical to the pre-issue-0038 path (bit-for-bit cache key, identity
+    // GlyphAnim implicitly via nullptr xforms below).
+    const bool has_anim = !(anim.opacity.empty() && anim.scale.empty() &&
+                            anim.translate_x.empty() &&
+                            anim.translate_y.empty() && anim.rotation.empty());
 
     // Cache key: identical text + style + size/canvas reuses its texture.
     char buf[256];
@@ -241,8 +274,10 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
         static_cast<int>(spec.align), spec.letter_spacing, spec.line_spacing,
         spec.wrap_width);
     const std::string key = spec.content + buf;
-    if (auto it = cache_.find(key); it != cache_.end()) {
-        return as_frame(it->second);
+    if (!has_anim) {
+        if (auto it = cache_.find(key); it != cache_.end()) {
+            return as_frame(it->second);
+        }
     }
 
     if (!ensure_font(font_bytes)) return empty;
@@ -283,18 +318,85 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
 
     upload_atlas();  // atlas now holds every glyph this block needs
 
+    // ADR-0038: the Text Pass output texture is base_rect (= the ink-expanded
+    // static box, rs.out_width × rs.out_height) plus a per-side AnimInsets
+    // margin so per-glyph TextAnim can spill outside without clipping at the
+    // texture edge. Static text (empty TextAnim) ⇒ zero margin ⇒ texture ==
+    // base_rect, every existing pixel coordinate stays where it was.
+    AnimInsets margin;
+    if (has_anim) {
+        margin = compute_anim_extents(anim, em, rs.out_width, rs.out_height,
+                                      lay.quads);
+    }
+    const int extra_l = static_cast<int>(std::ceil(margin.left));
+    const int extra_t = static_cast<int>(std::ceil(margin.top));
+    const int extra_r = static_cast<int>(std::ceil(margin.right));
+    const int extra_b = static_cast<int>(std::ceil(margin.bottom));
+    const int total_w = rs.out_width  + extra_l + extra_r;
+    const int total_h = rs.out_height + extra_t + extra_b;
+    const float draw_off_x = static_cast<float>(extra_l);
+    const float draw_off_y = static_cast<float>(extra_t);
+
+    // Per-glyph affine + opacity for the anim path (issue 0038); identity (==
+    // nullptr) for static text, picked up by draw_glyphs's defaults.
+    std::vector<GlyphAnim> anim_xforms;
+    const std::vector<GlyphAnim>* anim_xforms_ptr = nullptr;
+    if (has_anim) {
+        TextAnimFrame frame =
+            compute_anim_frame(anim, clip_relative_t, em, lay.quads);
+        anim_xforms = std::move(frame.per_glyph);
+        anim_xforms_ptr = &anim_xforms;
+    }
+
+    // Destination texture: animated text reuses a single anim_tex_ slot (re-
+    // allocated only when dims change; the previous frame has been consumed
+    // by the synchronous Compositor synthesis on this thread by the time we
+    // re-enter). Static text allocates per cache miss and the cache owns the
+    // GL texture for the lifetime of this TextPass.
     Entry e;
-    e.w = rs.out_width;
-    e.h = rs.out_height;
-    glGenTextures(1, &e.tex);
-    glBindTexture(GL_TEXTURE_2D, e.tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    e.w = total_w;
+    e.h = total_h;
+    if (has_anim) {
+        if (anim_tex_ && (anim_tex_w_ != total_w || anim_tex_h_ != total_h)) {
+            glDeleteTextures(1, &anim_tex_);
+            anim_tex_ = 0;
+        }
+        if (!anim_tex_) {
+            glGenTextures(1, &anim_tex_);
+            glBindTexture(GL_TEXTURE_2D, anim_tex_);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, total_w, total_h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            anim_tex_w_ = total_w;
+            anim_tex_h_ = total_h;
+            // Anim re-renders every grid_t but only this allocation moment is
+            // worth a line — symmetric to the static path's cache-miss log so
+            // every successful anim session leaves one record (texture size,
+            // base_rect, glyph count) without spamming at 30 fps.
+            AVF_INFO(TAG,
+                     "anim text \"%.16s\" -> tex %u (%dx%d) base=%dx%d "
+                     "margin L%d T%d R%d B%d, %zu glyph(s), stagger=%lldus",
+                     spec.content.c_str(), (unsigned)anim_tex_,
+                     total_w, total_h, rs.out_width, rs.out_height,
+                     extra_l, extra_t, extra_r, extra_b, lay.quads.size(),
+                     static_cast<long long>(anim.stagger_step.nanoseconds() / 1000));
+        }
+        e.tex = anim_tex_;
+    } else {
+        glGenTextures(1, &e.tex);
+        glBindTexture(GL_TEXTURE_2D, e.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, total_w, total_h, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
@@ -316,9 +418,12 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
 
     // --- Background rounded rect ------------------------------------------
     if (rs.background_on) {
-        // Rect + clamped radius resolved in core (rs.background).
-        const float bx0 = rs.background.x;
-        const float by0 = rs.background.y;
+        // Rect + clamped radius resolved in core (rs.background). The anim
+        // margin (issue 0038) shifts the entire static box by (draw_off_x,
+        // draw_off_y) into the larger output texture; the background sits with
+        // the glyphs (it does NOT animate per-glyph in v1).
+        const float bx0 = rs.background.x + draw_off_x;
+        const float by0 = rs.background.y + draw_off_y;
         const float bw  = rs.background.w;
         const float bh  = rs.background.h;
         const float hw = bw * 0.5f;
@@ -359,37 +464,71 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
     const float outlineT = rs.outline_t;    // median units (clamped in core)
     const float soft_norm = rs.soft_norm;   // median units
 
-    auto draw_glyphs = [&](float off_x, float off_y) {
+    // Anim-aware glyph draw: 5 floats per vertex (pos.xy, uv.xy, alpha). When
+    // `xforms` is non-null, each quad's 4 corners go through the matching
+    // GlyphAnim affine (pivot+scale+rotate+translate already baked in core,
+    // ADR-0034 order — issue 0038) and inherit its opacity; otherwise the
+    // quads draw identically to the pre-TextAnim static path (alpha = 1).
+    auto draw_glyphs = [&](float off_x, float off_y,
+                           const std::vector<GlyphAnim>* xforms) {
         std::vector<float> verts;
-        verts.reserve(lay.quads.size() * 6 * 4);
-        auto push = [&](float px, float py, float u, float v) {
+        verts.reserve(lay.quads.size() * 6 * 5);
+        auto push = [&](float px, float py, float u, float v, float a) {
             verts.push_back(to_ndc_x(px + off_x));
             verts.push_back(to_ndc_y(py + off_y));
             verts.push_back(u);
             verts.push_back(v);
+            verts.push_back(a);
         };
-        for (const auto& q : lay.quads) {
-            const float x0 = q.dst_x, y0 = q.dst_y;
-            const float x1 = q.dst_x + q.dst_w, y1 = q.dst_y + q.dst_h;
+        for (std::size_t i = 0; i < lay.quads.size(); ++i) {
+            const auto& q = lay.quads[i];
+            const float qx0 = q.dst_x, qy0 = q.dst_y;
+            const float qx1 = q.dst_x + q.dst_w, qy1 = q.dst_y + q.dst_h;
             const float u0 = q.atlas_x / aw, v0 = q.atlas_y / ah;
             const float u1 = (q.atlas_x + q.atlas_w) / aw;
             const float v1 = (q.atlas_y + q.atlas_h) / ah;
-            push(x0, y0, u0, v0); push(x1, y0, u1, v0); push(x0, y1, u0, v1);
-            push(x1, y0, u1, v0); push(x1, y1, u1, v1); push(x0, y1, u0, v1);
+
+            float m00 = 1.0f, m01 = 0.0f, m10 = 0.0f, m11 = 1.0f;
+            float tx = 0.0f, ty = 0.0f, alpha = 1.0f;
+            if (xforms && i < xforms->size()) {
+                const GlyphAnim& g = (*xforms)[i];
+                m00 = g.m00; m01 = g.m01; m10 = g.m10; m11 = g.m11;
+                tx  = g.tx;  ty  = g.ty;  alpha = g.opacity;
+            }
+            const auto apply = [&](float x, float y) {
+                return std::pair<float, float>{
+                    m00 * x + m01 * y + tx,
+                    m10 * x + m11 * y + ty};
+            };
+            const auto [x00, y00] = apply(qx0, qy0);
+            const auto [x10, y10] = apply(qx1, qy0);
+            const auto [x01, y01] = apply(qx0, qy1);
+            const auto [x11, y11] = apply(qx1, qy1);
+            push(x00, y00, u0, v0, alpha);
+            push(x10, y10, u1, v0, alpha);
+            push(x01, y01, u0, v1, alpha);
+            push(x10, y10, u1, v0, alpha);
+            push(x11, y11, u1, v1, alpha);
+            push(x01, y01, u0, v1, alpha);
         }
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(verts.size() * sizeof(float)),
                      verts.data(), GL_DYNAMIC_DRAW);
+        const GLsizei stride = 5 * sizeof(float);
         glEnableVertexAttribArray(a_pos_);
-        glVertexAttribPointer(a_pos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+        glVertexAttribPointer(a_pos_, 2, GL_FLOAT, GL_FALSE, stride,
                               reinterpret_cast<void*>(0));
         glEnableVertexAttribArray(a_uv_);
-        glVertexAttribPointer(a_uv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+        glVertexAttribPointer(a_uv_, 2, GL_FLOAT, GL_FALSE, stride,
                               reinterpret_cast<void*>(2 * sizeof(float)));
-        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size() / 4));
+        glEnableVertexAttribArray(a_alpha_);
+        glVertexAttribPointer(a_alpha_, 1, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<void*>(4 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size() / 5));
         glDisableVertexAttribArray(a_pos_);
         glDisableVertexAttribArray(a_uv_);
+        glDisableVertexAttribArray(a_alpha_);
     };
 
     glUseProgram(program_);
@@ -408,7 +547,8 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
         glUniform1f(u_outlineT_, outlineT);  // shadow copies the outlined shape
         glUniform1f(u_soft_, soft_norm);
         glUniform4f(u_fill_, 0.0f, 0.0f, 0.0f, 0.0f);
-        draw_glyphs(rs.shadow_dx_px, rs.shadow_dy_px);
+        draw_glyphs(draw_off_x + rs.shadow_dx_px,
+                    draw_off_y + rs.shadow_dy_px, anim_xforms_ptr);
     }
 
     glUniform1i(u_shadow_, 0);
@@ -416,11 +556,24 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
     glUniform4f(u_outline_, oline.r, oline.g, oline.b, has_outline ? oline.a : 0.0f);
     glUniform1f(u_outlineT_, has_outline ? outlineT : 0.0f);
     glUniform1f(u_soft_, 0.0f);
-    draw_glyphs(0.0f, 0.0f);
+    draw_glyphs(draw_off_x, draw_off_y, anim_xforms_ptr);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
     glFinish();
+
+    if (has_anim) {
+        // Animated text bypasses the content cache (every grid_t re-renders);
+        // base_rect_in_texture tells the Compositor to fit the static box,
+        // letting per-glyph anim overdraw into the margin and clip only at
+        // the canvas (ADR-0038).
+        CachedFrame f = as_frame(e);
+        f.base_rect_x = draw_off_x;
+        f.base_rect_y = draw_off_y;
+        f.base_rect_w = static_cast<float>(rs.out_width);
+        f.base_rect_h = static_cast<float>(rs.out_height);
+        return f;
+    }
 
     cache_[key] = e;
     AVF_INFO(TAG,
@@ -437,6 +590,8 @@ void TextPass::teardown() noexcept {
         if (e.tex) glDeleteTextures(1, &e.tex);
     }
     cache_.clear();
+    if (anim_tex_)   { glDeleteTextures(1, &anim_tex_);  anim_tex_ = 0; }
+    anim_tex_w_ = anim_tex_h_ = 0;
     if (atlas_tex_)  { glDeleteTextures(1, &atlas_tex_); atlas_tex_ = 0; }
     if (vbo_)        { glDeleteBuffers(1, &vbo_);         vbo_ = 0; }
     if (bg_vbo_)     { glDeleteBuffers(1, &bg_vbo_);      bg_vbo_ = 0; }

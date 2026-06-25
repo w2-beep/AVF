@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "avf/api/editor.h"  // TextSpec
+#include "avf/core/clock_time.h"
 #include "avf/core/glyph_atlas.h"
+#include "avf/core/text_anim.h"   // TextAnim
 #include "avf/core/text_shape.h"  // FontFace
 #include "avf/platforms/android/video_track_source.h"  // CachedFrame
 
@@ -43,13 +45,20 @@ public:
     TextPass(const TextPass&)            = delete;
     TextPass& operator=(const TextPass&) = delete;
 
-    // Rasterize `spec` into a text-box-sized RGBA (premultiplied) texture.
-    // `canvas_w/h` is the Project Resolution (TextSpec::size is a fraction of
-    // canvas height). `font_bytes` is the default font (built into a FontFace
-    // lazily, once). Requires a shared GL context current. Returns a CachedFrame
-    // whose `.texture` is owned by this TextPass (kept alive in its cache);
-    // `.texture == 0` on empty text, no font, or any GL/shape failure.
-    CachedFrame render(const TextSpec& spec, int canvas_w, int canvas_h,
+    // Rasterize `spec` (+ optional per-glyph `anim`) into a text-box-sized RGBA
+    // (premultiplied) texture. `canvas_w/h` is the Project Resolution
+    // (TextSpec::size is a fraction of canvas height). `font_bytes` is the
+    // default font (built into a FontFace lazily, once). Requires a shared GL
+    // context current. Returns a CachedFrame whose `.texture` is owned by this
+    // TextPass (kept alive in its cache); `.texture == 0` on empty text, no
+    // font, or any GL/shape failure. The returned CachedFrame's `base_rect_*`
+    // marks the static-text sub-rect inside the texture (ADR-0038); for an
+    // empty `anim` the rect equals the full texture (cache fast path
+    // unchanged). When `anim` is non-empty the Text Pass evaluates per-glyph
+    // animation at `clip_relative_t`, grows the texture by `compute_anim_extents`
+    // on each side and skips its content cache (per-frame re-render).
+    CachedFrame render(const TextSpec& spec, const TextAnim& anim,
+                       ClockTime clip_relative_t, int canvas_w, int canvas_h,
                        const std::vector<unsigned char>& font_bytes);
 
     // Free every GL object. Call with the shared context current (Compositor
@@ -75,10 +84,13 @@ private:
     int  atlas_glyphs_uploaded_ = -1;  // glyph_count() last uploaded; -1 = never
 
     // Glyph program: MSDF fill + outline band + (in the shadow pass) a softened
-    // single-colour copy of the outlined silhouette (ADR-0037).
+    // single-colour copy of the outlined silhouette (ADR-0037). `a_alpha`
+    // carries per-vertex (== per-glyph after broadcast) opacity for TextAnim's
+    // per-glyph fade (issue 0038); static text just feeds it 1.0.
     GLuint program_    = 0;
     GLint  a_pos_      = -1;
     GLint  a_uv_       = -1;
+    GLint  a_alpha_    = -1;
     GLint  u_atlas_    = -1;
     GLint  u_fill_     = -1;
     GLint  u_outline_  = -1;
@@ -101,6 +113,15 @@ private:
 
     // content/size/canvas → rendered output texture (static text renders once).
     std::unordered_map<std::string, Entry> cache_;
+
+    // Single-slot scratch texture for the per-glyph-animation path (issue 0038,
+    // ADR-0038). Each animated `render()` reallocates this slot (the previous
+    // frame's anim texture has been consumed by the synchronous Compositor
+    // synthesis by the time we re-enter), so a non-cached, ever-fresh texture
+    // for every animated grid_t needs no ring buffer. `teardown()` frees it.
+    GLuint anim_tex_   = 0;
+    int    anim_tex_w_ = 0;
+    int    anim_tex_h_ = 0;
 };
 
 }  // namespace android
