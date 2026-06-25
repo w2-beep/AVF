@@ -16,8 +16,15 @@ Freeze does — with no text-specific branches in the compositor.
 Mostly wiring + regression tests: route the Text Pass output texture through the
 same `ClipRenderItem` path as a video frame and prove the shared machinery
 applies. Keyframed transform/opacity fall out of the existing Property Curve
-evaluation (source-time anchored); a Text Clip's constant time-remap (still
-clip) feeds them a stable source-time.
+evaluation.
+
+> **Correction (superseded by the ADR-0033 update).** This issue originally said
+> a still clip's *constant* time-remap feeds curves a "stable source-time". That
+> would FREEZE the animation — a constant source-time samples a constant curve
+> value. Still clips (Text, Freeze) instead evaluate Property Curves in
+> **clip-relative timeline-time** (`grid_t - timeline_start`), so a text/freeze
+> clip's keyframes animate over its timeline span. See the ADR-0033 "Update"
+> section. The acceptance below holds; only the mechanism description changed.
 
 ## Acceptance criteria
 

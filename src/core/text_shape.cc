@@ -90,4 +90,22 @@ ShapedLine shape_run(const FontFace& face, std::string_view utf8, float px) {
     return out;
 }
 
+FontMetrics font_metrics(const FontFace& face, float px) {
+    FontMetrics m;
+    hb_font_t* font = face.impl()->font;
+
+    const int scale = static_cast<int>(std::lround(px * kHbScale));
+    hb_font_set_scale(font, scale, scale);
+
+    hb_font_extents_t ext{};
+    if (hb_font_get_h_extents(font, &ext)) {
+        // HarfBuzz: ascender > 0 (up), descender < 0 (down), line_gap >= 0.
+        m.ascent   = static_cast<float>(ext.ascender / kHbScale);
+        m.descent  = static_cast<float>(-ext.descender / kHbScale);
+        m.line_gap = static_cast<float>(ext.line_gap / kHbScale);
+    }
+    m.line_height = m.ascent + m.descent + m.line_gap;
+    return m;
+}
+
 }  // namespace avf

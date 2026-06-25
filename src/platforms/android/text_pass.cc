@@ -18,7 +18,8 @@ constexpr const char* TAG = "TextPass";
 
 // Fixed MSDF generation size + spread border for the shared glyph atlas. MSDF is
 // resolution-independent, so one atlas serves every display size; these only
-// trade atlas memory vs. edge-band headroom.
+// trade atlas memory vs. edge-band headroom. The pad also caps how far outline /
+// shadow bands can reach (ADR-0037).
 constexpr int kAtlasPxEm = 48;
 constexpr int kAtlasPad  = 6;
 
@@ -32,30 +33,94 @@ void main() {
 }
 )";
 
-// MSDF reconstruction: the median of the 3 channels is the signed distance;
-// fwidth gives a screen-space anti-aliased edge that is resolution-independent
-// (no px_range uniform needed). Output is PREMULTIPLIED (rgb = fill*coverage)
-// with coverage in alpha. Adjacent glyph quads overlap (each atlas cell carries
-// a 2*pad spread border), so the pass blends with glBlendEquation(GL_MAX): the
-// overlap takes the MAX of the two coverages instead of OVER-compositing them,
-// which would sum two ~0.3 anti-aliased tails into a ~0.5 white seam between
-// glyphs (ADR-0036). Premultiplied output makes MAX correct for single-colour
-// fill, and is exactly what the composite expects downstream.
+// MSDF reconstruction with in-shader style bands (ADR-0037). The median of the 3
+// channels is the signed distance (>0 inside the glyph); fwidth gives a
+// screen-space anti-aliased edge, resolution-independent. Two passes share this
+// shader:
+//   - fill pass (u_shadow=0): outline OVER, fill OVER outline, one premultiplied
+//     output colour. The outline band reaches u_outlineT (median units) outside
+//     the edge.
+//   - shadow pass (u_shadow=1): a single-colour (u_outline) softened copy of the
+//     OUTLINED silhouette, drawn translated behind the fill pass.
+// Output is PREMULTIPLIED; glyph quads compose with ordinary OVER
+// (glBlendFunc(ONE, 1-SRC_ALPHA)). The atlas gutter — not GL_MAX — is what keeps
+// overlapping quads seam-free (ADR-0037), so multi-colour layers are safe.
 constexpr const char* kTextFragShader = R"(#version 300 es
 precision highp float;
 in  vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_atlas;
-uniform vec4      u_fill;
+uniform vec4      u_fill;      // straight RGBA
+uniform vec4      u_outline;   // straight RGBA (a=0 => no outline)
+uniform float     u_outlineT;  // outline half-width, median units
+uniform float     u_soft;      // extra softness, median units (shadow)
+uniform int       u_shadow;    // 1 = shadow pass
 float md(vec3 m) { return max(min(m.r, m.g), min(max(m.r, m.g), m.b)); }
 void main() {
-    float d   = md(texture(u_atlas, v_uv).rgb) - 0.5;
-    float aa  = fwidth(d);
-    float cov = smoothstep(-aa, aa, d);
-    float a   = u_fill.a * cov;
-    o = vec4(u_fill.rgb * a, a);
+    float d  = md(texture(u_atlas, v_uv).rgb) - 0.5;
+    float aa = fwidth(d) + u_soft;
+    if (u_shadow == 1) {
+        float cov = smoothstep(-aa, aa, d + u_outlineT);
+        float a   = u_outline.a * cov;
+        o = vec4(u_outline.rgb * a, a);
+        return;
+    }
+    float covO = smoothstep(-aa, aa, d + u_outlineT);
+    float covF = smoothstep(-aa, aa, d);
+    float oa = u_outline.a * covO;
+    vec3  oc = u_outline.rgb * oa;
+    float fa = u_fill.a * covF;
+    vec3  fc = u_fill.rgb * fa;
+    // fill OVER outline (both premultiplied).
+    o.rgb = fc + oc * (1.0 - fa);
+    o.a   = fa + oa * (1.0 - fa);
 }
 )";
+
+constexpr const char* kBgVertexShader = R"(#version 300 es
+in vec2 a_pos;
+in vec2 a_local;
+out vec2 v_local;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_local = a_local;
+}
+)";
+
+// Anti-aliased rounded rectangle (signed-distance), premultiplied output.
+constexpr const char* kBgFragShader = R"(#version 300 es
+precision highp float;
+in  vec2 v_local;
+out vec4 o;
+uniform vec4  u_color;   // straight RGBA
+uniform vec2  u_half;    // half extents (px)
+uniform float u_radius;  // corner radius (px)
+void main() {
+    vec2  q  = abs(v_local) - u_half + u_radius;
+    float sd = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - u_radius;
+    float aa = fwidth(sd);
+    float cov = 1.0 - smoothstep(-aa, aa, sd);
+    float a = u_color.a * cov;
+    o = vec4(u_color.rgb * a, a);
+}
+)";
+
+avf::TextAlign to_core_align(avf::TextSpec::Align a) {
+    switch (a) {
+        case avf::TextSpec::Align::Center: return avf::TextAlign::Center;
+        case avf::TextSpec::Align::Right:  return avf::TextAlign::Right;
+        case avf::TextSpec::Align::Left:
+        default:                           return avf::TextAlign::Left;
+    }
+}
+
+struct Rgba {
+    float r, g, b, a;
+};
+Rgba unpack_rgba(std::uint32_t c) {
+    return {((c >> 24) & 0xFFu) / 255.0f, ((c >> 16) & 0xFFu) / 255.0f,
+            ((c >> 8) & 0xFFu) / 255.0f, (c & 0xFFu) / 255.0f};
+}
 }  // namespace
 
 TextPass::~TextPass() {
@@ -70,12 +135,32 @@ bool TextPass::ensure_program() noexcept {
         AVF_ERROR(TAG, "text program build failed");
         return false;
     }
-    a_pos_   = glGetAttribLocation(program_, "a_pos");
-    a_uv_    = glGetAttribLocation(program_, "a_uv");
-    u_atlas_ = glGetUniformLocation(program_, "u_atlas");
-    u_fill_  = glGetUniformLocation(program_, "u_fill");
+    a_pos_      = glGetAttribLocation(program_, "a_pos");
+    a_uv_       = glGetAttribLocation(program_, "a_uv");
+    u_atlas_    = glGetUniformLocation(program_, "u_atlas");
+    u_fill_     = glGetUniformLocation(program_, "u_fill");
+    u_outline_  = glGetUniformLocation(program_, "u_outline");
+    u_outlineT_ = glGetUniformLocation(program_, "u_outlineT");
+    u_soft_     = glGetUniformLocation(program_, "u_soft");
+    u_shadow_   = glGetUniformLocation(program_, "u_shadow");
     glGenBuffers(1, &vbo_);
     glGenFramebuffers(1, &fbo_);
+    return true;
+}
+
+bool TextPass::ensure_bg_program() noexcept {
+    if (bg_program_) return true;
+    bg_program_ = gl_build_program(kBgVertexShader, kBgFragShader);
+    if (!bg_program_) {
+        AVF_ERROR(TAG, "text background program build failed");
+        return false;
+    }
+    bg_a_pos_    = glGetAttribLocation(bg_program_, "a_pos");
+    bg_a_local_  = glGetAttribLocation(bg_program_, "a_local");
+    bg_u_color_  = glGetUniformLocation(bg_program_, "u_color");
+    bg_u_half_   = glGetUniformLocation(bg_program_, "u_half");
+    bg_u_radius_ = glGetUniformLocation(bg_program_, "u_radius");
+    glGenBuffers(1, &bg_vbo_);
     return true;
 }
 
@@ -141,11 +226,20 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
 
     const float display_px = spec.size * static_cast<float>(canvas_h);
     if (display_px <= 0.0f) return empty;
+    const float em = display_px;
 
-    // Cache key: identical text at the same size/colour/canvas reuses its texture.
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "|%u|%.3f|%dx%d", spec.fill_rgba, display_px,
-                  canvas_w, canvas_h);
+    // Cache key: identical text + style + size/canvas reuses its texture.
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "|%.3f|%dx%d|f%u|o%u:%.4f|s%d:%.4f,%.4f,%.4f:%u|b%d:%u:%.4f,%.4f|a%d:%.4f,%.4f,%.4f",
+        display_px, canvas_w, canvas_h, spec.fill_rgba, spec.outline.rgba,
+        spec.outline.width, spec.shadow.enabled ? 1 : 0, spec.shadow.dx,
+        spec.shadow.dy, spec.shadow.softness, spec.shadow.rgba,
+        spec.background.enabled ? 1 : 0, spec.background.rgba,
+        spec.background.radius, spec.background.padding,
+        static_cast<int>(spec.align), spec.letter_spacing, spec.line_spacing,
+        spec.wrap_width);
     const std::string key = spec.content + buf;
     if (auto it = cache_.find(key); it != cache_.end()) {
         return as_frame(it->second);
@@ -153,18 +247,45 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
 
     if (!ensure_font(font_bytes)) return empty;
     if (!ensure_program())        return empty;
+    if (!ensure_bg_program())     return empty;
 
-    const TextLayout lay =
-        layout_text_line(*face_, *atlas_, spec.content, display_px);
-    if (lay.quads.empty() || lay.out_width <= 0 || lay.out_height <= 0) {
+    TextBlockOpts opts;
+    opts.align            = to_core_align(spec.align);
+    opts.letter_spacing_em = spec.letter_spacing;
+    opts.line_spacing     = spec.line_spacing;
+    opts.wrap_width_px =
+        spec.wrap_width > 0.0f ? spec.wrap_width * static_cast<float>(canvas_w)
+                               : 0.0f;
+
+    const TextLayout tight =
+        layout_text_block(*face_, *atlas_, spec.content, display_px, opts);
+    if (tight.quads.empty() || tight.out_width <= 0 || tight.out_height <= 0) {
         return empty;
     }
 
-    upload_atlas();  // atlas now holds every glyph this line needs
+    // Resolve every em→px→median style magnitude in host-tested core (ADR-0037);
+    // this layer only binds the results. `tight.px_range` is the MSDF spread in
+    // output px the shader thresholds are measured in.
+    TextStyleEm em_style;
+    em_style.outline_width    = spec.outline.width;
+    em_style.shadow_on        = spec.shadow.enabled;
+    em_style.shadow_dx        = spec.shadow.dx;
+    em_style.shadow_dy        = spec.shadow.dy;
+    em_style.shadow_softness  = spec.shadow.softness;
+    em_style.background_on     = spec.background.enabled;
+    em_style.background_pad    = spec.background.padding;
+    em_style.background_radius = spec.background.radius;
+    const ResolvedTextStyle rs = resolve_text_style(
+        em_style, em, tight.px_range, tight.out_width, tight.out_height);
+
+    // Shift the glyph quads into the ink-expanded box reserved for the bands.
+    const TextLayout lay = expand_to_ink_bounds(tight, rs.insets);
+
+    upload_atlas();  // atlas now holds every glyph this block needs
 
     Entry e;
-    e.w = lay.out_width;
-    e.h = lay.out_height;
+    e.w = rs.out_width;
+    e.h = rs.out_height;
     glGenTextures(1, &e.tex);
     glBindTexture(GL_TEXTURE_2D, e.tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA,
@@ -183,68 +304,131 @@ CachedFrame TextPass::render(const TextSpec& spec, int canvas_w, int canvas_h,
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // Build the per-glyph triangle vertices: dst rect (text-box px, top-left
-    // origin) → NDC, atlas rect (texels) → normalised uv.
-    const float aw = static_cast<float>(atlas_->width());
-    const float ah = static_cast<float>(atlas_->height());
-    std::vector<float> verts;
-    verts.reserve(lay.quads.size() * 6 * 4);
-    auto push = [&](float px, float py, float u, float v) {
-        verts.push_back(px / e.w * 2.0f - 1.0f);
-        verts.push_back(1.0f - py / e.h * 2.0f);
-        verts.push_back(u);
-        verts.push_back(v);
-    };
-    for (const auto& q : lay.quads) {
-        const float x0 = q.dst_x, y0 = q.dst_y;
-        const float x1 = q.dst_x + q.dst_w, y1 = q.dst_y + q.dst_h;
-        const float u0 = q.atlas_x / aw, v0 = q.atlas_y / ah;
-        const float u1 = (q.atlas_x + q.atlas_w) / aw;
-        const float v1 = (q.atlas_y + q.atlas_h) / ah;
-        push(x0, y0, u0, v0); push(x1, y0, u1, v0); push(x0, y1, u0, v1);
-        push(x1, y0, u1, v0); push(x1, y1, u1, v1); push(x0, y1, u0, v1);
+    // Premultiplied OVER for every layer (ADR-0037): background, then the shadow
+    // copy, then fill+outline on top. The atlas gutter keeps overlapping glyph
+    // quads seam-free, so OVER (not GL_MAX) is safe with multi-colour layers.
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    auto to_ndc_x = [&](float px) { return px / e.w * 2.0f - 1.0f; };
+    auto to_ndc_y = [&](float py) { return 1.0f - py / e.h * 2.0f; };
+
+    // --- Background rounded rect ------------------------------------------
+    if (rs.background_on) {
+        // Rect + clamped radius resolved in core (rs.background).
+        const float bx0 = rs.background.x;
+        const float by0 = rs.background.y;
+        const float bw  = rs.background.w;
+        const float bh  = rs.background.h;
+        const float hw = bw * 0.5f;
+        const float hh = bh * 0.5f;
+        const float radius = rs.background.radius;
+
+        // pos(NDC).xy, local(px from centre).xy
+        const float bv[] = {
+            to_ndc_x(bx0),      to_ndc_y(by0),      -hw, -hh,
+            to_ndc_x(bx0 + bw), to_ndc_y(by0),       hw, -hh,
+            to_ndc_x(bx0),      to_ndc_y(by0 + bh), -hw,  hh,
+            to_ndc_x(bx0 + bw), to_ndc_y(by0),       hw, -hh,
+            to_ndc_x(bx0 + bw), to_ndc_y(by0 + bh),  hw,  hh,
+            to_ndc_x(bx0),      to_ndc_y(by0 + bh), -hw,  hh,
+        };
+        glBindBuffer(GL_ARRAY_BUFFER, bg_vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(bv), bv, GL_DYNAMIC_DRAW);
+        glUseProgram(bg_program_);
+        glEnableVertexAttribArray(bg_a_pos_);
+        glVertexAttribPointer(bg_a_pos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                              reinterpret_cast<void*>(0));
+        glEnableVertexAttribArray(bg_a_local_);
+        glVertexAttribPointer(bg_a_local_, 2, GL_FLOAT, GL_FALSE,
+                              4 * sizeof(float),
+                              reinterpret_cast<void*>(2 * sizeof(float)));
+        const Rgba bc = unpack_rgba(spec.background.rgba);
+        glUniform4f(bg_u_color_, bc.r, bc.g, bc.b, bc.a);
+        glUniform2f(bg_u_half_, hw, hh);
+        glUniform1f(bg_u_radius_, radius);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisableVertexAttribArray(bg_a_pos_);
+        glDisableVertexAttribArray(bg_a_local_);
     }
 
-    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(verts.size() * sizeof(float)),
-                 verts.data(), GL_DYNAMIC_DRAW);
+    // --- Glyph quads (shadow pass, then fill+outline pass) ----------------
+    const float aw = static_cast<float>(atlas_->width());
+    const float ah = static_cast<float>(atlas_->height());
+    const float outlineT = rs.outline_t;    // median units (clamped in core)
+    const float soft_norm = rs.soft_norm;   // median units
+
+    auto draw_glyphs = [&](float off_x, float off_y) {
+        std::vector<float> verts;
+        verts.reserve(lay.quads.size() * 6 * 4);
+        auto push = [&](float px, float py, float u, float v) {
+            verts.push_back(to_ndc_x(px + off_x));
+            verts.push_back(to_ndc_y(py + off_y));
+            verts.push_back(u);
+            verts.push_back(v);
+        };
+        for (const auto& q : lay.quads) {
+            const float x0 = q.dst_x, y0 = q.dst_y;
+            const float x1 = q.dst_x + q.dst_w, y1 = q.dst_y + q.dst_h;
+            const float u0 = q.atlas_x / aw, v0 = q.atlas_y / ah;
+            const float u1 = (q.atlas_x + q.atlas_w) / aw;
+            const float v1 = (q.atlas_y + q.atlas_h) / ah;
+            push(x0, y0, u0, v0); push(x1, y0, u1, v0); push(x0, y1, u0, v1);
+            push(x1, y0, u1, v0); push(x1, y1, u1, v1); push(x0, y1, u0, v1);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(verts.size() * sizeof(float)),
+                     verts.data(), GL_DYNAMIC_DRAW);
+        glEnableVertexAttribArray(a_pos_);
+        glVertexAttribPointer(a_pos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                              reinterpret_cast<void*>(0));
+        glEnableVertexAttribArray(a_uv_);
+        glVertexAttribPointer(a_uv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                              reinterpret_cast<void*>(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size() / 4));
+        glDisableVertexAttribArray(a_pos_);
+        glDisableVertexAttribArray(a_uv_);
+    };
 
     glUseProgram(program_);
-    glEnableVertexAttribArray(a_pos_);
-    glVertexAttribPointer(a_pos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                          reinterpret_cast<void*>(0));
-    glEnableVertexAttribArray(a_uv_);
-    glVertexAttribPointer(a_uv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                          reinterpret_cast<void*>(2 * sizeof(float)));
-
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, atlas_tex_);
     glUniform1i(u_atlas_, 0);
 
-    const float r = ((spec.fill_rgba >> 24) & 0xFFu) / 255.0f;
-    const float g = ((spec.fill_rgba >> 16) & 0xFFu) / 255.0f;
-    const float b = ((spec.fill_rgba >> 8) & 0xFFu) / 255.0f;
-    const float a = (spec.fill_rgba & 0xFFu) / 255.0f;
-    glUniform4f(u_fill_, r, g, b, a);
+    const Rgba fill = unpack_rgba(spec.fill_rgba);
+    const Rgba oline = unpack_rgba(spec.outline.rgba);
+    const bool has_outline = spec.outline.width > 0.0f && oline.a > 0.0f;
 
-    // Coverage-MAX blend: the fragment outputs premultiplied (fill*cov, cov), and
-    // overlapping glyph quads take the per-channel MAX, so two anti-aliased tails
-    // never sum into a white seam (ADR-0036). Factors are ignored under GL_MAX.
-    glEnable(GL_BLEND);
-    glBlendEquation(GL_MAX);
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size() / 4));
-    glBlendEquation(GL_FUNC_ADD);
+    if (spec.shadow.enabled) {
+        const Rgba sh = unpack_rgba(spec.shadow.rgba);
+        glUniform1i(u_shadow_, 1);
+        glUniform4f(u_outline_, sh.r, sh.g, sh.b, sh.a);
+        glUniform1f(u_outlineT_, outlineT);  // shadow copies the outlined shape
+        glUniform1f(u_soft_, soft_norm);
+        glUniform4f(u_fill_, 0.0f, 0.0f, 0.0f, 0.0f);
+        draw_glyphs(rs.shadow_dx_px, rs.shadow_dy_px);
+    }
 
-    glDisableVertexAttribArray(a_pos_);
-    glDisableVertexAttribArray(a_uv_);
+    glUniform1i(u_shadow_, 0);
+    glUniform4f(u_fill_, fill.r, fill.g, fill.b, fill.a);
+    glUniform4f(u_outline_, oline.r, oline.g, oline.b, has_outline ? oline.a : 0.0f);
+    glUniform1f(u_outlineT_, has_outline ? outlineT : 0.0f);
+    glUniform1f(u_soft_, 0.0f);
+    draw_glyphs(0.0f, 0.0f);
+
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
     glFinish();
 
     cache_[key] = e;
-    AVF_INFO(TAG, "rendered text \"%.16s\" -> tex %u (%dx%d), %zu glyph(s)",
-             spec.content.c_str(), (unsigned)e.tex, e.w, e.h, lay.quads.size());
+    AVF_INFO(TAG,
+             "rendered text \"%.16s\" -> tex %u (%dx%d), %zu glyph(s), "
+             "outline=%d shadow=%d bg=%d",
+             spec.content.c_str(), (unsigned)e.tex, e.w, e.h, lay.quads.size(),
+             has_outline ? 1 : 0, spec.shadow.enabled ? 1 : 0,
+             spec.background.enabled ? 1 : 0);
     return as_frame(e);
 }
 
@@ -253,10 +437,12 @@ void TextPass::teardown() noexcept {
         if (e.tex) glDeleteTextures(1, &e.tex);
     }
     cache_.clear();
-    if (atlas_tex_) { glDeleteTextures(1, &atlas_tex_); atlas_tex_ = 0; }
-    if (vbo_)       { glDeleteBuffers(1, &vbo_);         vbo_ = 0; }
-    if (fbo_)       { glDeleteFramebuffers(1, &fbo_);    fbo_ = 0; }
-    if (program_)   { glDeleteProgram(program_);         program_ = 0; }
+    if (atlas_tex_)  { glDeleteTextures(1, &atlas_tex_); atlas_tex_ = 0; }
+    if (vbo_)        { glDeleteBuffers(1, &vbo_);         vbo_ = 0; }
+    if (bg_vbo_)     { glDeleteBuffers(1, &bg_vbo_);      bg_vbo_ = 0; }
+    if (fbo_)        { glDeleteFramebuffers(1, &fbo_);    fbo_ = 0; }
+    if (program_)    { glDeleteProgram(program_);          program_ = 0; }
+    if (bg_program_) { glDeleteProgram(bg_program_);       bg_program_ = 0; }
     atlas_.reset();
     face_.reset();
     atlas_glyphs_uploaded_ = -1;

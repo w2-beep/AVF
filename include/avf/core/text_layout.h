@@ -5,8 +5,10 @@
 // these quads with an MSDF shader into one output texture, which then flows
 // through the ordinary Layout/opacity/composite path.
 //
-// v1: a single LTR line, single font. Multi-line / wrap / alignment / per-glyph
-// animation arrive in later slices.
+// Scope: single font, LTR. `layout_text_block` handles multi-line text (explicit
+// '\n' + greedy word wrap), horizontal alignment, and letter/line spacing (issue
+// 0036); `layout_text_line` is the original single-line primitive it builds on.
+// Per-glyph animation is still a later slice.
 #pragma once
 
 #include <string_view>
@@ -41,5 +43,111 @@ struct TextLayout {
 // empty/whitespace-only input or a non-positive size.
 TextLayout layout_text_line(const FontFace& face, GlyphAtlas& atlas,
                             std::string_view utf8, float display_px);
+
+// Horizontal alignment of lines within a text block.
+enum class TextAlign { Left, Center, Right };
+
+// Block layout options (issue 0036). Magnitudes are em-relative so they stay
+// resolution-independent like TextSpec.size: `letter_spacing_em` is a fraction
+// of the em added between glyphs; `line_spacing` is a multiplier of the natural
+// line height (1.0 = single-spaced); `wrap_width_px` is the line box width in
+// OUTPUT px (0 = no wrapping, break only on explicit '\n'). Style-pixel concerns
+// (outline/shadow/background padding) are NOT here — the Text Pass expands the
+// tight block to ink bounds (ADR-0037).
+struct TextBlockOpts {
+    TextAlign align            = TextAlign::Left;
+    float     letter_spacing_em = 0.0f;
+    float     line_spacing     = 1.0f;
+    float     wrap_width_px    = 0.0f;
+};
+
+// Lay multi-line text out into one tightly-boxed output texture: split on '\n',
+// greedily word-wrap each paragraph at `opts.wrap_width_px` (whitespace breaks,
+// Latin; a word wider than the wrap width overflows rather than mid-word break),
+// align each line, and stack lines by the natural line height times
+// `opts.line_spacing`. Quads are emitted in reading order (line by line, glyph by
+// glyph). Returns an empty layout for empty/whitespace-only input or a
+// non-positive size.
+TextLayout layout_text_block(const FontFace& face, GlyphAtlas& atlas,
+                             std::string_view utf8, float display_px,
+                             const TextBlockOpts& opts);
+
+// Per-side expansion (px) of a tight text block to its ink bounds: outline,
+// shadow and background all draw OUTSIDE the tight glyph box, so the Text Pass
+// output texture must be grown or they clip (ADR-0037).
+struct InkInsets {
+    float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+};
+
+// Style extents in OUTPUT px from which to derive ink insets. `outline_px`
+// widens the silhouette on every side; the soft shadow extends in its offset
+// direction by |offset| + softness (on top of the outline it copies); the
+// background pads every side. All already display-scaled.
+struct TextStyleExtents {
+    float outline_px      = 0.0f;
+    bool  shadow_on       = false;
+    float shadow_dx_px    = 0.0f;
+    float shadow_dy_px    = 0.0f;
+    float shadow_soft_px  = 0.0f;
+    bool  background_on   = false;
+    float background_pad_px = 0.0f;
+};
+
+// Derive the per-side ink insets from style extents: each side takes the MAX of
+// the outline reach, the shadow reach in that direction, and the background pad.
+InkInsets compute_ink_insets(const TextStyleExtents& s);
+
+// Return a copy of `tight` with every quad shifted by (ins.left, ins.top) and
+// the output box grown by the insets on each side (atlas refs unchanged). Used
+// by the Text Pass to reserve room for outline/shadow/background.
+TextLayout expand_to_ink_bounds(const TextLayout& tight, const InkInsets& ins);
+
+// Em-relative styling magnitudes (a fraction of the type size), the core-side
+// mirror of the api TextSpec's style fields. Kept api-free so resolution lives
+// in host-testable core (ADR-0037); the Text Pass maps TextSpec → this.
+struct TextStyleEm {
+    float outline_width    = 0.0f;  // em; 0 = no outline
+    bool  shadow_on        = false;
+    float shadow_dx        = 0.0f;  // em (right)
+    float shadow_dy        = 0.0f;  // em (down)
+    float shadow_softness  = 0.0f;  // em
+    bool  background_on    = false;
+    float background_pad    = 0.0f;  // em
+    float background_radius = 0.0f;  // em
+};
+
+// A rounded rectangle in the EXPANDED output-texture px space (top-left origin).
+struct StyleRect {
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f, radius = 0.0f;
+};
+
+// Everything the GL Text Pass needs to draw the styled layers, all derived from
+// em-relative style + scale: the ink insets, the expanded texture size, the
+// outline / shadow band thresholds in MSDF (median) units, the shadow offset in
+// px, and the background rect. The single home for every em→px→median derivation
+// (ADR-0037), so the Text Pass is a thin GL binder and the math is host-tested.
+struct ResolvedTextStyle {
+    InkInsets insets;
+    int       out_width  = 0;
+    int       out_height = 0;
+    float     outline_t  = 0.0f;  // median units, clamped to [0, kMaxOutlineT]
+    float     soft_norm  = 0.0f;  // median units (shadow edge softness)
+    float     shadow_dx_px = 0.0f;
+    float     shadow_dy_px = 0.0f;
+    bool      background_on = false;
+    StyleRect background;
+};
+
+// The largest representable outward outline in MSDF median units: the distance
+// field only extends to the spread edge (median 0 => -0.5 from the 0.5 edge), so
+// an outline_t beyond this would flood the whole atlas cell into a solid box.
+// At px_range = 2*pad and px_em=48 this maps to outline_width ≈ 0.125 em.
+inline constexpr float kMaxOutlineT = 0.5f;
+
+// Resolve em-relative style against the display scale into ready-to-bind GL
+// values. `em` is the type size in output px, `px_range` the MSDF spread in
+// output px (TextLayout::px_range), and `tight_w/h` the un-expanded block size.
+ResolvedTextStyle resolve_text_style(const TextStyleEm& style, float em,
+                                     float px_range, int tight_w, int tight_h);
 
 }  // namespace avf

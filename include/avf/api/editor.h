@@ -136,12 +136,16 @@ struct AnimatedProperty {
 // TextSpec — the content + style value that defines a Text Clip's picture
 // (ADR-0036, issue 0034; CONTEXT "TextSpec"). A ClipDescriptor whose `text` has
 // non-empty `content` is a Text Clip: it has no media source, is silent, and
-// gets its picture from a Text Pass instead of a decoded source. v1 carries
-// only the fields below; outline / shadow / background / alignment / spacing /
-// wrap arrive in later slices.
+// gets its picture from a Text Pass instead of a decoded source. Beyond content
+// + fill it carries the 剪映-basic styling set (issue 0036): outline / shadow /
+// background / alignment / spacing / wrap. All style MAGNITUDES are em-relative
+// (a fraction of the type size's em) so they scale with the text and stay
+// resolution-independent (ADR-0037); the lone exception is `wrap_width`, a
+// fraction of the canvas WIDTH like a Layout coordinate.
 struct TextSpec {
     // The string to render (multi-line UTF-8). Non-empty marks the owning clip a
-    // Text Clip; empty (the default) leaves it an ordinary media clip.
+    // Text Clip; empty (the default) leaves it an ordinary media clip. '\n'
+    // forces a line break; lines also wrap at `wrap_width` when it is set.
     std::string content;
 
     // Registered font id (a future font-registration API); empty selects the
@@ -154,6 +158,47 @@ struct TextSpec {
 
     // Fill colour, 0xRRGGBBAA. Default opaque white.
     std::uint32_t fill_rgba = 0xFFFFFFFFu;
+
+    // 描边: a coloured band straddling the glyph edge, drawn from the same MSDF
+    // atlas (no re-raster, ADR-0037). `width` is an em fraction; 0 = no outline.
+    struct Outline {
+        float         width = 0.0f;
+        std::uint32_t rgba  = 0x000000FFu;  // opaque black
+    } outline;
+
+    // 阴影: an offset, optionally soft-edged copy of the text drawn behind it.
+    // `dx`/`dy`/`softness` are em fractions (dy>0 = down). v1 is a bounded
+    // distance-band soft shadow, NOT a true gaussian blur (ADR-0037).
+    struct Shadow {
+        bool          enabled  = false;
+        float         dx       = 0.0f;
+        float         dy       = 0.0f;
+        float         softness = 0.0f;
+        std::uint32_t rgba     = 0x00000080u;  // 50% black
+    } shadow;
+
+    // 背景: a rounded rectangle drawn behind the whole text block. `radius` and
+    // `padding` are em fractions of the block's tight box.
+    struct Background {
+        bool          enabled = false;
+        std::uint32_t rgba    = 0x000000FFu;  // opaque black
+        float         radius  = 0.0f;
+        float         padding = 0.0f;
+    } background;
+
+    // Horizontal alignment of lines within the block.
+    enum class Align { Left, Center, Right };
+    Align align = Align::Left;
+
+    // 字间距: extra space between glyphs, em fraction (0 = natural).
+    float letter_spacing = 0.0f;
+
+    // 行距: multiplier of the natural line height (1.0 = single-spaced).
+    float line_spacing = 1.0f;
+
+    // Optional wrap width as a fraction of the canvas WIDTH (0 = no wrapping,
+    // break only on explicit '\n').
+    float wrap_width = 0.0f;
 };
 
 struct ClipDescriptor {

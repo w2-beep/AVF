@@ -66,4 +66,17 @@ private:
 // Shape one run of left-to-right text in `face` at `px` pixels-per-em.
 ShapedLine shape_run(const FontFace& face, std::string_view utf8, float px);
 
+// Vertical line metrics for `face` at `px` pixels-per-em, in pixels. `ascent` is
+// the (positive) distance from baseline to the line's top, `descent` the
+// (positive) distance from baseline to the bottom, `line_gap` the font's extra
+// leading. `line_height = ascent + descent + line_gap` is the natural distance
+// between successive baselines; multi-line layout multiplies it by line spacing.
+struct FontMetrics {
+    float ascent      = 0.0f;
+    float descent     = 0.0f;
+    float line_gap    = 0.0f;
+    float line_height = 0.0f;
+};
+FontMetrics font_metrics(const FontFace& face, float px);
+
 }  // namespace avf

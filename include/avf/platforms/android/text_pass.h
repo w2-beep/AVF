@@ -64,6 +64,7 @@ private:
     };
 
     bool ensure_program() noexcept;
+    bool ensure_bg_program() noexcept;
     bool ensure_font(const std::vector<unsigned char>& font_bytes);
     void upload_atlas() noexcept;
     CachedFrame as_frame(const Entry& e) const;
@@ -73,12 +74,27 @@ private:
     std::unique_ptr<GlyphAtlas> atlas_;
     int  atlas_glyphs_uploaded_ = -1;  // glyph_count() last uploaded; -1 = never
 
-    // GL objects (created in the shared context on first render()).
-    GLuint program_   = 0;
-    GLint  a_pos_     = -1;
-    GLint  a_uv_      = -1;
-    GLint  u_atlas_   = -1;
-    GLint  u_fill_    = -1;
+    // Glyph program: MSDF fill + outline band + (in the shadow pass) a softened
+    // single-colour copy of the outlined silhouette (ADR-0037).
+    GLuint program_    = 0;
+    GLint  a_pos_      = -1;
+    GLint  a_uv_       = -1;
+    GLint  u_atlas_    = -1;
+    GLint  u_fill_     = -1;
+    GLint  u_outline_  = -1;
+    GLint  u_outlineT_ = -1;  // outline half-width in MSDF (median) units
+    GLint  u_soft_     = -1;  // extra edge softness in median units (shadow)
+    GLint  u_shadow_   = -1;  // 1 = shadow pass (single colour), 0 = fill+outline
+
+    // Background program: an anti-aliased rounded rectangle behind the block.
+    GLuint bg_program_   = 0;
+    GLint  bg_a_pos_     = -1;
+    GLint  bg_a_local_   = -1;  // px from the rect centre
+    GLint  bg_u_color_   = -1;
+    GLint  bg_u_half_    = -1;  // half extents (px)
+    GLint  bg_u_radius_  = -1;  // corner radius (px)
+    GLuint bg_vbo_       = 0;
+
     GLuint vbo_       = 0;
     GLuint fbo_       = 0;
     GLuint atlas_tex_ = 0;
