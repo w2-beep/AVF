@@ -76,9 +76,13 @@ namespace {
 
 // One glyph queued for a line, in line-local pen space (x grows right from the
 // line origin); `gid` is the font glyph index. Spaces are gaps, not glyphs.
+// `stagger_index` is this glyph's slot in the per-character counter the Text
+// Pass uses to phase-shift TextAnim curves (issue 0038); travels with the glyph
+// through line-wrap so the final TextQuad reports it in reading order.
 struct LineGlyph {
     std::uint32_t gid = 0;
     float         x   = 0.0f;  // pen-space x of the glyph's shaping origin
+    int           stagger_index = 0;
 };
 
 struct Line {
@@ -95,7 +99,7 @@ struct Line {
 // (advances) + (glyph_count - 1) * letter_px, so the break test uses the same.
 void wrap_paragraph(const FontFace& face, std::string_view para, float display_px,
                     float space_adv, float letter_px, float wrap_px,
-                    std::vector<Line>& lines) {
+                    int& stagger_counter, std::vector<Line>& lines) {
     Line cur;
     auto flush = [&] {
         cur.width = std::max(cur.width, 0.0f);
@@ -106,8 +110,13 @@ void wrap_paragraph(const FontFace& face, std::string_view para, float display_p
     std::size_t i = 0;
     bool        had_word = false;
     while (i <= para.size()) {
-        // Collect the next run of non-space characters as one word.
-        while (i < para.size() && para[i] == ' ') ++i;
+        // Collect the next run of non-space characters as one word; each space
+        // advances the stagger counter (issue 0038: a space takes one slot, so
+        // "A B" gets stagger_index [0, 2]).
+        while (i < para.size() && para[i] == ' ') {
+            ++i;
+            ++stagger_counter;
+        }
         std::size_t start = i;
         while (i < para.size() && para[i] != ' ') ++i;
         if (start == i) break;  // trailing spaces only
@@ -132,7 +141,7 @@ void wrap_paragraph(const FontFace& face, std::string_view para, float display_p
 
         const float base = cur.glyphs.empty() ? 0.0f : cur.width + space_adv;
         for (const ShapedGlyph& g : shaped.glyphs) {
-            cur.glyphs.push_back({g.glyph_id, base + g.pen_x});
+            cur.glyphs.push_back({g.glyph_id, base + g.pen_x, stagger_counter++});
         }
         cur.width = base + ww;
         had_word  = true;
@@ -157,16 +166,19 @@ TextLayout layout_text_block(const FontFace& face, GlyphAtlas& atlas,
     const FontMetrics fm        = font_metrics(face, display_px);
     const float space_adv       = shape_run(face, " ", display_px).width;
 
-    // Split into paragraphs on '\n', wrapping each into lines.
+    // Split into paragraphs on '\n', wrapping each into lines. One stagger
+    // counter spans the whole block so TextAnim's per-character phase is
+    // continuous across lines (issue 0038); '\n' does not advance it.
     std::vector<Line> lines;
     std::size_t       p = 0;
+    int               stagger_counter = 0;
     while (p <= utf8.size()) {
         std::size_t nl = utf8.find('\n', p);
         const std::string_view para =
             utf8.substr(p, nl == std::string_view::npos ? std::string_view::npos
                                                         : nl - p);
         wrap_paragraph(face, para, display_px, space_adv, letter_px,
-                       opts.wrap_width_px, lines);
+                       opts.wrap_width_px, stagger_counter, lines);
         if (nl == std::string_view::npos) break;
         p = nl + 1;
     }
@@ -185,10 +197,12 @@ TextLayout layout_text_block(const FontFace& face, GlyphAtlas& atlas,
     }
 
     // Place every glyph in a common block coordinate space (baseline-anchored,
-    // y-down), tracking the ink bounds.
+    // y-down), tracking the ink bounds. `stagger_index` rides through from the
+    // shaping pass into the final TextQuad (issue 0038).
     struct Placed {
         const GlyphAtlasEntry* e;
         float                  x, y, w, h;
+        int                    stagger_index;
     };
     std::vector<Placed> placed;
     float min_x = std::numeric_limits<float>::infinity();
@@ -210,7 +224,7 @@ TextLayout layout_text_block(const FontFace& face, GlyphAtlas& atlas,
             const float h = e->h * scale;
             const float x = off_x + lg.x + e->left * scale;
             const float y = baseline + e->top * scale;  // top above baseline (neg)
-            placed.push_back({e, x, y, w, h});
+            placed.push_back({e, x, y, w, h, lg.stagger_index});
             min_x = std::min(min_x, x);
             min_y = std::min(min_y, y);
             max_x = std::max(max_x, x + w);
@@ -235,6 +249,7 @@ TextLayout layout_text_block(const FontFace& face, GlyphAtlas& atlas,
         q.atlas_y = pl.e->y;
         q.atlas_w = pl.e->w;
         q.atlas_h = pl.e->h;
+        q.stagger_index = pl.stagger_index;
         out.quads.push_back(q);
     }
     return out;

@@ -22,9 +22,15 @@ namespace avf {
 // One glyph's placement: a destination rect in the output texture (px, top-left
 // origin, y-down) and the source rect in the atlas texture (texels, same
 // convention). The MSDF shader samples the atlas rect and writes the dst rect.
+// `stagger_index` (issue 0038) is the glyph's slot in the per-character stagger
+// counter the Text Pass uses to phase-shift TextAnim curves: counts every
+// visible glyph AND every space (cross-line, continuous; '\n' does not
+// advance). Defaults to 0 so static layouts that never look at it behave the
+// same as before.
 struct TextQuad {
     float dst_x = 0.0f, dst_y = 0.0f, dst_w = 0.0f, dst_h = 0.0f;
     int   atlas_x = 0, atlas_y = 0, atlas_w = 0, atlas_h = 0;
+    int   stagger_index = 0;
 };
 
 // The Text Pass output texture size plus the quads that fill it. `px_range` is

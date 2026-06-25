@@ -192,6 +192,55 @@ TEST(TextLayout, BlockLetterSpacingWidensLine) {
     EXPECT_GT(wide.out_width, tight.out_width);
 }
 
+TEST(TextLayout, BlockStaggerIndexContinuesAcrossExplicitNewlines) {
+    // '\n' does NOT advance the stagger counter (issue 0038 / CONTEXT
+    // TextAnim): the per-character index is continuous across lines, so the
+    // per-glyph animation cascades left-to-right top-to-bottom without a
+    // discontinuity at line breaks.
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/4);
+
+    const avf::TextLayout lay =
+        avf::layout_text_block(face, atlas, "AB\nCD", /*display_px=*/96.0f, {});
+
+    ASSERT_EQ(lay.quads.size(), 4u);
+    EXPECT_EQ(lay.quads[0].stagger_index, 0);
+    EXPECT_EQ(lay.quads[1].stagger_index, 1);
+    EXPECT_EQ(lay.quads[2].stagger_index, 2);
+    EXPECT_EQ(lay.quads[3].stagger_index, 3);
+}
+
+TEST(TextLayout, BlockStaggerIndexCountsSpacesAsOneSlot) {
+    // 剪映 parity (issue 0038, CONTEXT TextAnim): a space takes one stagger
+    // slot, so "A B" produces stagger_index [0, 2] — the gap between the two
+    // visible glyphs causes a one-beat pause in the per-glyph entrance.
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/4);
+
+    const avf::TextLayout lay =
+        avf::layout_text_block(face, atlas, "A B", /*display_px=*/96.0f, {});
+
+    ASSERT_EQ(lay.quads.size(), 2u);
+    EXPECT_EQ(lay.quads[0].stagger_index, 0);
+    EXPECT_EQ(lay.quads[1].stagger_index, 2);
+}
+
+TEST(TextLayout, BlockStaggerIndexCountsEachGlyphInReadingOrder) {
+    // TextAnim's stagger phase (issue 0038) needs each quad to know its slot in
+    // the per-character counter. The tracer-bullet behaviour: a plain two-glyph
+    // line emits stagger_index 0, 1 in reading order, so a downstream Text Pass
+    // can phase-shift the curve by `stagger_index * stagger_step`.
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/4);
+
+    const avf::TextLayout lay =
+        avf::layout_text_block(face, atlas, "AV", /*display_px=*/96.0f, {});
+
+    ASSERT_EQ(lay.quads.size(), 2u);
+    EXPECT_EQ(lay.quads[0].stagger_index, 0);
+    EXPECT_EQ(lay.quads[1].stagger_index, 1);
+}
+
 TEST(TextLayout, BlockWrapAccountsForLetterSpacing) {
     // Letter spacing must enter the wrap decision: a line that fits the wrap
     // width at natural spacing can overrun it once per-glyph spacing is added, so

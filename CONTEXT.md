@@ -201,10 +201,29 @@ wrap width. It is the single source of truth for what a Text Clip renders;
 changing it tears down and rebuilds the clip's shaped layout + Glyph Atlas (the
 Effect Instance "args live on the descriptor" rule, ADR-0012). Crosses JNI as a
 Kotlin data class with cached FieldIDs, like Effect Instance. Per-glyph
-animation is NOT a TextSpec field — it is driven by Property Curves plus a
-Text-Pass-internal stagger.
+animation is NOT a TextSpec field — see TextAnim, below.
 _Avoid_: TextConfig / TextStyle alone (the value is a TextSpec; style is one part
 of it), font (the font is one field of a TextSpec).
+
+**TextAnim (文字动画)**:
+The per-glyph animation parameter pack on a Clip, parallel to TextSpec and
+orthogonal to the clip's whole-block Property Curves (ADR-0033/0034). Holds a
+Property Curve per channel — `opacity`, `scale`, `translate_x` / `translate_y`
+(em-relative, right/down positive), `rotation` (degrees clockwise) — plus a
+single `stagger_step` (seconds per character) that phase-shifts each glyph's
+local time: `glyph_local_t_i = clip_relative_t − stagger_index_i × stagger_step`,
+where `stagger_index_i` counts every visible character including spaces
+(cross-line and continuous; `\n` does not advance). Reuses Property Curve /
+Keyframe values and the ADR-0033 clip-relative-time evaluator unchanged; differs
+only in WHERE applied (Text-Pass-internal, per-glyph) and that time is shifted
+by glyph index. Pivot for per-glyph scale/rotate is the glyph visual centre.
+Empty TextAnim ⇒ ADR-0036 §8 static cache fast path; non-empty ⇒ Text Pass
+re-renders every frame. Crosses JNI as a Kotlin data class with cached FieldIDs
+(TextSpec / Effect Instance precedent).
+_Avoid_: 文字关键帧 (overloaded with the clip's whole-block Keyframes — say
+TextAnim or per-glyph animation), text effect (vague — TextAnim for the
+animation, TextSpec for styling), stagger alone (one TextAnim field, not its
+name).
 
 **Glyph Atlas**:
 The cached texture of rasterized glyphs a Text Pass draws from, filled on demand
