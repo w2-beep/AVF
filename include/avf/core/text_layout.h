@@ -97,6 +97,11 @@ struct TextStyleExtents {
     float shadow_soft_px  = 0.0f;
     bool  background_on   = false;
     float background_pad_px = 0.0f;
+    // 外发光 (ADR-0039): a symmetric bloom around the outlined silhouette, so it
+    // reaches outline_px + glow_px on EVERY side. Folded into the ink term (it is
+    // part of the styled text, not animation overdraw).
+    bool  glow_on         = false;
+    float glow_px         = 0.0f;  // blur radius beyond the outline, output px
 };
 
 // Derive the per-side ink insets from style extents: each side takes the MAX of
@@ -120,6 +125,8 @@ struct TextStyleEm {
     bool  background_on    = false;
     float background_pad    = 0.0f;  // em
     float background_radius = 0.0f;  // em
+    bool  glow_on          = false;
+    float glow_radius      = 0.0f;  // em; bloom reach beyond the outline (ADR-0039)
 };
 
 // A rounded rectangle in the EXPANDED output-texture px space (top-left origin).
@@ -142,6 +149,8 @@ struct ResolvedTextStyle {
     float     shadow_dy_px = 0.0f;
     bool      background_on = false;
     StyleRect background;
+    bool      glow_on    = false;
+    float     glow_px    = 0.0f;  // bloom radius beyond the outline, output px (ADR-0039)
 };
 
 // The largest representable outward outline in MSDF median units: the distance

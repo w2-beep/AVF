@@ -42,6 +42,8 @@ add_executable(avf_unit_tests
     test_text_shape.cc
     test_glyph_atlas.cc
     test_text_layout.cc
+    test_text_fill.cc
+    test_text_cache_key.cc
     test_text_anim.cc
     test_text_cjk.cc
     test_text_clip.cc

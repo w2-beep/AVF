@@ -160,6 +160,23 @@ struct TextSpec {
     // Fill colour, 0xRRGGBBAA. Default opaque white.
     std::uint32_t fill_rgba = 0xFFFFFFFFu;
 
+    // Optional Gradient Fill (CONTEXT "Gradient Fill"). With fewer than 2 stops
+    // the glyph interior is the solid `fill_rgba` above (the default); with >= 2
+    // stops it is a whole-block linear gradient at `angle_deg` (visual degrees,
+    // clockwise from +x), the colour at each fragment being its position along
+    // the axis within the text block, anchored to the STATIC layout so per-glyph
+    // animation moves letters without shifting their colour. Outline/shadow/
+    // background stay solid (剪映 has no user-facing gradient stroke). Up to 8
+    // stops are honoured; `position` is [0,1] along the axis.
+    struct GradientStop {
+        float         position = 0.0f;
+        std::uint32_t rgba     = 0xFFFFFFFFu;
+    };
+    struct Gradient {
+        float                     angle_deg = 90.0f;
+        std::vector<GradientStop> stops;
+    } gradient;
+
     // 描边: a coloured band straddling the glyph edge, drawn from the same MSDF
     // atlas (no re-raster, ADR-0037). `width` is an em fraction; 0 = no outline.
     struct Outline {
@@ -186,6 +203,17 @@ struct TextSpec {
         float         radius  = 0.0f;
         float         padding = 0.0f;
     } background;
+
+    // 外发光 (CONTEXT "Glow", ADR-0039): a soft coloured bloom around the text,
+    // a large-radius gaussian offscreen pre-pass (unlike the in-shader outline/
+    // shadow bands) composited UNDER the text. `radius` is an em fraction (the
+    // bloom reach beyond the outline); `intensity` scales the bloom's opacity.
+    struct Glow {
+        bool          enabled   = false;
+        std::uint32_t rgba      = 0xFFFFFFFFu;  // opaque white
+        float         radius    = 0.0f;          // em
+        float         intensity = 1.0f;          // [0,1+] opacity multiplier
+    } glow;
 
     // Horizontal alignment of lines within the block.
     enum class Align { Left, Center, Right };

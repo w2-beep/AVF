@@ -274,6 +274,15 @@ InkInsets compute_ink_insets(const TextStyleExtents& s) {
         ins.right  = std::max(ins.right, p);
         ins.bottom = std::max(ins.bottom, p);
     }
+    if (s.glow_on) {
+        // The bloom surrounds the outlined silhouette, so it reaches
+        // outline + radius on every side (ADR-0039).
+        const float g = std::max(s.glow_px, 0.0f) + o;
+        ins.left   = std::max(ins.left, g);
+        ins.top    = std::max(ins.top, g);
+        ins.right  = std::max(ins.right, g);
+        ins.bottom = std::max(ins.bottom, g);
+    }
     return ins;
 }
 
@@ -288,6 +297,8 @@ ResolvedTextStyle resolve_text_style(const TextStyleEm& style, float em,
     const float shadow_dy_px = style.shadow_dy * em;
     const float shadow_soft_px = style.shadow_softness * em;
     const float bg_pad_px = std::max(style.background_pad * em, 0.0f);
+    const float glow_px = style.glow_on ? std::max(style.glow_radius * em, 0.0f)
+                                        : 0.0f;
 
     TextStyleExtents ext;
     ext.outline_px        = outline_px;
@@ -297,6 +308,8 @@ ResolvedTextStyle resolve_text_style(const TextStyleEm& style, float em,
     ext.shadow_soft_px    = shadow_soft_px;
     ext.background_on     = style.background_on;
     ext.background_pad_px = bg_pad_px;
+    ext.glow_on           = style.glow_on;
+    ext.glow_px           = glow_px;
     r.insets = compute_ink_insets(ext);
 
     r.out_width  = tight_w + static_cast<int>(std::ceil(r.insets.left + r.insets.right));
@@ -309,6 +322,8 @@ ResolvedTextStyle resolve_text_style(const TextStyleEm& style, float em,
     r.soft_norm    = std::max(shadow_soft_px / range, 0.0f);
     r.shadow_dx_px = shadow_dx_px;
     r.shadow_dy_px = shadow_dy_px;
+    r.glow_on      = style.glow_on;
+    r.glow_px      = glow_px;
 
     r.background_on = style.background_on;
     if (style.background_on) {

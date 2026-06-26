@@ -113,8 +113,12 @@ float max_abs_sin(float lo, float hi) {
 AnimInsets compute_anim_extents(const TextAnim& anim,
                                 float em_px,
                                 int tight_w, int tight_h,
-                                const std::vector<TextQuad>& quads) {
+                                const std::vector<TextQuad>& quads,
+                                float glow_px) {
     AnimInsets m;
+    // 外发光 bloom reach reserved on every side, on top of the motion reach
+    // (ADR-0039), so an animated glyph that flies out carries its glow.
+    const float glow = std::max(glow_px, 0.0f);
 
     // Worst-case per-glyph half-extent under scale: take the larger of |scale|
     // bounds (negative scale = mirror; same reach). Empty scale ⇒ s_abs = 1,
@@ -146,8 +150,8 @@ AnimInsets compute_anim_extents(const TextAnim& anim,
 
         // Axis-aligned half-extent of the scaled, rotated glyph box, bounded
         // from the rotation curve's value range rather than a blanket diagonal.
-        const float reach_x = s_abs * (hx * mc + hy * ms);
-        const float reach_y = s_abs * (hx * ms + hy * mc);
+        const float reach_x = s_abs * (hx * mc + hy * ms) + glow;
+        const float reach_y = s_abs * (hx * ms + hy * mc) + glow;
 
         // Per-side animated extreme = static reach + worst translate in that
         // direction (use min(0, .) on the rightward extreme: rightward motion

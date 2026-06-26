@@ -195,8 +195,9 @@ _Avoid_: glyph node (per-glyph quads are not Render Nodes), text layer.
 **TextSpec**:
 The content + style value that defines a Text Clip's picture: the text string
 (multi-line UTF-8), the font reference, size (Project-Resolution-relative, so it
-is resolution-independent), fill colour, outline (描边), shadow (阴影),
-background, alignment, letter spacing (字间距), line spacing (行距) and optional
+is resolution-independent), Fill (描边-adjacent: solid colour OR a Gradient Fill,
+see below), outline (描边), shadow (阴影), glow (外发光, see Glow), background,
+alignment, letter spacing (字间距), line spacing (行距) and optional
 wrap width. It is the single source of truth for what a Text Clip renders;
 changing it tears down and rebuilds the clip's shaped layout + Glyph Atlas (the
 Effect Instance "args live on the descriptor" rule, ADR-0012). Crosses JNI as a
@@ -204,6 +205,38 @@ Kotlin data class with cached FieldIDs, like Effect Instance. Per-glyph
 animation is NOT a TextSpec field — see TextAnim, below.
 _Avoid_: TextConfig / TextStyle alone (the value is a TextSpec; style is one part
 of it), font (the font is one field of a TextSpec).
+
+**Gradient Fill (渐变填充)**:
+A TextSpec Fill mode that colours the glyph interior with a linear gradient
+instead of one solid colour (the default mode). Defined by an angle (degrees, in
+visual/pixel space so a set angle reads true regardless of the text block's
+aspect) and an ordered list of colour stops (`position ∈ [0,1]` + RGBA, up to a
+small fixed max). The gradient is whole-block, not per-glyph: a fragment's colour
+is its position along the axis within the text block's bounding box, anchored to
+the static (un-animated) layout, so per-glyph animation moves letters without
+shifting their colour. Fill only — outline/shadow/background stay solid (剪映 has
+no user-facing gradient stroke). Carried as a TextSpec field. Following the
+ADR-0037 split (core resolves the magnitudes, the shader binds them), the
+geometry is resolved in host-tested core — the angle→projection axis
+(`resolve_gradient_axis`) and the stop normalisation (`resolve_gradient_fill`:
+sort, clamp, cap) — while only the per-fragment stop lerp lives in the Text Pass
+GLSL.
+_Avoid_: gradient (name the Fill mode — Gradient Fill), colour ramp, per-glyph
+gradient (the gradient is whole-block).
+
+**Glow (外发光)**:
+A TextSpec style band that surrounds the text with a soft coloured aura. Unlike
+outline/shadow (in-shader MSDF threshold bands capped at the atlas spread, ADR-
+0037), Glow is a large-radius bloom realised as an additive offscreen pre-pass
+(ADR-0039): the outline silhouette's coverage is rendered to an offscreen,
+separable-gaussian blurred, colourised, and composited UNDER the text (layer
+order background → shadow → glow → outline → fill). Parameters are per-TextSpec
+and em-relative: `color`, `radius` (em fraction), `intensity`. Glow radius joins
+both the ink insets and the per-glyph anim margin (ADD, not max — ADR-0038). Off
+by default ⇒ the pre-pass is skipped and rendering collapses to ADR-0037.
+_Avoid_: outer shadow / 阴影 (shadow is the offset in-shader band; glow is the
+centred offscreen bloom), neon (a use, not the feature), blur (glow uses blur but
+is not itself a generic blur).
 
 **TextAnim (文字动画)**:
 The per-glyph animation parameter pack on a Clip, parallel to TextSpec and

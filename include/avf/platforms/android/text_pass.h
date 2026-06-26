@@ -21,6 +21,7 @@
 #include <GLES3/gl3.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,12 +92,19 @@ private:
     GLint  a_pos_      = -1;
     GLint  a_uv_       = -1;
     GLint  a_alpha_    = -1;
+    GLint  a_block_    = -1;  // static-layout px (pre-anim), for Gradient Fill
     GLint  u_atlas_    = -1;
     GLint  u_fill_     = -1;
     GLint  u_outline_  = -1;
     GLint  u_outlineT_ = -1;  // outline half-width in MSDF (median) units
     GLint  u_soft_     = -1;  // extra edge softness in median units (shadow)
     GLint  u_shadow_   = -1;  // 1 = shadow pass (single colour), 0 = fill+outline
+    // Gradient Fill (CONTEXT "Gradient Fill"): replaces the constant fill colour
+    // with a whole-block linear gradient sampled at the static block position.
+    GLint  u_gradN_    = -1;  // active stop count; 0 = solid fill (no gradient)
+    GLint  u_gradAxis_ = -1;  // vec4(dir.xy, origin, length) from resolve_gradient_axis
+    GLint  u_gradPos_  = -1;  // float[8] stop positions (sorted ascending)
+    GLint  u_gradCol_  = -1;  // vec4[8] stop colours (straight RGBA)
 
     // Background program: an anti-aliased rounded rectangle behind the block.
     GLuint bg_program_   = 0;
@@ -110,6 +118,39 @@ private:
     GLuint vbo_       = 0;
     GLuint fbo_       = 0;
     GLuint atlas_tex_ = 0;
+
+    // 外发光 offscreen pre-pass (ADR-0039): the outline silhouette is rendered to
+    // a scratch texture, separable-gaussian blurred (ping-pong a<->b), then
+    // colourised and composited UNDER the text. One program does both the blur
+    // taps and the colourise-compose (u_taps=0 + colour multiply). Fullscreen
+    // triangle, no vertex buffer (gl_VertexID). Scratch textures are reallocated
+    // when the output size changes, like anim_tex_.
+    bool ensure_glow_program() noexcept;
+
+    // Render the glow bloom and composite it into `target_tex`, UNDER the text
+    // (above the drop shadow, below outline+fill — ADR-0039 layer order). Owns
+    // the whole pre-pass: (re)allocates the ping-pong scratch textures for
+    // `total_w`×`total_h`, draws the outlined silhouette via `draw_silhouette`
+    // (the caller's glyph-draw closure, run in single-colour mode), separable-
+    // gaussian blurs it by `glow_px`, and composites it colourised by the
+    // premultiplied `cr,cg,cb,ca`. Leaves the glyph program bound with the atlas
+    // on unit 0 so the caller's fill pass continues unchanged; GL blend is left
+    // as the premultiplied-OVER state the fill pass expects.
+    void composite_glow_prepass(
+        GLuint target_tex, int total_w, int total_h, float glow_px,
+        bool has_outline, float outlineT, float cr, float cg, float cb, float ca,
+        const std::function<void()>& draw_silhouette) noexcept;
+
+    GLuint glow_program_  = 0;
+    GLint  glow_u_src_    = -1;
+    GLint  glow_u_step_   = -1;  // per-tap uv offset (0,0 for the compose pass)
+    GLint  glow_u_taps_   = -1;  // taps per side (0 = sample centre only)
+    GLint  glow_u_sigma_  = -1;  // gaussian sigma in tap units
+    GLint  glow_u_color_  = -1;  // premultiplied colourise (white for blur passes)
+    GLuint glow_tex_a_    = 0;
+    GLuint glow_tex_b_    = 0;
+    int    glow_tex_w_    = 0;
+    int    glow_tex_h_    = 0;
 
     // content/size/canvas → rendered output texture (static text renders once).
     std::unordered_map<std::string, Entry> cache_;

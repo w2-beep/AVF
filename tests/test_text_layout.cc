@@ -286,6 +286,33 @@ TEST(TextLayout, InkInsetsTakeMaxOfOutlineShadowBackground) {
     EXPECT_FLOAT_EQ(ins.bottom, 5.0f);
 }
 
+TEST(TextLayout, InkInsetsAddGlowReachOnEverySide) {
+    // 外发光 blooms symmetrically around the outlined silhouette: its reach is
+    // outline + blur radius on EVERY side (ADR-0039), even where no shadow falls.
+    avf::TextStyleExtents s;
+    s.outline_px = 2.0f;
+    s.glow_on    = true;
+    s.glow_px    = 12.0f;  // blur radius beyond the outline
+    const avf::InkInsets ins = avf::compute_ink_insets(s);
+    EXPECT_FLOAT_EQ(ins.left,   14.0f);  // outline 2 + glow 12
+    EXPECT_FLOAT_EQ(ins.top,    14.0f);
+    EXPECT_FLOAT_EQ(ins.right,  14.0f);
+    EXPECT_FLOAT_EQ(ins.bottom, 14.0f);
+}
+
+TEST(TextLayout, ResolveGlowRadiusFollowsEmAndGrowsBox) {
+    avf::TextStyleEm style;
+    style.glow_on     = true;
+    style.glow_radius = 0.1f;  // 10 px reach at em=100
+    const avf::ResolvedTextStyle r =
+        avf::resolve_text_style(style, /*em=*/100.0f, /*px_range=*/25.0f, 200, 80);
+    EXPECT_TRUE(r.glow_on);
+    EXPECT_FLOAT_EQ(r.glow_px, 10.0f);
+    // The box grows to hold the bloom on every side (~10 px each side).
+    EXPECT_GE(r.out_width, 220);
+    EXPECT_GE(r.out_height, 100);
+}
+
 TEST(TextLayout, ResolveClampsOutlineToSpreadEdge) {
     avf::TextStyleEm style;
     style.outline_width = 1.0f;  // absurdly thick: would flood the cell

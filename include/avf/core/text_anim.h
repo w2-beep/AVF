@@ -98,9 +98,16 @@ struct AnimInsets {
 // `TextLayout.out_width / out_height` after ink-expansion). Empty curves
 // resolve to identity contributions, so a fully-empty TextAnim returns
 // {0,0,0,0}.
+// `glow_px` (ADR-0039) is the 外发光 blur radius beyond the outline (output px,
+// == ResolvedTextStyle::glow_px) — the bloom's reach past the glyph silhouette,
+// NOT counting the outline itself, which the glyph quad's atlas spread already
+// carries. A per-glyph-animated glyph that flies out must keep its glow without
+// clipping at the texture edge, so this is added to every side on top of the
+// motion reach. 0 (the default) ⇒ no glow ⇒ today's margin, bit-for-bit.
 [[nodiscard]] AnimInsets compute_anim_extents(const TextAnim& anim,
                                               float em_px,
                                               int tight_w, int tight_h,
-                                              const std::vector<TextQuad>& quads);
+                                              const std::vector<TextQuad>& quads,
+                                              float glow_px = 0.0f);
 
 }  // namespace avf

@@ -341,6 +341,29 @@ TEST(TextAnim, ExtentsAccountForRightwardTranslateOverflow) {
     EXPECT_FLOAT_EQ(m.bottom, 0.0f);
 }
 
+TEST(TextAnim, GlowReachAddsToEverySideOnTopOfMotion) {
+    // 外发光 (ADR-0039): the bloom radius is reserved on EVERY side in addition
+    // to the motion reach, so a flown-out animated glyph carries its glow without
+    // clipping. A quad filling the 20×20 tight box, a +0.5 em (24 px) rightward
+    // translate, and a 12 px glow: the right side gets motion + glow, the other
+    // three sides get the 12 px glow alone.
+    avf::TextAnim anim;
+    anim.translate_x = avf::PropertyCurve(
+        {{avf::ClockTime{0}, 0.5f, avf::Interp::Linear}});
+
+    const std::vector<avf::TextQuad> quads = {
+        make_quad(0, /*cx=*/10, /*cy=*/10, /*w=*/20, /*h=*/20),
+    };
+    const avf::AnimInsets m = avf::compute_anim_extents(
+        anim, /*em_px=*/48.0f, /*tight_w=*/20, /*tight_h=*/20, quads,
+        /*glow_px=*/12.0f);
+
+    EXPECT_FLOAT_EQ(m.right,  36.0f);  // 24 motion + 12 glow
+    EXPECT_FLOAT_EQ(m.left,   12.0f);
+    EXPECT_FLOAT_EQ(m.top,    12.0f);
+    EXPECT_FLOAT_EQ(m.bottom, 12.0f);
+}
+
 TEST(TextAnim, ExtentsAreZeroWhenAllChannelsAreEmpty) {
     // Tracer: a fully-empty TextAnim yields zero margins on every side, so the
     // ADR-0036 §8 static-cache fast path is preserved (issue 0038 acceptance).
