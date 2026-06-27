@@ -251,6 +251,15 @@ bool AndroidVideoDecoder::feed_one_input(const BufferPtr& packet) {
         pending_input_indices_.pop_front();
     }
 
+    // Codec input I/O under codec_io_lock_ (NOT input_lock_): mutually exclusive
+    // with AMediaCodec_flush() (handle_flush_start) and stop/delete
+    // (destroy_codec), so the codec cannot reclaim/free `in_buf` between
+    // getInputBuffer() and the memcpy below (was SIGSEGV in __memcpy when
+    // scrubbing/seeking during playback). This lock is never held by the ALooper,
+    // so it cannot deadlock the looper that flush()/stop() must drain.
+    std::lock_guard<std::mutex> io(codec_io_lock_);
+    if (destroying_.load(std::memory_order_acquire) || !codec_) return false;
+
     size_t   in_cap = 0;
     uint8_t* in_buf = AMediaCodec_getInputBuffer(codec_, index, &in_cap);
     if (!in_buf || in_cap == 0) return false;
@@ -436,19 +445,28 @@ void AndroidVideoDecoder::handle_flush_start() {
         std::lock_guard<std::mutex> ol(output_lock_);
         output_q_.clear();
     }
+    // Serialise the flush+start against feed_one_input()'s codec input I/O via
+    // codec_io_lock_: this guarantees no demux thread is mid getInputBuffer/
+    // memcpy into a buffer that AMediaCodec_flush() is about to reclaim (the
+    // SIGSEGV-in-__memcpy race). flushing_input_ (set above) keeps NEW feeds
+    // parked; codec_io_lock_ drains any in-flight one. The lock is never held by
+    // the ALooper, so flush()/start() draining the looper cannot deadlock.
     AVF_INFO(TAG, "handle_flush_start: calling AMediaCodec_flush");
-    AMediaCodec_flush(codec_);
     {
-        std::lock_guard<std::mutex> il(input_lock_);
-        pending_input_indices_.clear();
+        std::lock_guard<std::mutex> io(codec_io_lock_);
+        AMediaCodec_flush(codec_);
+        {
+            std::lock_guard<std::mutex> il(input_lock_);
+            pending_input_indices_.clear();
+        }
+        AVF_INFO(TAG, "handle_flush_start: flush done, calling AMediaCodec_start");
+        const auto rc = AMediaCodec_start(codec_);
+        if (rc != AMEDIA_OK) {
+            AVF_ERROR(TAG, "AMediaCodec_start after flush failed: %d",
+                      static_cast<int>(rc));
+        }
+        AVF_INFO(TAG, "handle_flush_start: start rc=%d, exit", static_cast<int>(rc));
     }
-    AVF_INFO(TAG, "handle_flush_start: flush done, calling AMediaCodec_start");
-    const auto rc = AMediaCodec_start(codec_);
-    if (rc != AMEDIA_OK) {
-        AVF_ERROR(TAG, "AMediaCodec_start after flush failed: %d",
-                  static_cast<int>(rc));
-    }
-    AVF_INFO(TAG, "handle_flush_start: start rc=%d, exit", static_cast<int>(rc));
 
     flushing_input_.store(false, std::memory_order_release);
     // Wake feed_one_input so a packet parked for the duration of the flush can
@@ -555,6 +573,11 @@ void AndroidVideoDecoder::destroy_codec() {
     }
 
     if (codec_) {
+        // codec_io_lock_ so an in-flight feed_one_input() cannot be mid
+        // getInputBuffer/queueInputBuffer on this codec while we stop+delete it
+        // (destroying_ is already set, so the next feed bails). The ALooper never
+        // holds codec_io_lock_, so stop() draining the looper cannot deadlock.
+        std::lock_guard<std::mutex> io(codec_io_lock_);
         if (codec_started_.load()) AMediaCodec_stop(codec_);
         AMediaCodec_delete(codec_);
         codec_ = nullptr;

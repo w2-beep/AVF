@@ -117,6 +117,16 @@ private:
     std::condition_variable input_cv_;
     std::deque<int32_t>     pending_input_indices_;
 
+    // Serialises the codec INPUT I/O section (getInputBuffer/memcpy/
+    // queueInputBuffer in feed_one_input) against AMediaCodec_flush() and the
+    // stop/delete in destroy_codec(). Without it, a flush/teardown could reclaim
+    // an input buffer between getInputBuffer() and the memcpy -> SIGSEGV in
+    // __memcpy. Deliberately SEPARATE from input_lock_: this mutex is NEVER taken
+    // by the ALooper callbacks (on_input_available/on_output_available), so
+    // holding it across AMediaCodec_flush()/stop() (which drain the looper) can
+    // never deadlock the looper.
+    std::mutex              codec_io_lock_;
+
     // Output-event queue: on_output_available() (ALooper) only enqueues here;
     // output_task_ drains it and does all the real work off the looper.
     std::mutex                 output_lock_;
