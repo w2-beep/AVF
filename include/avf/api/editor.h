@@ -231,6 +231,13 @@ struct TextSpec {
 };
 
 struct ClipDescriptor {
+    // Clip Identity (CONTEXT "Clip Identity", ADR-0002 demo): the host-assigned
+    // stable id that names this Clip across edits, so a Timeline Reconcile can
+    // tell "the same Clip was trimmed/moved" from "a different Clip replaced it".
+    // Empty on the legacy add-only path (no reconcile); set by the reconcile
+    // entrypoint. Not part of the rendered result — purely a reuse key.
+    std::string id;
+
     std::string track_id;
     std::string source_uri;
 
@@ -420,6 +427,15 @@ class Editor {
 
     Result<void> add_clip(ClipDescriptor descriptor);
 
+    // Drop the entire authored timeline state — every clip, the declared track
+    // stack, Effect Track spans and Transitions — without touching a prepared
+    // preview graph (sinks, worker, EGL, surface all stay alive). This is the
+    // host's "start a fresh desired timeline" primitive for a Timeline Reconcile
+    // (ADR-0002 demo): clear, re-add the whole desired clip set with stable
+    // Clip Identities, then call reconcile() to apply it in place. A no-op on an
+    // editor that has nothing added yet.
+    Result<void> clear_clips();
+
     // Add a time-ranged effect to an Effect Track (issue 0017 / 0018 /
     // ADR-0010).
     //
@@ -543,6 +559,28 @@ class Editor {
     // paused moves the cursor, so a following play() re-anchors audio to it
     // (same path as a paused seek).
     Result<void> step(int frames);
+
+    // Timeline Reconcile (ADR-0002 demo): apply the CURRENT authored clip set to
+    // an already-prepared editor IN PLACE, keeping the preview surface, worker
+    // threads, EGL context and the playhead — instead of the cold teardown +
+    // recreate a fresh Editor + prepare() costs (surface re-handshake, thread
+    // respawn, a black gap). Usage is declarative: clear_clips(), re-add the
+    // whole desired timeline with stable Clip Identities, then reconcile().
+    //
+    // v1 warm-rebuilds the Compositor + Mixer clip set on the timeline worker
+    // (decoders re-open) and re-anchors audio; reusing unchanged clips' open
+    // decoders (the compute_reconcile_plan diff) is a later optimisation behind
+    // this same entrypoint. After a reconcile the editor is PAUSED, landed on
+    // `playhead` (the host-owned authoritative cursor) clamped to the new
+    // duration. The host's playhead — not the engine's last-presented frame — is
+    // the source of truth: an interactive scrub moves the host cursor ahead of
+    // the last committed frame, so landing on the stale internal cursor would
+    // jump the preview backwards. Pass kClockTimeNone to fall back to the
+    // engine's last-applied position (legacy callers). Returns InvalidState if
+    // not prepared and InvalidArgument if the new timeline is malformed — the
+    // host then falls back to a full rebuild. Requires prepare() first.
+    // Android-only.
+    Result<void> reconcile(ClockTime playhead = ClockTime{kClockTimeNone});
 
     // Duration of the prepared clip (kClockTimeNone until prepared).
     [[nodiscard]] ClockTime duration() const;

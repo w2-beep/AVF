@@ -16,6 +16,7 @@
 #include "avf/core/clip_transform.h"                       // ADR-0034 per-clip model matrix
 #include "avf/core/layout_rect.h"                         // ADR-0024 dst_rect -> viewport + aspect-fit
 #include "avf/core/placed_clip_map.h"                     // ADR-0017 Speed remap + placement
+#include "avf/core/reconcile_plan.h"                       // ADR-0002 in-place reconcile diff
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
 #include "avf/core/project_resolution.h"                  // ADR-0016 Project Resolution
@@ -1799,6 +1800,98 @@ bool Compositor::pumps_active() const noexcept {
     return !impl_->tracks.empty() && impl_->tracks.front().pump != nullptr;
 }
 
+Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
+                                   std::vector<std::string> z_order,
+                                   ClockTime landing) {
+    if (!pumps_active()) {
+        return fail(ErrorCode::NotSupported, "Compositor::reconcile: pumps not active");
+    }
+    if (clips.empty()) {
+        return fail(ErrorCode::NotSupported, "Compositor::reconcile: empty timeline");
+    }
+
+    auto norm = [](const std::string& id) { return normalize_track_id(id); };
+
+    // Bucket the desired clips by normalized track id, sorted by timeline_start
+    // (so the per-track order matches open()/VideoTrack and the Compositor stash).
+    std::unordered_map<std::string, std::vector<TrackClip>> buckets;
+    std::vector<std::string> desired_ids;
+    for (const auto& c : clips) {
+        const std::string id = norm(c.track_id);
+        if (!buckets.count(id)) desired_ids.push_back(id);
+        buckets[id].push_back(c);
+    }
+    for (auto& kv : buckets) {
+        std::sort(kv.second.begin(), kv.second.end(),
+                  [](const TrackClip& a, const TrackClip& b) {
+                      return a.timeline_start < b.timeline_start;
+                  });
+    }
+
+    // v1: the track SET must be identical (no track added or removed). A track
+    // restack (z-order change) is also out of scope for the in-place path.
+    if (desired_ids.size() != impl_->tracks.size()) {
+        return fail(ErrorCode::NotSupported, "Compositor::reconcile: track count changed");
+    }
+    for (const auto& pt : impl_->tracks) {
+        if (!buckets.count(pt.id)) {
+            return fail(ErrorCode::NotSupported, "Compositor::reconcile: track set changed");
+        }
+    }
+
+    // Pass 1 — VALIDATE every track keeps all its current sources BEFORE
+    // touching anything, so an ineligible edit leaves the live preview intact
+    // and the caller can rebuild without a half-applied state. Additive: a NEW
+    // clip MAY be opened (duplicate / split) as long as every existing clip
+    // keeps its decoder; a removal or source-replace still degrades to rebuild.
+    for (const auto& pt : impl_->tracks) {
+        const auto& desired = buckets[pt.id];
+        std::vector<ReconcileClipId> cur, want;
+        cur.reserve(pt.clips.size());
+        for (const auto& c : pt.clips) cur.push_back({c.id, c.source_uri, false});
+        want.reserve(desired.size());
+        for (const auto& c : desired) want.push_back({c.id, c.source_uri, false});
+        const ReconcilePlan plan = compute_reconcile_plan(cur, want);
+        if (!reconcile_plan_keeps_all_current(plan, cur.size())) {
+            return fail(ErrorCode::NotSupported,
+                        "Compositor::reconcile: track '" + pt.id +
+                            "' drops or replaces a live source");
+        }
+    }
+
+    // Pass 2 — APPLY. Re-parameterise each pump in place (decoders kept) and
+    // refresh the Compositor's per-track stash (clips + placement) that the
+    // realtime sample path and the Text Pass read.
+    for (auto& pt : impl_->tracks) {
+        auto desired = buckets[pt.id];   // copy: the pump consumes one, stash keeps one
+        if (auto rc = pt.pump->reconcile(desired, landing); !rc) {
+            AVF_ERROR(TAG,
+                      "[%s] reconcile: pump '%s' failed (%s) — caller must rebuild",
+                      impl_->name.c_str(), pt.id.c_str(),
+                      rc.error().message().c_str());
+            return rc;   // a partial apply: the caller tears down + rebuilds clean
+        }
+        pt.clips = std::move(desired);
+        pt.placed.clear();
+        pt.placed.reserve(pt.clips.size());
+        for (const auto& c : pt.clips) {
+            if (c.still_duration.is_valid() && c.still_duration.nanoseconds() > 0) {
+                pt.placed.emplace_back(PlacedClipMap::freeze(
+                    c.source_in, c.still_duration, c.timeline_start));
+            } else {
+                pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
+                                       c.timeline_start);
+            }
+        }
+        pt.has_last = false;   // hold-last frame was stamped through the old trim
+        pt.synced   = false;
+    }
+    impl_->track_order = std::move(z_order);
+    AVF_INFO(TAG, "[%s] reconcile: in-place reused decoders for %zu track(s)",
+             impl_->name.c_str(), impl_->tracks.size());
+    return ok();
+}
+
 void Compositor::set_frame_ready_callback(std::function<void()> cb) {
     impl_->frame_ready_cb = cb;
     for (auto& t : impl_->tracks) {
@@ -1857,7 +1950,7 @@ void Compositor::pause() {
     }
 }
 
-void Compositor::seek(ClockTime t) {
+void Compositor::seek(ClockTime t, bool interactive) {
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
     AVF_INFO(TAG, "seek(): %.3fs (scrub_center follows)", tn / 1e9);
     if (impl_->scrub_last_seek_ns != INT64_MIN && tn != impl_->scrub_last_seek_ns) {
@@ -1872,8 +1965,14 @@ void Compositor::seek(ClockTime t) {
         pt.pump->set_playhead(t);
         pt.pump->seek(t);
         pt.pump->set_scrub_center(t);
-        // Invalidate hold-last so a stale frame from before the seek can't show.
-        pt.has_last = false;
+        // Committed seek: invalidate hold-last so a stale frame from before the
+        // seek can't show (the worker waits for the exact frame before
+        // presenting, so this never flashes black). Interactive scrub: KEEP
+        // hold-last — a backward drag routinely outruns the decode/scrub cache,
+        // and holding the previous frame for that tick reads as smooth, whereas
+        // dropping to black (no proxy + no hold-last yet) is the user-visible
+        // "scrub back → black → image" flash.
+        if (!interactive) pt.has_last = false;
     }
 }
 
@@ -2087,8 +2186,16 @@ ClockTime Compositor::duration() const noexcept {
     ClockTime d{0};
     bool any = false;
     for (const auto& t : impl_->tracks) {
-        const ClockTime td = t.pump ? t.pump->duration()
-                           : (t.track ? t.track->duration() : kClockTimeNone);
+        // A pump caches its duration asynchronously on its worker thread at
+        // startup (set after the track opens); during that window
+        // pump->duration() is None. Fall back to the track's synchronous,
+        // clip-derived duration so a duration() query issued right after a
+        // (re)build — notably the reconcile landing clamp — sees the real
+        // timeline length instead of momentarily dropping a still-priming
+        // track (which would clamp the playhead onto a shorter track's end,
+        // e.g. a text overlay).
+        ClockTime td = t.pump ? t.pump->duration() : kClockTimeNone;
+        if (!td.is_valid() && t.track) td = t.track->duration();
         if (td.is_valid() && td > d) { d = td; any = true; }
     }
     return any ? d : kClockTimeNone;

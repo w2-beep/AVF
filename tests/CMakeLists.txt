@@ -30,6 +30,7 @@ add_executable(avf_unit_tests
     test_audio_block_math.cc
     test_track_source.cc
     test_timeline_validate.cc
+    test_reconcile_plan.cc
     test_layout_rect.cc
     test_mux_interleave.cc
     test_playback_clock.cc

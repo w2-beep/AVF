@@ -86,6 +86,18 @@ public:
     // playing).
     Result<void> advance_to(ClockTime grid_t);
 
+    // SYNCHRONOUS in-place reconcile on the pump thread (Timeline Reconcile
+    // decoder reuse, ADR-0002 Option B). Re-parameterises the wrapped VideoTrack
+    // with `clips` WITHOUT reopening decoders (precondition: a pure
+    // re-parameterisation of the live set — see VideoTrack::reconcile), then
+    // repositions the ring to `landing` so the next composite shows the right
+    // frame. Posts the work to the pump thread and blocks until it completes,
+    // exactly like prewarm()/advance_to(). Must be called while paused with the
+    // pump's CONSUMER quiesced (the Compositor/editor stops sampling first).
+    // Returns the VideoTrack::reconcile result so the caller can fall back to a
+    // full rebuild when the precondition is violated.
+    Result<void> reconcile(std::vector<TrackClip> clips, ClockTime landing);
+
     // SYNCHRONOUS pre-warm on the pump thread: if the decoder is not already
     // primed for contiguous forward play at `t` (a sparse cache-HIT landing),
     // force-decode keyframe..t plus a lookahead run so a following play()

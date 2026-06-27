@@ -99,6 +99,20 @@ struct VideoTrackPump::Impl {
     // the user pressed play before the idle warm fired. Guarded by cmd_mu.
     bool                    resume_check_pending_ = false;
 
+    // --- synchronous in-place reconcile (Timeline Reconcile, ADR-0002 B) ----
+    // reconcile() posts the desired clip set + landing time here and blocks on
+    // recon_cv_ until the pump thread runs do_reconcile(): re-parameterise the
+    // VideoTrack in place (no decoder reopen), clear + repose the ring at the
+    // landing time. recon_rc_ carries VideoTrack::reconcile's result back so a
+    // precondition violation degrades to a full rebuild. Guarded by cmd_mu.
+    bool                    recon_pending_ = false;
+    std::vector<TrackClip>  recon_clips_;
+    ClockTime               recon_landing_{0};
+    bool                    recon_done_    = false;
+    bool                    recon_ok_      = false;
+    std::string             recon_err_;
+    std::condition_variable recon_cv_;
+
     // --- synchronous pre-warm (prewarm(), called from Editor::play()) -------
     // prewarm() posts a command here and blocks on warm_cmd_cv_ until the pump
     // thread primes the decoder for forward play at warm_cmd_target_ (or no-ops
@@ -367,6 +381,50 @@ struct VideoTrackPump::Impl {
                  name.c_str(), pts_list.c_str());
     }
 
+    // In-place reconcile on the pump thread (ADR-0002 Option B). Re-parameterise
+    // the VideoTrack without reopening decoders, then flush + repose the ring at
+    // `landing` so the consumer's next sample shows the correct frame. The
+    // VideoTrack keeps its active source across this, so the landing get_frame_at
+    // is a cache hit (no cold reopen) when the playhead stays in the same clip.
+    void do_reconcile(std::vector<TrackClip> clips, ClockTime landing) {
+        std::string err;
+        bool        ok_ = true;
+        if (auto rc = track->reconcile(std::move(clips)); !rc) {
+            ok_ = false;
+            err = rc.error().message();
+            AVF_WARN(TAG, "[%s] reconcile failed: %s", name.c_str(), err.c_str());
+        } else {
+            // Drop the pre-reconcile ring (its frames were stamped through the
+            // old trim) and reposition. A reposition starts the forward run
+            // fresh, mirroring do_seek's bookkeeping.
+            {
+                std::lock_guard<std::mutex> lk(ring_mu);
+                ring.clear();
+            }
+            last_adv_floor_ns = INT64_MIN;
+            eos.store(false, std::memory_order_relaxed);
+            duration = track->duration();
+
+            CachedFrame f;
+            if (auto rc2 = track->get_frame_at(landing, f); rc2) {
+                push_frame(f);   // publish the landing frame (fires frame_ready_cb)
+            } else {
+                AVF_WARN(TAG, "[%s] reconcile landing get_frame_at %lldms failed: %s",
+                         name.c_str(),
+                         (long long)(landing.is_valid()
+                                         ? landing.nanoseconds() / 1'000'000 : -1),
+                         rc2.error().message().c_str());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(cmd_mu);
+            recon_ok_   = ok_;
+            recon_err_  = std::move(err);
+            recon_done_ = true;
+        }
+        recon_cv_.notify_all();
+    }
+
     // Synchronous forward advance to a grid time: decode forward sequentially
     // (advance_next — the cheap presentation-order successor, continues the
     // decode without a keyframe re-seek) until the ring holds a frame at/after
@@ -495,17 +553,21 @@ struct VideoTrackPump::Impl {
             bool      do_decode_now  = false;
             bool      do_warm_now    = false;
             bool      do_warm_cmd_now = false;
+            bool      do_recon_now   = false;
             bool      resume_check   = false;
             ClockTime seek_t{0};
             ClockTime adv_t{0};
             ClockTime warm_t{0};
             ClockTime warm_cmd_t{0};
+            ClockTime recon_landing{0};
+            std::vector<TrackClip> recon_clips;
             uint64_t  seek_s = 0;
             {
                 std::unique_lock<std::mutex> lk(cmd_mu);
                 auto cmd_ready = [this] {
-                    return stop_ || seek_pending_ || adv_pending_ ||
-                           warm_cmd_pending_ || (playing_ && decode_wanted());
+                    return stop_ || recon_pending_ || seek_pending_ ||
+                           adv_pending_ || warm_cmd_pending_ ||
+                           (playing_ && decode_wanted());
                 };
                 const int64_t ph = playhead_ns.load(std::memory_order_relaxed);
                 // While paused + idle, if the playhead hasn't been warmed yet,
@@ -521,9 +583,20 @@ struct VideoTrackPump::Impl {
                     }
                 }
                 if (stop_) break;
+                // An in-place reconcile is a structural change applied paused
+                // with the consumer quiesced — it takes precedence over every
+                // other command so it never races a queued seek/advance/warm.
+                if (recon_pending_) {
+                    do_recon_now  = true;
+                    recon_clips   = std::move(recon_clips_);
+                    recon_landing = recon_landing_;
+                    recon_pending_ = false;
+                    recon_clips_.clear();
+                    seek_pending_ = false;          // landing supersedes any seek
+                    warm_done_ns_ = INT64_MIN;      // a reparam unprimes the run
+                } else if (seek_pending_) {
                 // Seek (random reposition) takes precedence over a queued
                 // forward advance, which takes precedence over an idle warm.
-                if (seek_pending_) {
                     do_seek_now   = true;
                     seek_t        = seek_target_;
                     seek_s        = seek_seq_;
@@ -546,6 +619,10 @@ struct VideoTrackPump::Impl {
                     warm_t      = ClockTime{ph};
                     warm_done_ns_ = ph;          // attempt once per playhead
                 }
+            }
+            if (do_recon_now) {
+                do_reconcile(std::move(recon_clips), recon_landing);
+                continue;
             }
             if (do_seek_now) {
                 do_seek(seek_t, seek_s);
@@ -635,7 +712,33 @@ void VideoTrackPump::stop() {
     impl_->ready_cv.notify_all();
     impl_->adv_cv_.notify_all();
     impl_->warm_cmd_cv_.notify_all();
+    impl_->recon_cv_.notify_all();
     impl_->thread.join();
+}
+
+Result<void> VideoTrackPump::reconcile(std::vector<TrackClip> clips,
+                                       ClockTime landing) {
+    {
+        std::lock_guard<std::mutex> lk(impl_->cmd_mu);
+        impl_->recon_pending_ = true;
+        impl_->recon_clips_   = std::move(clips);
+        impl_->recon_landing_ = landing;
+        impl_->recon_done_    = false;
+    }
+    impl_->cmd_cv.notify_all();
+
+    std::unique_lock<std::mutex> lk(impl_->cmd_mu);
+    impl_->recon_cv_.wait(lk, [this] {
+        return impl_->stop_ || impl_->recon_done_;
+    });
+    if (impl_->stop_) {
+        return fail(ErrorCode::Cancelled, "VideoTrackPump: stopped during reconcile");
+    }
+    return impl_->recon_ok_
+               ? ok()
+               : fail(ErrorCode::InvalidState,
+                      impl_->recon_err_.empty() ? "VideoTrackPump: reconcile failed"
+                                                : impl_->recon_err_);
 }
 
 void VideoTrackPump::play() {
@@ -789,7 +892,18 @@ void VideoTrackPump::set_scrub_fill_active(bool active) {
 
 bool VideoTrackPump::open_ok() const noexcept { return impl_->open_ok_; }
 
-ClockTime VideoTrackPump::duration() const noexcept { return impl_->duration; }
+ClockTime VideoTrackPump::duration() const noexcept {
+    // The owned VideoTrack derives its duration synchronously from its placed
+    // clip set, so it is correct the instant the pump is constructed — unlike
+    // the `duration` cache, which the worker thread only writes after open()
+    // (line ~548). A duration() query in the startup window (e.g. the reconcile
+    // landing clamp, right after start_pumps) must not see a None here, or the
+    // Compositor drops this track from its max and clamps the playhead onto a
+    // shorter track's end (a text overlay). Prefer the track; fall back to the
+    // cache only if the track was somehow released.
+    if (impl_->track) return impl_->track->duration();
+    return impl_->duration;
+}
 
 bool VideoTrackPump::reached_eos() const noexcept {
     return impl_->eos.load(std::memory_order_relaxed);

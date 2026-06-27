@@ -164,6 +164,25 @@ public:
     // composition rate. Call once, after open().
     Result<void> start_pumps();
 
+    // In-place Timeline Reconcile (decoder reuse, ADR-0002 Option B). Replaces
+    // the live clip set with `clips` WITHOUT tearing the Compositor down or
+    // reopening any decoder, then reposes the preview at `landing`. Only valid
+    // after start_pumps(). Succeeds ONLY when `clips` is a pure
+    // re-parameterisation of the running set: the SAME tracks, each holding the
+    // SAME Clip Identities (id + source_uri), possibly reordered, with only
+    // trim / timeline_start / Speed / opacity / Layout / effects / text changed.
+    // Any structural change (a track added or removed, a clip added, deleted, or
+    // source-replaced) returns NotSupported so the caller falls back to a full
+    // rebuild — nothing is mutated in that case (validated before applying).
+    //
+    // THREADING: the caller MUST quiesce the consumer first (stop sampling /
+    // join the timeline worker); each per-track re-parameterisation is posted to
+    // its pump thread. The clip set must already be flattened + validated
+    // (Editor::build_timeline_inputs). `z_order` mirrors set_track_order.
+    Result<void> reconcile(std::vector<TrackClip> clips,
+                           std::vector<std::string> z_order,
+                           ClockTime landing);
+
     // Install a callback fired whenever ANY pump publishes a new frame
     // (issue 0026 R2). The Compositor stores it and forwards to every pump
     // it owns; if pumps already exist (post start_pumps) they are wired up
@@ -183,7 +202,12 @@ public:
     void         prewarm(ClockTime t);
     // Reposition every pump to timeline-time t (also sets the playhead). Pair
     // with wait_pumps_ready() when a frame must be shown synchronously.
-    void         seek(ClockTime t);
+    // `interactive` = a drag/scrub tick: keep each track's hold-last frame so a
+    // backward scrub that outruns the decode/scrub cache holds the previous
+    // frame instead of flashing black. A committed (non-interactive) seek clears
+    // hold-last for a clean landing — harmless there since it waits for the
+    // exact frame before presenting.
+    void         seek(ClockTime t, bool interactive = false);
     bool         wait_pumps_ready(int timeout_ms);
     // The consumer's current playhead — drives each pump's decode-ahead bound.
     void         set_playhead(ClockTime t);

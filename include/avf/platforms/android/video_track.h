@@ -46,6 +46,22 @@ public:
     Result<void> open();
     void         close();
 
+    // In-place re-parameterisation for Timeline Reconcile decoder reuse
+    // (ADR-0002 Option B). Replaces the clip set with `clips` WITHOUT reopening
+    // any decoder, on the precondition that `clips` is a pure re-parameterisation
+    // of the current set: the same Clip Identities (same id + source_uri),
+    // possibly reordered, with only trim / timeline_start / Speed / still /
+    // text changed. The currently-active source is kept and re-adopted by id;
+    // the prefetched/warm sources are dropped (re-armed lazily). Each clip's
+    // PlacedClipMap and the Scrub Cache layout are rebuilt.
+    //
+    // THREADING: must run on the pump thread (the only thread that touches this
+    // VideoTrack) — VideoTrackPump::reconcile posts it there, like seek().
+    // Returns an error (leaving the track usable) if the precondition is
+    // violated (e.g. the active clip's source no longer matches), so the caller
+    // can fall back to a full rebuild.
+    Result<void> reconcile(std::vector<TrackClip> clips);
+
     // By-time pull tree, all in TIMELINE time (ADR-0003). See VideoTrackSource for
     // the per-clip semantics; here a gap yields out.black = true at `pts`.
     Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out,

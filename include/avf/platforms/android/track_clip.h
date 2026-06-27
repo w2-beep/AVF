@@ -33,6 +33,11 @@ namespace android {
 // tracks bottom-up in track order ("over" blend) and weights each top-track
 // contribution by this clip's opacity (ADR-0008, issue 0013).
 struct TrackClip {
+    // Clip Identity (CONTEXT "Clip Identity", ADR-0002 demo): the host-assigned
+    // stable id carried from ClipDescriptor so a Timeline Reconcile can match a
+    // desired clip to its already-open source. Empty on the legacy add path.
+    std::string id;
+
     std::string track_id;
     std::string source_uri;
     ClockTime   source_in{0};

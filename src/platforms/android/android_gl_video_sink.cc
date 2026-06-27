@@ -964,6 +964,23 @@ bool AndroidGLVideoSink::draw_chain_(const EffectPass& root, uint32_t input_tex,
     // than stretching. The surface is cleared to black first so the bars are clean.
     auto bind_window_viewport = [&]() {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        // Re-query the LIVE window size every present. surface_w_/surface_h_ were
+        // cached once at EGL surface creation, but the host SurfaceView (and its
+        // EGL window buffer) can resize afterwards — e.g. a tool panel opens or
+        // closes and the preview pane grows/shrinks — WITHOUT recreating the
+        // editor. A stale size here sets the viewport for the old dimensions and,
+        // because GL's origin is bottom-left, strands the picture in the
+        // bottom-left corner of the resized buffer. Querying keeps the viewport
+        // matched to the actual buffer.
+        if (egl_display_ != EGL_NO_DISPLAY && egl_surface_ != EGL_NO_SURFACE) {
+            EGLint live_w = 0, live_h = 0;
+            if (eglQuerySurface(egl_display_, egl_surface_, EGL_WIDTH,  &live_w) &&
+                eglQuerySurface(egl_display_, egl_surface_, EGL_HEIGHT, &live_h) &&
+                live_w > 0 && live_h > 0) {
+                surface_w_ = live_w;
+                surface_h_ = live_h;
+            }
+        }
         // Clear the whole surface first so aspect-fit bars are clean black.
         glViewport(0, 0, surface_w_, surface_h_);
         glClearColor(0.f, 0.f, 0.f, 1.f);

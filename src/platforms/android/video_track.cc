@@ -54,6 +54,9 @@ struct VideoTrack::Impl {
     explicit Impl(std::string n) : name(std::move(n)) {}
 
     struct ClipRt {
+        // Clip Identity (ADR-0002): the host-assigned stable id, carried so a
+        // reconcile() can re-adopt the active source by identity after a reorder.
+        std::string id;
         std::string source_uri;
         ClockTime   source_in{0};
         ClockTime   source_out{kClockTimeNone};
@@ -768,6 +771,7 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
     impl_->clips.reserve(clips.size());
     for (auto& c : clips) {
         Impl::ClipRt rt;
+        rt.id              = std::move(c.id);
         rt.source_uri      = std::move(c.source_uri);
         rt.source_in       = c.source_in;
         rt.source_out      = c.source_out;
@@ -781,6 +785,122 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
               [](const Impl::ClipRt& a, const Impl::ClipRt& b) {
                   return a.timeline_start < b.timeline_start;
               });
+}
+
+Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
+    auto& I = *impl_;
+
+    // Not opened yet: reconcile degenerates to set_clips (no live source to keep).
+    if (!I.opened) {
+        set_clips(std::move(clips));
+        return ok();
+    }
+    if (clips.empty()) {
+        return fail(ErrorCode::InvalidArgument, "VideoTrack::reconcile: no clips");
+    }
+
+    // The identity + source the live active source currently serves. We re-adopt
+    // it by id after the swap; if its source_uri no longer matches, the desired
+    // set is NOT a pure re-parameterisation of THIS track and the caller must
+    // rebuild. (active_src may legitimately be null — a gap/black landing.)
+    const bool        had_active = (I.active_src_ci_ >= 0 && I.active_src &&
+                             I.active_src_ci_ < (int)I.clips.size());
+    const std::string active_id  = had_active ? I.clips[I.active_src_ci_].id : "";
+    const std::string active_uri = had_active ? I.clips[I.active_src_ci_].source_uri : "";
+
+    // Quiesce the background fill sweep (it reads `clips` on its own thread) and
+    // any in-flight prefetch before we mutate the clip set. Drop the prefetched /
+    // warm-retained sources: they are re-armed lazily by the post-reconcile seek;
+    // only the visible active source must survive for seamlessness.
+    I.stop_fill();
+    I.wait_prefetch_();
+    if (I.next_src) { I.next_src->close(); I.next_src.reset(); }
+    I.next_ci = -1;
+    for (auto& pr : I.retired_sources_) {
+        if (pr.second) pr.second->close();
+    }
+    I.retired_sources_.clear();
+
+    // Build the fresh clip set (mirrors set_clips: copy fields, sort by start).
+    std::vector<Impl::ClipRt> next;
+    next.reserve(clips.size());
+    for (auto& c : clips) {
+        Impl::ClipRt rt;
+        rt.id             = c.id;
+        rt.source_uri     = c.source_uri;
+        rt.source_in      = c.source_in;
+        rt.source_out     = c.source_out;
+        rt.timeline_start = c.timeline_start;
+        rt.speed          = c.speed;
+        rt.still_duration = c.still_duration;
+        rt.is_text        = !c.text.content.empty();
+        next.push_back(std::move(rt));
+    }
+    std::sort(next.begin(), next.end(),
+              [](const Impl::ClipRt& a, const Impl::ClipRt& b) {
+                  return a.timeline_start < b.timeline_start;
+              });
+
+    // Re-adopt the active source by identity in the NEW ordering, and resolve
+    // each clip's placement. A non-still clip with an unresolved source_out can
+    // only be resolved for the active clip (the one source still open); the
+    // Editor guarantees multi-clip tracks carry explicit source_outs, so any
+    // other unresolved out is a precondition violation → rebuild.
+    int new_active_ci = -1;
+    for (int i = 0; i < (int)next.size(); ++i) {
+        if (had_active && next[i].id == active_id) new_active_ci = i;
+    }
+    if (had_active) {
+        if (new_active_ci < 0) {
+            I.start_fill();  // restore the sweep before bailing
+            return fail(ErrorCode::InvalidState,
+                        "VideoTrack::reconcile: active clip vanished (not a reparam)");
+        }
+        if (next[new_active_ci].source_uri != active_uri) {
+            I.start_fill();
+            return fail(ErrorCode::InvalidState,
+                        "VideoTrack::reconcile: active clip source changed");
+        }
+        if (!next[new_active_ci].is_still() &&
+            !next[new_active_ci].source_out.is_valid()) {
+            next[new_active_ci].source_out = I.active_src->duration();
+        }
+    }
+    for (auto& c : next) {
+        if (c.is_still()) {
+            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
+                                             c.timeline_start);
+            continue;
+        }
+        if (!c.source_out.is_valid()) {
+            I.start_fill();
+            return fail(ErrorCode::InvalidArgument,
+                        "VideoTrack::reconcile: clip missing source_out");
+        }
+        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed,
+                                 c.timeline_start);
+    }
+
+    // Commit the new clip set, keeping the live active source bound to its new
+    // index. active_ci is left to the post-reconcile seek (the pump issues a
+    // get_frame_at immediately), which re-derives it from the landing time.
+    I.clips          = std::move(next);
+    I.active_src_ci_ = new_active_ci;     // -1 when there was no active source
+    I.active_ci      = -1;                // re-derived by the upcoming seek
+    I.gap_next_ci    = -1;
+
+    // Refresh the Scrub Cache layout for the new placement and discard proxies
+    // that mapped through the old trim, then restart the background sweep.
+    if (I.scrub) {
+        I.push_clip_layout_to_cache();
+        I.scrub->flush();
+    }
+    I.start_fill();
+
+    AVF_INFO(TAG, "[%s] reconcile: %zu clip(s) re-parameterised in place "
+                  "(active_ci=%d, decoders kept)",
+             I.name.c_str(), I.clips.size(), new_active_ci);
+    return ok();
 }
 
 void VideoTrack::set_shared_egl_context(void* display, void* share_context,

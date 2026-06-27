@@ -15,10 +15,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "avf/core/clip_time_map.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/reconcile_plan.h"
 #include "avf/core/reverse_trim_mirror.h"
 #include "avf/core/timeline_validate.h"
 #include "avf/core/logger.h"
@@ -190,6 +192,12 @@ struct Editor::Impl {
     std::condition_variable               tl_cv;
     std::condition_variable               tl_open_cv;
     bool                                  tl_active     = false;
+    // When true, the timeline worker must NOT close tl_comp on exit — the
+    // in-place reconcile (decoder reuse) keeps the Compositor + its pumps alive
+    // across the worker restart. False for every cold/warm teardown (keep_graph),
+    // where the worker closes the Compositor on its own thread (GL-context-safe)
+    // before the orchestrator drops it. Guarded by tl_mu.
+    bool                                  tl_keep_comp  = false;
     bool                                  tl_stop       = false;
     bool                                  tl_has_target = false;
     // ADR-0013: the latest target's present policy — true = proxy-immediate
@@ -306,6 +314,47 @@ struct Editor::Impl {
     Result<void> build_preview_graph();
     void         timeline_loop();
     void         teardown_timeline();
+    // Bring up the timeline workers — Compositor (pull-tree root) + Mixer + the
+    // video and audio worker threads — over an ALREADY-built preview graph
+    // (pipeline / sinks / EGL / surface). Blocks until the Compositor's open
+    // resolves so callers see open errors synchronously. Shared by prepare()
+    // (cold start) and reconcile()'s warm swap (ADR-0002 demo), so both paths
+    // wire the Compositor identically. Leaves the editor PAUSED.
+    Result<void> start_timeline(std::vector<android::TrackClip> track_clips,
+                                std::vector<std::string>        z_order);
+    // Stop + join both worker threads and drop the Compositor + Mixer while
+    // KEEPING the preview graph (pipeline / sinks / EGL / surface) alive. The
+    // teardown core shared by teardown_timeline() (which then also drops the
+    // graph) and reconcile()'s warm swap (which rebuilds on top of it).
+    void         stop_workers_keep_graph();
+
+    // --- in-place Timeline Reconcile (decoder reuse, ADR-0002 Option B) ------
+    // Configure tl_comp over the preview graph (Compositor creation + wiring),
+    // WITHOUT starting the worker threads. Split out of start_timeline so the
+    // in-place reconcile path can keep an already-built Compositor and only
+    // restart the workers over it.
+    void         setup_compositor(const std::vector<android::TrackClip>& track_clips,
+                                  const std::vector<std::string>&        z_order);
+    // Bring up the Mixer + audio worker + timeline worker over the ALREADY-built
+    // tl_comp (created by setup_compositor or kept across an in-place reconcile)
+    // and the preview graph. Blocks until the Compositor's open resolves.
+    Result<void> start_workers(std::vector<android::TrackClip> track_clips);
+    // Stop + join both worker threads and drop the Mixer, but KEEP tl_comp and
+    // its decode pumps ALIVE (decoders stay open). The quiescing half of the
+    // in-place reconcile: the consumer (timeline worker) and audio worker are
+    // stopped so the per-pump re-parameterisation has no reader racing it.
+    void         stop_workers_keep_compositor();
+    // True iff `desired` keeps the in-place reconcile eligible: the track set is
+    // unchanged and every existing clip per track keeps its decoder (trim / move /
+    // speed / reorder), while a NEW clip may be appended (duplicate / split). The
+    // gate for the in-place reconcile. Pure (delegates the per-track decision to
+    // core::reconcile_plan_keeps_all_current).
+    static bool  inplace_eligible(const std::vector<android::TrackClip>& current,
+                                  const std::vector<android::TrackClip>& desired);
+    // The clip set currently LIVE in tl_comp/tl_mixer (what reconcile() diffs the
+    // desired set against). Set on every successful prepare()/reconcile().
+    std::vector<android::TrackClip> live_clips_;
+
     // Current audio master playback position in source-ns, or -1 if the audio
     // device has not produced a timestamp anchor yet. Lock-free / any thread.
     int64_t      master_now_ns() const;
@@ -431,6 +480,17 @@ Result<void> Editor::add_clip(ClipDescriptor c) {
     // Clips accumulate on a single video track; prepare() sorts them by
     // timeline_start, validates non-overlap, and builds the Track (issue 0012).
     impl_->clips.push_back(std::move(c));
+    return ok();
+}
+
+Result<void> Editor::clear_clips() {
+    // Drop the whole authored timeline so the host can re-specify the desired
+    // state for a Timeline Reconcile (ADR-0002 demo). Touches only authored
+    // descriptors — a prepared preview graph keeps running until reconcile().
+    impl_->clips.clear();
+    impl_->tracks.clear();
+    impl_->effect_spans.clear();
+    impl_->transitions.clear();
     return ok();
 }
 
@@ -638,28 +698,44 @@ Result<void> Editor::Impl::build_preview_graph() {
 }
 
 void Editor::Impl::timeline_loop() {
-    auto open_rc = tl_comp->open();
-    {
-        std::lock_guard<std::mutex> lk(tl_mu);
-        tl_open_ok   = static_cast<bool>(open_rc);
-        tl_open_done = true;
-    }
-    tl_open_cv.notify_all();
+    // Relaunched over a kept Compositor after an in-place reconcile: the decoders
+    // (pumps) are already open + re-parameterised, so skip open()/start_pumps()
+    // (re-opening live tracks would fail / double-open) and just publish the open
+    // handshake so start_workers() unblocks. The EGL context is made current
+    // lazily inside sample_composite(), so this new worker thread needs no GL
+    // setup here.
+    const bool reuse_comp = tl_comp->pumps_active();
+    if (reuse_comp) {
+        {
+            std::lock_guard<std::mutex> lk(tl_mu);
+            tl_open_ok   = true;
+            tl_open_done = true;
+        }
+        tl_open_cv.notify_all();
+    } else {
+        auto open_rc = tl_comp->open();
+        {
+            std::lock_guard<std::mutex> lk(tl_mu);
+            tl_open_ok   = static_cast<bool>(open_rc);
+            tl_open_done = true;
+        }
+        tl_open_cv.notify_all();
 
-    if (!open_rc) {
-        AVF_ERROR(TAG, "timeline: Compositor open failed: %s",
-                  open_rc.error().message().c_str());
-        tl_comp->close();
-        return;
-    }
+        if (!open_rc) {
+            AVF_ERROR(TAG, "timeline: Compositor open failed: %s",
+                      open_rc.error().message().c_str());
+            tl_comp->close();
+            return;
+        }
 
-    // 将打开的Tracks转换为每个track的解码提前泵。
-    // 从此以后，工作线程永远不会在这个线程上解码——它按固定合成率按timeline-time采样每个泵的ready-ring，并复合。
-    if (auto rc = tl_comp->start_pumps(); !rc) {
-        AVF_ERROR(TAG, "timeline: start_pumps failed: %s",
-                  rc.error().message().c_str());
-        tl_comp->close();
-        return;
+        // 将打开的Tracks转换为每个track的解码提前泵。
+        // 从此以后，工作线程永远不会在这个线程上解码——它按固定合成率按timeline-time采样每个泵的ready-ring，并复合。
+        if (auto rc = tl_comp->start_pumps(); !rc) {
+            AVF_ERROR(TAG, "timeline: start_pumps failed: %s",
+                      rc.error().message().c_str());
+            tl_comp->close();
+            return;
+        }
     }
 
     // 呈现一个复合的CachedFrame（texture或黑色），精确地触发一次第一帧回调。
@@ -757,7 +833,7 @@ void Editor::Impl::timeline_loop() {
         if (do_seek) {
             // 将目标时间量化到绝对合成网格。
             const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
-            tl_comp->seek(ClockTime(g));
+            tl_comp->seek(ClockTime(g), seek_interactive);
             // 如果 seek 是交互式的，则不等待泵准备好。
             if (!seek_interactive) {
                 // 等待足够长的时间，以便一个向后精确解码（关键帧seek + 向前解码，通常300-500ms）能够到达，
@@ -919,7 +995,16 @@ void Editor::Impl::timeline_loop() {
             }
         }
     }
-    tl_comp->close();
+    // Close the Compositor on the worker thread (its EGL context owns the
+    // textures) UNLESS an in-place reconcile asked to keep it alive across the
+    // worker restart. For keep_graph/teardown the flag is false, so the worker
+    // still closes GL-safely here before the orchestrator drops tl_comp.
+    bool keep_comp;
+    {
+        std::lock_guard<std::mutex> lk(tl_mu);
+        keep_comp = tl_keep_comp;
+    }
+    if (!keep_comp) tl_comp->close();
 }
 
 /**
@@ -1183,31 +1268,23 @@ bool Editor::Impl::pace_until(ClockTime pts) {
     }
 }
 
-void Editor::Impl::teardown_timeline() {
-    // Stop the audio mix worker before tearing down the Mixer it pulls.
+void Editor::Impl::stop_workers_keep_graph() {
+    // This is a teardown: the worker MUST close tl_comp on its own thread (GL
+    // context-safe) before we drop it below, so clear any in-place keep flag.
     {
-        std::lock_guard<std::mutex> lk(audio_mu);
-        audio_stop    = true;
-        audio_running = false;
+        std::lock_guard<std::mutex> lk(tl_mu);
+        tl_keep_comp = false;
     }
-    audio_cv.notify_all();
-    if (audio_thread.joinable()) audio_thread.join();
-    tl_mixer.reset();
+    // Quiesce both workers + drop the Mixer (keeps the decode pumps alive)...
+    stop_workers_keep_compositor();
+    // ...then also drop the Compositor (and its pumps): the cold half, used by
+    // teardown_timeline and reconcile()'s warm rebuild. Worker is already gone so
+    // no present can race the destruction (its context owns the texture).
+    tl_comp.reset();
+}
 
-    if (tl_active) {
-        {
-            std::lock_guard<std::mutex> lk(tl_mu);
-            tl_stop    = true;
-            tl_playing = false;
-        }
-        tl_cv.notify_all();
-        if (tl_thread.joinable()) tl_thread.join();
-        // Worker gone: drop any pending present BEFORE destroying the source
-        // (its context owns the texture).
-        if (vsink) vsink->clear_scrub();
-        tl_comp.reset();
-        tl_active = false;
-    }
+void Editor::Impl::teardown_timeline() {
+    stop_workers_keep_graph();
     if (pipeline) {
         (void)pipeline->change_state(State::Null);
         pipeline->bus_object()->disable_watcher();
@@ -1216,6 +1293,7 @@ void Editor::Impl::teardown_timeline() {
     vsink = nullptr;
     asink = nullptr;
     prepared_tl = false;
+    live_clips_.clear();
     tl_first_presented = false;
     tl_last_applied = ClockTime{kClockTimeNone};
     pace_wall_base_ns = -1;
@@ -1261,6 +1339,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
     out_clips.reserve(clips.size());
     for (const auto& c : clips) {
         android::TrackClip tc;
+        tc.id             = c.id;            // Clip Identity (ADR-0002 demo)
         tc.track_id       = c.track_id;
         tc.source_uri     = c.source_uri;
         tc.source_in      = c.source_in.is_valid()      ? c.source_in      : ClockTime(0);
@@ -1401,6 +1480,142 @@ Result<void> Editor::Impl::build_timeline_inputs(
     return ok();
 }
 
+void Editor::Impl::setup_compositor(
+    const std::vector<android::TrackClip>& track_clips,
+    const std::vector<std::string>&        z_order) {
+    // Compositor (pull-tree root) over the tracks, sharing the sink's GL context.
+    tl_comp = std::make_unique<android::Compositor>("timeline-comp");
+    tl_comp->set_clips(track_clips);          // copy; the Mixer needs them too
+    tl_comp->set_track_order(z_order);        // explicit z-order (issue 0016)
+    tl_comp->set_project_resolution(proj_w_, proj_h_);  // ADR-0016
+    if (!default_font_bytes_.empty()) {                 // ADR-0036
+        tl_comp->set_default_font_bytes(default_font_bytes_);
+    }
+    if (!effect_spans.empty()) {                        // issue 0017
+        tl_comp->set_effect_spans(build_effect_spans());
+    }
+    if (!transitions.empty()) {                         // ADR-0029
+        tl_comp->set_transitions(build_transitions());
+    }
+    tl_comp->set_shared_egl_context(vsink->egl_display(), vsink->egl_context(),
+                                    vsink->egl_config());
+    Impl* impl = this;
+    tl_comp->set_frame_ready_callback([impl] {
+        std::lock_guard<std::mutex> lk(impl->tl_mu);
+        impl->tl_repaint_request = true;
+        impl->tl_cv.notify_all();
+    });
+}
+
+Result<void> Editor::Impl::start_workers(
+    std::vector<android::TrackClip> track_clips) {
+    tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
+    tl_mixer->set_clips(std::move(track_clips));
+    if (auto rc = tl_mixer->open(); !rc) return rc;
+
+    {
+        std::lock_guard<std::mutex> lk(audio_mu);
+        audio_stop       = false;
+        audio_running    = false;
+        audio_dirty      = false;
+        audio_prime      = false;
+        audio_seek_gen   = 0;
+        audio_primed_gen = 0;
+    }
+    audio_thread = std::thread([impl = this] { impl->audio_loop(); });
+    {
+        std::lock_guard<std::mutex> lk(tl_mu);
+        tl_stop            = false;
+        tl_has_target      = false;
+        tl_repaint_request = false;
+        tl_open_done       = false;
+        tl_open_ok         = false;
+        tl_first_presented = false;
+        tl_playing         = false;
+        pace_wall_base_ns  = -1;
+        pace_pts_base_ns   = -1;
+        tl_active          = true;
+        tl_keep_comp       = false;  // this worker closes tl_comp on exit by default
+    }
+    tl_thread = std::thread([impl = this] { impl->timeline_loop(); });
+
+    // Block until open() resolves so callers see open errors synchronously.
+    std::unique_lock<std::mutex> lk(tl_mu);
+    tl_open_cv.wait(lk, [&] { return tl_open_done; });
+    const bool ok_open = tl_open_ok;
+    lk.unlock();
+    if (!ok_open) return fail(ErrorCode::IoFailed, "timeline source open failed");
+    return ok();
+}
+
+Result<void> Editor::Impl::start_timeline(
+    std::vector<android::TrackClip> track_clips,
+    std::vector<std::string>        z_order) {
+    setup_compositor(track_clips, z_order);
+    return start_workers(std::move(track_clips));
+}
+
+void Editor::Impl::stop_workers_keep_compositor() {
+    // Stop the audio mix worker before tearing down the Mixer it pulls.
+    {
+        std::lock_guard<std::mutex> lk(audio_mu);
+        audio_stop    = true;
+        audio_running = false;
+    }
+    audio_cv.notify_all();
+    if (audio_thread.joinable()) audio_thread.join();
+    tl_mixer.reset();
+
+    // Stop + join the timeline (consumer) worker, but KEEP tl_comp and its decode
+    // pumps running — the pumps own their own threads and survive a worker
+    // restart. With the consumer quiesced, an in-place reconcile can mutate each
+    // pump's clip set with no sample_composite() reader racing it.
+    if (tl_active) {
+        {
+            std::lock_guard<std::mutex> lk(tl_mu);
+            tl_stop    = true;
+            tl_playing = false;
+        }
+        tl_cv.notify_all();
+        if (tl_thread.joinable()) tl_thread.join();
+        if (vsink) vsink->clear_scrub();
+        tl_active = false;
+    }
+}
+
+bool Editor::Impl::inplace_eligible(
+    const std::vector<android::TrackClip>& current,
+    const std::vector<android::TrackClip>& desired) {
+    if (current.empty() || desired.empty()) return false;
+
+    auto bucket = [](const std::vector<android::TrackClip>& clips) {
+        std::unordered_map<std::string, std::vector<const android::TrackClip*>> b;
+        for (const auto& c : clips) {
+            b[normalize_track_id(c.track_id)].push_back(&c);
+        }
+        return b;
+    };
+    auto cur = bucket(current);
+    auto des = bucket(desired);
+    if (cur.size() != des.size()) return false;   // a track added / removed
+
+    for (auto& kv : cur) {
+        auto it = des.find(kv.first);
+        if (it == des.end()) return false;        // track set changed
+        std::vector<ReconcileClipId> c, d;
+        c.reserve(kv.second.size());
+        for (const auto* p : kv.second) c.push_back({p->id, p->source_uri, false});
+        d.reserve(it->second.size());
+        for (const auto* p : it->second) d.push_back({p->id, p->source_uri, false});
+        const ReconcilePlan plan = compute_reconcile_plan(c, d);
+        // Additive: every existing clip must keep its decoder (so the on-screen
+        // clip never reopens), but a NEW clip MAY be opened — duplicate / split.
+        // A removal or source-replace still degrades to the warm rebuild.
+        if (!reconcile_plan_keeps_all_current(plan, c.size())) return false;
+    }
+    return true;
+}
+
 Result<void> Editor::prepare() {
     if (impl_->prepared_tl) return ok();  // idempotent
     if (impl_->clips.empty()) {
@@ -1429,90 +1644,15 @@ Result<void> Editor::prepare() {
         return fail(ErrorCode::InvalidState, "prepare: sink EGL not ready");
     }
 
-    // Compositor (pull-tree root) over the track, sharing the sink's GL context.
+    // Bring up the Compositor + Mixer + workers over the lean graph (shared with
+    // reconcile()'s warm swap so both wire the timeline identically).
     impl_->tl_uri = first->source_uri;
-    impl_->tl_comp = std::make_unique<android::Compositor>("timeline-comp");
-    impl_->tl_comp->set_clips(track_clips);  // copy; the Mixer needs them too
-    impl_->tl_comp->set_track_order(z_order);  // explicit z-order (issue 0016)
-    impl_->tl_comp->set_project_resolution(impl_->proj_w_, impl_->proj_h_);  // ADR-0016
-    if (!impl_->default_font_bytes_.empty()) {                              // ADR-0036
-        impl_->tl_comp->set_default_font_bytes(impl_->default_font_bytes_);
-    }
-
-    // 全局效果Track跨度（issue 0017）：对于这个切片，每个跨度都是全局范围，所以它们直接平铺到Compositor的复合传递中。
-    if (!impl_->effect_spans.empty()) {
-        auto spans = impl_->build_effect_spans();
-        const size_t n = spans.size();
-        impl_->tl_comp->set_effect_spans(std::move(spans));
-        AVF_INFO(TAG, "prepare: %zu global effect span(s)", n);
-    }
-
-    // Boundary Transitions (ADR-0029): blended by the Compositor at composite
-    // time. Validated above in build_timeline_inputs.
-    if (!impl_->transitions.empty()) {
-        auto txns = impl_->build_transitions();
-        const size_t n = txns.size();
-        impl_->tl_comp->set_transitions(std::move(txns));
-        AVF_INFO(TAG, "prepare: %zu transition(s)", n);
-    }
-    impl_->tl_comp->set_shared_egl_context(impl_->vsink->egl_display(),
-                                           impl_->vsink->egl_context(),
-                                           impl_->vsink->egl_config());
-
-
-    // 设置帧准备好回调，以便时间线工作线程在每个泵发布新帧时重新呈现。
-    {
-        Impl* impl = impl_.get();
-        impl_->tl_comp->set_frame_ready_callback([impl] {
-            std::lock_guard<std::mutex> lk(impl->tl_mu);
-            impl->tl_repaint_request = true;
-            impl->tl_cv.notify_all();
-        });
-    }
-
-    impl_->tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
-    impl_->tl_mixer->set_clips(std::move(track_clips));
-    if (auto rc = impl_->tl_mixer->open(); !rc) {
+    impl_->live_clips_ = track_clips;   // the live set reconcile() diffs against
+    if (auto rc = impl_->start_timeline(std::move(track_clips), std::move(z_order));
+        !rc) {
         impl_->teardown_timeline();
+        impl_->live_clips_.clear();
         return rc;
-    }
-    {
-        std::lock_guard<std::mutex> lk(impl_->audio_mu);
-        impl_->audio_stop        = false;
-        impl_->audio_running     = false;
-        impl_->audio_dirty       = false;
-        impl_->audio_prime       = false;
-        impl_->audio_seek_gen    = 0;
-        impl_->audio_primed_gen  = 0;
-    }
-    impl_->audio_thread =
-        std::thread([impl = impl_.get()] { impl->audio_loop(); });
-    {
-        std::lock_guard<std::mutex> lk(impl_->tl_mu);
-        impl_->tl_stop             = false;
-        impl_->tl_has_target       = false;
-        impl_->tl_repaint_request  = false;
-        impl_->tl_open_done        = false;
-        impl_->tl_open_ok          = false;
-        impl_->tl_first_presented  = false;
-        impl_->tl_playing          = false;
-        impl_->pace_wall_base_ns   = -1;
-        impl_->pace_pts_base_ns    = -1;
-        impl_->tl_active           = true;
-    }
-    // 启动时间线工作线程。
-    impl_->tl_thread = std::thread([impl = impl_.get()] { impl->timeline_loop(); });
-
-    // Block until open() resolves so callers see open errors synchronously.
-    {
-        std::unique_lock<std::mutex> lk(impl_->tl_mu);
-        impl_->tl_open_cv.wait(lk, [&] { return impl_->tl_open_done; });
-        const bool ok_open = impl_->tl_open_ok;
-        lk.unlock();
-        if (!ok_open) {
-            impl_->teardown_timeline();
-            return fail(ErrorCode::IoFailed, "prepare: source open failed");
-        }
     }
 
     impl_->prepared_tl = true;
@@ -1737,6 +1877,115 @@ Result<void> Editor::step(int frames) {
     return ok();
 }
 
+Result<void> Editor::reconcile(ClockTime host_playhead) {
+    if (!impl_->prepared_tl) {
+        return fail(ErrorCode::InvalidState, "reconcile before prepare");
+    }
+    // Empty timeline (G1) — keeping the editor alive on a black screen is a
+    // later slice; for v1 a reconcile to nothing is rejected so the host falls
+    // back to a full rebuild (which already tolerates an empty project).
+    if (impl_->clips.empty()) {
+        return fail(ErrorCode::InvalidState, "reconcile with empty timeline");
+    }
+
+    // Flatten + validate the NEW desired timeline BEFORE disturbing the running
+    // one, so a malformed edit leaves the live preview untouched and the host
+    // can fall back to a rebuild.
+    std::vector<android::TrackClip> track_clips;
+    std::vector<std::string>        z_order;
+    if (auto rc = impl_->build_timeline_inputs(track_clips, z_order); !rc) {
+        return rc;
+    }
+
+    // Structural edits apply paused (E1): land the running editor paused first so
+    // the swap never races a playing pump / audio stream.
+    bool was_playing = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->tl_mu);
+        was_playing = impl_->tl_playing;
+    }
+    if (was_playing) (void)pause();
+
+    // Preserve the playhead across the swap (F1): the absolute timeline-time,
+    // clamped to the new duration below. The host's cursor is authoritative —
+    // an interactive scrub advances it past the last presented frame, so trust
+    // it over the engine's stale tl_last_applied (landing on the latter jumps
+    // the preview backwards onto whatever clip last decoded). Fall back to the
+    // last-applied position only when the host did not supply one.
+    const ClockTime playhead =
+        host_playhead.is_valid() ? host_playhead : impl_->tl_last_applied;
+
+    // ---- Decoder-reuse fast path (ADR-0002 Option B) -----------------------
+    // When the desired timeline is a pure re-parameterisation of the live set
+    // (trim / move / Speed / params only — no clip added, removed, or
+    // source-replaced), re-parameterise the LIVE pumps in place: video reuses
+    // its open decoders (seamless), audio re-stages (re-anchored; seamless audio
+    // is a later slice, ADR-0002 v1). Any failure degrades to the warm rebuild.
+    bool did_inplace = false;
+    if (impl_->tl_comp && impl_->tl_active && impl_->tl_comp->pumps_active() &&
+        Impl::inplace_eligible(impl_->live_clips_, track_clips)) {
+        // Quiesce the consumer + audio worker but KEEP the Compositor + its
+        // decode pumps alive, then re-parameterise each pump in place. The keep
+        // flag tells the timeline worker NOT to close tl_comp when it exits.
+        {
+            std::lock_guard<std::mutex> lk(impl_->tl_mu);
+            impl_->tl_keep_comp = true;
+        }
+        impl_->stop_workers_keep_compositor();
+        auto rc = impl_->tl_comp->reconcile(track_clips, z_order, playhead);
+        if (rc) {
+            // Re-stage audio + restart the consumer worker OVER the same (now
+            // re-parameterised) Compositor — no decoder reopen for video.
+            rc = impl_->start_workers(track_clips);
+        }
+        if (rc) {
+            did_inplace = true;
+        } else {
+            // In-place commit failed (mixer open / pump reposition): drop the
+            // Compositor so the warm rebuild below starts from a clean slate.
+            AVF_WARN(TAG, "reconcile: in-place path failed (%s); falling back to "
+                          "warm rebuild", rc.error().message().c_str());
+            {
+                std::lock_guard<std::mutex> lk(impl_->tl_mu);
+                impl_->tl_keep_comp = false;
+            }
+            impl_->tl_comp.reset();
+            impl_->tl_active = false;
+        }
+    }
+
+    if (!did_inplace) {
+        // ---- Warm rebuild (ADR-0002 Option A) ------------------------------
+        // Drop the Compositor + Mixer + workers but KEEP the preview graph
+        // (sinks / EGL / surface / pipeline), then rebuild over it. No surface
+        // re-handshake, no GL context churn — unlike a cold teardown + prepare.
+        impl_->stop_workers_keep_graph();
+        if (auto rc = impl_->start_timeline(track_clips, z_order); !rc) {
+            // The warm rebuild failed mid-flight: tear the whole timeline down so
+            // the host's rebuild fallback starts from a clean slate.
+            impl_->teardown_timeline();
+            return rc;
+        }
+    }
+    impl_->tl_uri      = impl_->clips.front().source_uri;
+    impl_->live_clips_ = track_clips;   // the new live set (both paths)
+
+    // Land paused on the clamped prior playhead (F1). Committed seek so it primes
+    // the audio ring at the playhead, matching prepare()'s first-frame landing.
+    int64_t p = playhead.is_valid() ? playhead.nanoseconds() : 0;
+    const ClockTime dur = impl_->tl_comp ? impl_->tl_comp->duration()
+                                         : ClockTime{kClockTimeNone};
+    if (dur.is_valid() && p > dur.nanoseconds()) p = dur.nanoseconds();
+    if (p < 0) p = 0;
+    (void)seek(ClockTime(p), /*interactive=*/false);
+
+    AVF_INFO(TAG, "reconcile: %s %zu clip(s), landed paused at %lldms",
+             did_inplace ? "in-place reused decoders for"
+                         : "warm-rebuilt",
+             impl_->clips.size(), (long long)(p / 1'000'000));
+    return ok();
+}
+
 Result<void> Editor::set_project_fps(int fps) {
     if (fps < 1)   fps = 1;
     if (fps > 240) fps = 240;
@@ -1943,6 +2192,9 @@ Result<void> Editor::pause() {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<void> Editor::step(int) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::reconcile(ClockTime) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }

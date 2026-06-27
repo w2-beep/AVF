@@ -466,6 +466,36 @@ is the master clock; each composite samples every track for the frame covering
 the current timeline-time. Drops/repeats per-track frames to hold the rate;
 never stalls the master clock.
 
+**Timeline Reconcile (时间线热更新)**:
+Applying an edit to an already-prepared Editor by updating its live clip set
+**in place** — diffing the host's desired Timeline against the running graph and
+reusing every unchanged clip's open source — instead of tearing the Editor down
+and building a new one (a **Rebuild**, the cold fallback). A clip is reused (its
+VideoTrackSource/AudioTrackSource and decoder kept) iff its **Clip Identity** —
+the host-assigned stable clip id, plus an unchanged `source_uri` and Reverse
+rendition — is unchanged; every other field change (trim, move, Speed, gain,
+opacity, Clip Effects, Layout, Keyframes) is a cheap re-parameterisation of the
+kept source. A Reconcile also **adds** clips in place (duplicate / split): every
+existing clip keeps its decoder — notably the one on screen — and only the new
+clip opens a decoder, lazily, when first played, so an append never reopens the
+visible clip and never flashes. The reconcile is applied on the one timeline
+worker that owns the pumps (never concurrently with sampling), at a single
+committed point per edit (discrete action or gesture release), so the picture
+never flashes black. A Rebuild stays the fallback for changes a Reconcile can't
+yet absorb (a clip removed, a source replaced, or the track set changed). See
+ADR-0002 (demo).
+_Avoid_: 热创建 alone (the口语 term — say Timeline Reconcile), rebuild (reserve
+for the cold teardown path), refresh, hot reload.
+
+**Clip Identity**:
+The stable, host-assigned id that names one Clip across edits, so a Timeline
+Reconcile can tell "the same Clip was trimmed/moved" from "a different Clip
+replaced it". Survives trim / move / Speed / split (the left half keeps the
+original id; the right half is a new id). Distinct from `source_uri`: two Clips
+can share a source (e.g. after a split) yet have different identities and their
+own sources. _Avoid_: clip key, content key (a `source_uri`+trim hash is NOT the
+identity — trim changes it every drag, which would defeat reuse).
+
 **Export**:
 Non-real-time rendering of the timeline to an encoded file. The VIDEO side is
 deterministic and lockstep: no real-time clock, no dropped frames, walking the
