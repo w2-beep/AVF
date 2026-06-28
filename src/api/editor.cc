@@ -19,9 +19,12 @@
 #include <utility>
 
 #include "avf/core/clip_time_map.h"
+#include "avf/core/glyph_atlas.h"
 #include "avf/core/placed_clip_map.h"
 #include "avf/core/reconcile_plan.h"
 #include "avf/core/reverse_trim_mirror.h"
+#include "avf/core/text_layout.h"
+#include "avf/core/text_shape.h"
 #include "avf/core/timeline_validate.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
@@ -2088,6 +2091,64 @@ Result<void> Editor::set_default_font(std::vector<unsigned char> bytes) {
     return ok();
 }
 
+Result<Editor::TextMeasure> Editor::measure_text(const TextSpec& spec,
+                                                 int canvas_w,
+                                                 int canvas_h) const {
+    if (impl_->default_font_bytes_.empty()) {
+        return fail_as<TextMeasure>(ErrorCode::InvalidState,
+                                    "measure_text: no default font");
+    }
+    if (spec.content.empty() || canvas_w <= 0 || canvas_h <= 0) {
+        return fail_as<TextMeasure>(ErrorCode::InvalidArgument,
+                                    "measure_text: empty/!canvas");
+    }
+    // Build a transient face + atlas (CPU/MSDF, no GL): measure_text is user-
+    // driven (add/select/edit a Text Clip), not a hot path. A copy of the font
+    // bytes is required because FontFace takes ownership.
+    auto face = FontFace::from_bytes(impl_->default_font_bytes_);
+    if (!face) {
+        return fail_as<TextMeasure>(ErrorCode::InvalidState,
+                                    "measure_text: bad font bytes");
+    }
+    // Same generation size / pad as the Text Pass atlas so px_range — and thus
+    // the resolved ink insets — match the rendered texture exactly.
+    GlyphAtlas atlas(*face, 48, 6);
+
+    TextBlockOpts opts;
+    opts.align = spec.align == TextSpec::Align::Center ? TextAlign::Center
+               : spec.align == TextSpec::Align::Right  ? TextAlign::Right
+                                                       : TextAlign::Left;
+    opts.letter_spacing_em = spec.letter_spacing;
+    opts.line_spacing      = spec.line_spacing;
+    opts.wrap_width_px = spec.wrap_width > 0.0f
+                             ? spec.wrap_width * static_cast<float>(canvas_w)
+                             : 0.0f;
+
+    const bool glow_active = spec.glow.enabled && spec.glow.radius > 0.0f &&
+                             spec.glow.intensity > 0.0f &&
+                             (spec.glow.rgba & 0xFFu) > 0u;
+    TextStyleEm em_style;
+    em_style.outline_width     = spec.outline.width;
+    em_style.shadow_on         = spec.shadow.enabled;
+    em_style.shadow_dx         = spec.shadow.dx;
+    em_style.shadow_dy         = spec.shadow.dy;
+    em_style.shadow_softness   = spec.shadow.softness;
+    em_style.background_on      = spec.background.enabled;
+    em_style.background_pad     = spec.background.padding;
+    em_style.background_radius  = spec.background.radius;
+    em_style.glow_on           = glow_active;
+    em_style.glow_radius       = spec.glow.radius;
+
+    const float display_px = spec.size * static_cast<float>(canvas_h);
+    const TextBoxPx box = measure_text_block(*face, atlas, spec.content,
+                                             display_px, opts, em_style);
+    if (box.width <= 0 || box.height <= 0) {
+        return fail_as<TextMeasure>(ErrorCode::InvalidArgument,
+                                    "measure_text: empty layout");
+    }
+    return TextMeasure{box.width, box.height};
+}
+
 ClockTime Editor::duration() const {
     if (!impl_->prepared_tl) return ClockTime{kClockTimeNone};
     return impl_->tl_comp ? impl_->tl_comp->duration() : ClockTime{kClockTimeNone};
@@ -2267,6 +2328,10 @@ Result<void> Editor::reconcile(ClockTime) {
 Result<void> Editor::set_clip_transform(const std::string&, float, float, float,
                                         float) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<Editor::TextMeasure> Editor::measure_text(const TextSpec&, int, int) const {
+    return fail_as<Editor::TextMeasure>(
+        ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }
 ClockTime Editor::position() const { return ClockTime{kClockTimeNone}; }

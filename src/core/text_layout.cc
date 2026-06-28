@@ -354,4 +354,20 @@ TextLayout expand_to_ink_bounds(const TextLayout& tight, const InkInsets& ins) {
     return out;
 }
 
+TextBoxPx measure_text_block(const FontFace& face, GlyphAtlas& atlas,
+                             std::string_view utf8, float display_px,
+                             const TextBlockOpts& opts,
+                             const TextStyleEm& style) {
+    if (utf8.empty() || display_px <= 0.0f) return {};
+    const TextLayout tight = layout_text_block(face, atlas, utf8, display_px, opts);
+    if (tight.quads.empty() || tight.out_width <= 0 || tight.out_height <= 0) {
+        return {};
+    }
+    // Mirror TextPass::render's STATIC path: the output texture is the tight
+    // block grown to ink bounds (resolve_text_style.out_*); no TextAnim margin.
+    const ResolvedTextStyle rs = resolve_text_style(
+        style, display_px, tight.px_range, tight.out_width, tight.out_height);
+    return {rs.out_width, rs.out_height};
+}
+
 }  // namespace avf

@@ -165,4 +165,20 @@ inline constexpr float kMaxOutlineT = 0.5f;
 ResolvedTextStyle resolve_text_style(const TextStyleEm& style, float em,
                                      float px_range, int tight_w, int tight_h);
 
+// The ink-expanded Text Pass OUTPUT texture size in px (ADR-0003 demo Phase 2).
+// Identical to what TextPass::render produces for STATIC text (no TextAnim):
+// lay the block out tight, then resolve the style and grow to ink bounds. This
+// is the source rectangle the Compositor aspect-fits into a Text Clip's dst_rect
+// (clip_model_matrix's src_w×src_h), so the host needs it to size the canvas
+// selection box to hug the rendered text exactly. Returns {0,0} for empty /
+// whitespace-only input or a non-positive size. Pure core, host-testable.
+struct TextBoxPx {
+    int width  = 0;
+    int height = 0;
+};
+TextBoxPx measure_text_block(const FontFace& face, GlyphAtlas& atlas,
+                             std::string_view utf8, float display_px,
+                             const TextBlockOpts& opts,
+                             const TextStyleEm& style);
+
 }  // namespace avf

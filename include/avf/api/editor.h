@@ -508,6 +508,22 @@ class Editor {
     // if the timeline contains Text Clips; without it Text Clips render nothing.
     Result<void> set_default_font(std::vector<unsigned char> bytes);
 
+    // The ink-expanded pixel size of a Text Clip's rendered picture (ADR-0003
+    // demo Phase 2): exactly the Text Pass OUTPUT texture a STATIC `spec` would
+    // produce on a `canvas_w`×`canvas_h` canvas — i.e. the source rectangle the
+    // Compositor aspect-fits into the clip's dst_rect. The host uses it to size
+    // the canvas selection box so it hugs the rendered text (like source pixel
+    // dimensions do for a video clip). Pure CPU (no GL); needs a font registered
+    // via set_default_font(). Returns InvalidState without a font, InvalidArgument
+    // for empty content / non-positive canvas.
+    struct TextMeasure {
+        int width  = 0;
+        int height = 0;
+    };
+    [[nodiscard]] Result<TextMeasure> measure_text(const TextSpec& spec,
+                                                   int canvas_w,
+                                                   int canvas_h) const;
+
     // --- Timeline preview (ADR-0004 go-forward API) ------------------------
     // prepare() opens the (first) clip for random access WITHOUT starting
     // playback. It builds the lean preview graph — a standalone audio push

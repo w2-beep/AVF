@@ -406,3 +406,48 @@ TEST(TextLayout, ExpandToInkBoundsGrowsBoxAndShiftsQuads) {
     // Atlas refs untouched.
     EXPECT_EQ(exp.quads[0].atlas_x, tight.quads[0].atlas_x);
 }
+
+TEST(TextLayout, MeasureEmptyContentIsZero) {
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/6);
+    const avf::TextBoxPx box =
+        avf::measure_text_block(face, atlas, "", /*display_px=*/96.0f, {}, {});
+    EXPECT_EQ(box.width, 0);
+    EXPECT_EQ(box.height, 0);
+}
+
+TEST(TextLayout, MeasureMatchesTightLayoutWithoutStyle) {
+    // The selection box (ADR-0003 demo Phase 2) is sized from measure_text_block.
+    // With no style the ink insets are zero, so the measured box is exactly the
+    // tight block — the same source rectangle the Compositor aspect-fits into the
+    // Text Clip's dst_rect.
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/6);
+    const avf::TextLayout tight =
+        avf::layout_text_block(face, atlas, "Hello", /*display_px=*/96.0f, {});
+    ASSERT_GT(tight.out_width, 0);
+
+    avf::GlyphAtlas atlas2(face, /*px_em=*/48, /*pad=*/6);
+    const avf::TextBoxPx box = avf::measure_text_block(
+        face, atlas2, "Hello", /*display_px=*/96.0f, {}, {});
+    EXPECT_EQ(box.width, tight.out_width);
+    EXPECT_EQ(box.height, tight.out_height);
+}
+
+TEST(TextLayout, MeasureGrowsWithOutline) {
+    // An outline expands the rendered picture to its ink bounds, so the measured
+    // box (and thus the canvas selection box) must grow with it.
+    avf::FontFace   face = load_test_face();
+    avf::GlyphAtlas atlas(face, /*px_em=*/48, /*pad=*/6);
+    const avf::TextBoxPx plain =
+        avf::measure_text_block(face, atlas, "Hello", /*display_px=*/96.0f, {}, {});
+
+    avf::GlyphAtlas atlas2(face, /*px_em=*/48, /*pad=*/6);
+    avf::TextStyleEm style;
+    style.outline_width = 0.06f;  // a visible stroke
+    const avf::TextBoxPx outlined = avf::measure_text_block(
+        face, atlas2, "Hello", /*display_px=*/96.0f, {}, style);
+
+    EXPECT_GT(outlined.width, plain.width);
+    EXPECT_GT(outlined.height, plain.height);
+}
