@@ -1441,6 +1441,30 @@ void Compositor::set_frame_duration(ClockTime frame_dur) noexcept {
         frame_dur.is_valid() && frame_dur.nanoseconds() > 0 ? frame_dur.nanoseconds() : 0;
 }
 
+bool Compositor::set_clip_transform(const std::string& id, float scale,
+                                    float translate_x, float translate_y,
+                                    float rotation_deg) noexcept {
+    bool found = false;
+    for (auto& pt : impl_->tracks) {
+        for (auto& c : pt.clips) {
+            if (c.id != id) continue;
+            c.scale        = scale;
+            c.translate_x  = translate_x;
+            c.translate_y  = translate_y;
+            c.rotation_deg = rotation_deg;
+            // Phase 1 transform is STATIC: drop any curve so the scalars win
+            // (eval_channel uses the curve iff non-empty). Keyframe animation
+            // is a separate future feature and never co-exists here.
+            c.scale_curve       = PropertyCurve{};
+            c.translate_x_curve = PropertyCurve{};
+            c.translate_y_curve = PropertyCurve{};
+            c.rotation_curve    = PropertyCurve{};
+            found = true;
+        }
+    }
+    return found;
+}
+
 void Compositor::set_effect_spans(std::vector<EffectSpan> spans) {
     impl_->effect_spans = std::move(spans);
 }

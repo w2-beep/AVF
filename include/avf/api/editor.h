@@ -582,6 +582,22 @@ class Editor {
     // Android-only.
     Result<void> reconcile(ClockTime playhead = ClockTime{kClockTimeNone});
 
+    // Live-set one clip's static Layout transform by Clip Identity, WITHOUT a
+    // reconcile or rebuild (ADR-0003 demo: canvas direct manipulation). The
+    // timeline worker re-parameterises the matching live clip's static
+    // scale/translate/rotation (dropping any transform curve so the scalars are
+    // authoritative) and re-composites: a repaint when paused, naturally every
+    // tick when playing — so dragging the clip on the canvas tracks the finger
+    // with no decoder touch. The host streams this per gesture-move and only
+    // commits the final value into its own immutable timeline on gesture end
+    // (no rebuild — the value is already live). `scale` is the multiplier about
+    // the fitted-box centre, `translate_x/y` canvas-normalised fractions (right/
+    // down +), `rotation_deg` clockwise. Returns InvalidState if not prepared,
+    // NotFound if no live clip carries `id`. Requires prepare(). Android-only.
+    Result<void> set_clip_transform(const std::string& id, float scale,
+                                    float translate_x, float translate_y,
+                                    float rotation_deg);
+
     // Duration of the prepared clip (kClockTimeNone until prepared).
     [[nodiscard]] ClockTime duration() const;
 

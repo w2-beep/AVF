@@ -209,6 +209,18 @@ struct Editor::Impl {
     // proxy → exact convergence). Guarded by tl_mu, set by the frame-ready
     // callback installed on the Compositor in build_preview_graph.
     bool                                  tl_repaint_request = false;
+    // ADR-0003 demo: pending live Layout-transform writes (canvas direct
+    // manipulation). set_clip_transform() enqueues here under tl_mu; the
+    // timeline worker drains them at loop top and applies each to the LIVE
+    // Compositor clip set (Compositor::set_clip_transform), then re-composites
+    // — so a transform tracks the finger with no reconcile/rebuild. Guarded by
+    // tl_mu.
+    struct PendingClipXf {
+        std::string id;
+        float scale = 1.0f, translate_x = 0.0f, translate_y = 0.0f,
+              rotation_deg = 0.0f;
+    };
+    std::vector<PendingClipXf>            tl_pending_xf;
     bool                                  tl_open_done  = false;
     bool                                  tl_open_ok    = false;
     bool                                  tl_first_presented = false;
@@ -790,14 +802,19 @@ void Editor::Impl::timeline_loop() {
         bool      repaint_only = false;  // R2: re-present at tick_pts_ns
         int       step_dir = 0;   // -1 / 0 / +1 — consume one step per loop
         ClockTime target;
+        std::vector<PendingClipXf> apply_xf;  // ADR-0003: live transform writes
         {
             std::unique_lock<std::mutex> lk(tl_mu);
             tl_cv.wait(lk, [this] {
                 return tl_stop || tl_has_target || tl_playing
                     || tl_step_pending != 0 || tl_repaint_request
-                    || tl_pause_pending;
+                    || tl_pause_pending || !tl_pending_xf.empty();
             });
             if (tl_stop) break;
+            // Drain pending live transform writes (ADR-0003): applied below on
+            // THIS worker thread, so there is no race with sample_composite
+            // reading the same clip set.
+            if (!tl_pending_xf.empty()) apply_xf.swap(tl_pending_xf);
             if (tl_has_target) {
                 target            = tl_target;    // 合并最新的目标时间
                 seek_interactive  = tl_target_interactive;
@@ -817,6 +834,18 @@ void Editor::Impl::timeline_loop() {
                 tl_repaint_request = false;       // 播放中,清掉无关的 repaint
                 playing            = tl_playing;  // false here is the pause edge
                 tl_pause_pending   = false;       // consumed: worker commits below
+            }
+        }
+
+        // Apply any live Layout-transform writes to the running clip set before
+        // we (re)composite (ADR-0003 demo). Same thread as sample_composite, so
+        // no lock needed around the Compositor mutation. A repaint was already
+        // requested by set_clip_transform when paused; when playing the next
+        // tick simply reads the new scalars.
+        if (!apply_xf.empty() && tl_comp) {
+            for (const auto& x : apply_xf) {
+                tl_comp->set_clip_transform(x.id, x.scale, x.translate_x,
+                                            x.translate_y, x.rotation_deg);
             }
         }
 
@@ -1986,6 +2015,40 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
     return ok();
 }
 
+Result<void> Editor::set_clip_transform(const std::string& id, float scale,
+                                        float translate_x, float translate_y,
+                                        float rotation_deg) {
+    if (!impl_->prepared_tl) {
+        return fail(ErrorCode::InvalidState, "set_clip_transform before prepare");
+    }
+    if (id.empty()) {
+        return fail(ErrorCode::InvalidArgument, "set_clip_transform: empty id");
+    }
+    // Keep the live set (used by the rebuild/reconcile path) in sync so a later
+    // structural edit doesn't snap the transform back to its pre-drag value.
+    bool known = false;
+    for (auto& c : impl_->live_clips_) {
+        if (c.id != id) continue;
+        c.scale = scale; c.translate_x = translate_x;
+        c.translate_y = translate_y; c.rotation_deg = rotation_deg;
+        c.scale_curve = PropertyCurve{}; c.translate_x_curve = PropertyCurve{};
+        c.translate_y_curve = PropertyCurve{}; c.rotation_curve = PropertyCurve{};
+        known = true;
+    }
+    if (!known) {
+        return fail(ErrorCode::NotFound, "set_clip_transform: no live clip id");
+    }
+    // Enqueue for the worker to apply to the running Compositor + re-composite.
+    {
+        std::lock_guard<std::mutex> lk(impl_->tl_mu);
+        impl_->tl_pending_xf.push_back(
+            Impl::PendingClipXf{id, scale, translate_x, translate_y, rotation_deg});
+        impl_->tl_repaint_request = true;  // wake + redraw when paused
+    }
+    impl_->tl_cv.notify_one();
+    return ok();
+}
+
 Result<void> Editor::set_project_fps(int fps) {
     if (fps < 1)   fps = 1;
     if (fps > 240) fps = 240;
@@ -2199,6 +2262,10 @@ Result<void> Editor::step(int) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<void> Editor::reconcile(ClockTime) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_clip_transform(const std::string&, float, float, float,
+                                        float) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }

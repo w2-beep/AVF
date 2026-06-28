@@ -106,6 +106,18 @@ public:
     // paused landing (ADR-0016). 0/invalid = no quantisation.
     void set_frame_duration(ClockTime frame_dur) noexcept;
 
+    // Live re-parameterise one clip's static Layout transform by Clip Identity
+    // (ADR-0003 demo: canvas direct manipulation). Finds the clip in the LIVE
+    // set and overwrites its static scale/translate/rotation, dropping any
+    // transform curve so the scalars are authoritative (render_plan_synth's
+    // eval_channel). No decoder touch, no rebuild — the next composite (a
+    // repaint when paused, every tick when playing) picks it up. Returns false
+    // if no live clip carries `id`. MUST run on the timeline worker thread (the
+    // same thread as sample_composite), never the UI thread.
+    bool set_clip_transform(const std::string& id, float scale,
+                            float translate_x, float translate_y,
+                            float rotation_deg) noexcept;
+
     // Global Effect Track spans (issue 0017). Applied after compositing all
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.
