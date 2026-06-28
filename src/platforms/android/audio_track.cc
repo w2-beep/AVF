@@ -28,6 +28,7 @@ struct AudioTrack::Impl {
     explicit Impl(std::string n) : name(std::move(n)) {}
 
     struct ClipRt {
+        std::string id;          // Clip Identity (ADR-0002): re-adopt active src by id
         std::string source_uri;
         ClockTime   source_in{0};
         ClockTime   source_out{kClockTimeNone};
@@ -319,6 +320,7 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
     impl_->clips.reserve(clips.size());
     for (auto& c : clips) {
         Impl::ClipRt rt;
+        rt.id              = std::move(c.id);
         rt.source_uri      = std::move(c.source_uri);
         rt.source_in       = c.source_in;
         rt.source_out      = c.source_out;
@@ -334,6 +336,109 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
               [](const Impl::ClipRt& a, const Impl::ClipRt& b) {
                   return a.timeline_start < b.timeline_start;
               });
+}
+
+Result<void> AudioTrack::reconcile(std::vector<TrackClip> clips) {
+    auto& I = *impl_;
+
+    // Not opened yet: degenerate to set_clips (no live source to keep).
+    if (!I.active_src && I.active_src_ci < 0 && I.clips.empty()) {
+        set_clips(std::move(clips));
+        return ok();
+    }
+    if (clips.empty()) {
+        return fail(ErrorCode::InvalidArgument, "AudioTrack::reconcile: no clips");
+    }
+
+    // Identity + source the live active source currently serves; re-adopt it by
+    // id after the swap. active_src may legitimately be null (a gap landing).
+    const bool        had_active = (I.active_src_ci >= 0 && I.active_src &&
+                             I.active_src_ci < (int)I.clips.size());
+    const std::string active_id  = had_active ? I.clips[I.active_src_ci].id : "";
+    const std::string active_uri = had_active ? I.clips[I.active_src_ci].source_uri : "";
+
+    // Drop the prefetched neighbour: it is re-armed lazily by the post-reconcile
+    // get_block_at; only the visible active source must survive for seamlessness.
+    if (I.next_src) { I.next_src.reset(); }
+    I.next_ci = -1;
+
+    // Build the fresh clip set (mirrors set_clips: copy fields, sort by start).
+    std::vector<Impl::ClipRt> next;
+    next.reserve(clips.size());
+    for (auto& c : clips) {
+        Impl::ClipRt rt;
+        rt.id             = c.id;
+        rt.source_uri     = c.source_uri;
+        rt.source_in      = c.source_in;
+        rt.source_out     = c.source_out;
+        rt.timeline_start = c.timeline_start;
+        rt.gain           = c.gain;
+        rt.gain_curve     = c.gain_curve;
+        rt.speed          = c.speed;
+        rt.pitch_follow   = c.pitch_follow;
+        rt.still_duration = c.still_duration;
+        next.push_back(std::move(rt));
+    }
+    std::sort(next.begin(), next.end(),
+              [](const Impl::ClipRt& a, const Impl::ClipRt& b) {
+                  return a.timeline_start < b.timeline_start;
+              });
+
+    // Re-adopt the active source by identity in the NEW ordering, and resolve
+    // each clip's placement (mirror open()).
+    int new_active_ci = -1;
+    for (int i = 0; i < (int)next.size(); ++i) {
+        if (had_active && next[i].id == active_id) new_active_ci = i;
+    }
+    if (had_active && new_active_ci < 0) {
+        // Active audio clip deleted (ripple-delete under the playhead). Mirror
+        // VideoTrack::reconcile: drop only this source and let the post-reconcile
+        // get_block_at re-activate the clip now at the landing playhead. Every
+        // other decoder stays in-place; audio re-anchors on the landing seek
+        // anyway, so the brief re-decode is the same one a normal seek incurs.
+        AVF_INFO(TAG, "[%s] reconcile: active clip deleted; dropping source, "
+                      "landing seek will re-activate", I.name.c_str());
+        I.active_src.reset();
+        I.active_src_ci = -1;
+        // new_active_ci stays -1: committed below as "no active source".
+    } else if (had_active) {
+        if (next[new_active_ci].source_uri != active_uri) {
+            return fail(ErrorCode::InvalidState,
+                        "AudioTrack::reconcile: active clip source changed");
+        }
+        if (!next[new_active_ci].is_still() &&
+            !next[new_active_ci].source_out.is_valid()) {
+            next[new_active_ci].source_out = I.active_src->duration();
+        }
+    }
+    for (auto& c : next) {
+        if (c.is_still()) {
+            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
+                                             c.timeline_start);
+            continue;
+        }
+        if (!c.source_out.is_valid()) {
+            return fail(ErrorCode::InvalidArgument,
+                        "AudioTrack::reconcile: clip missing source_out");
+        }
+        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed,
+                                 c.timeline_start);
+    }
+
+    // Commit the new clip set, keeping the live active source bound to its new
+    // index. active_ci is left to the post-reconcile get_block_at, which
+    // re-derives it from the landing time; the stretch session is discontinuous
+    // across the swap so reset it (the landing re-primes via prime_stretch).
+    I.clips          = std::move(next);
+    I.active_src_ci  = new_active_ci;   // -1 when there was no active source
+    I.active_ci      = -1;             // re-derived by the upcoming get_block_at
+    I.pending_flush_ci = -1;
+    I.stretch.reset();
+
+    AVF_INFO(TAG, "[%s] reconcile: %zu clip(s) re-parameterised in place "
+                  "(active_ci=%d, decoders kept)",
+             I.name.c_str(), I.clips.size(), new_active_ci);
+    return ok();
 }
 
 Result<void> AudioTrack::open() {

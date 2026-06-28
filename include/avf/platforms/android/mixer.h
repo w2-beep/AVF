@@ -51,6 +51,14 @@ public:
     // timeline_start. Empty track_id == implicit "track-0".
     void set_clips(std::vector<TrackClip> clips);
 
+    // In-place Timeline Reconcile (ADR-0002 Option B): re-parameterise the live
+    // tracks WITHOUT reopening audio decoders — the audio mirror of
+    // Compositor::reconcile. Each AudioTrack re-adopts its active source by Clip
+    // Identity; only an added clip opens a decoder (lazily). `landing` is the
+    // post-edit timeline position the next get_block_at re-anchors to. Fails
+    // (caller rebuilds) if the track set changed or a track can't reparam.
+    Result<void> reconcile(std::vector<TrackClip> clips, ClockTime landing);
+
     Result<void> open();
     void         close();
 

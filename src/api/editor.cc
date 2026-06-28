@@ -260,13 +260,6 @@ struct Editor::Impl {
     // drift is observable from logcat. Touched only by the timeline worker.
     int64_t                               avsync_log_last_mono_ns = 0;
 
-    // [DEBUG-stutter] transient: per-frame content trace for the first frames
-    // after a play/resume, to catch a content freeze (f.pts repeats while tick
-    // advances) or catch-up jump (f.pts skips >1 frame). Reset on resume.
-    int                                   dbg_resume_n_ = 0;
-    int64_t                               dbg_resume_last_wall_ns_ = -1;
-    int64_t                               dbg_resume_last_pts_ns_ = INT64_MIN;
-
     bool                                  tl_audio_dirty = false;
 
     // Count of frames decoded but skipped (not presented) because they fell too
@@ -888,9 +881,6 @@ void Editor::Impl::timeline_loop() {
         if (!pumps_playing) {
             tl_comp->play();
             pumps_playing = true;
-            dbg_resume_n_ = 30;  // [DEBUG-stutter] trace first 30 frames after resume
-            dbg_resume_last_wall_ns_ = -1;
-            dbg_resume_last_pts_ns_ = INT64_MIN;
             if (tick_pts_ns < 0) {
                 tick_pts_ns = snap_grid(
                     tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0);
@@ -941,37 +931,26 @@ void Editor::Impl::timeline_loop() {
             tl_comp->pause();
             pumps_playing = false;
             { std::lock_guard<std::mutex> lk(tl_mu); tl_playing = false; }
+            // Pause audio too, mirroring Editor::pause(). EOS sets tl_playing=false
+            // here, so the host's onEos→pause() early-returns and would otherwise
+            // leave the asink in PLAYING with audio_running=true. A subsequent
+            // paused-seek then primes PCM into a live sink and it audibly plays
+            // ("scrub back after end still has sound"). Bring the sink to PAUSED so
+            // its callback emits silence and prime only pre-stages for the next play.
+            if (pipeline) (void)pipeline->change_state(State::Paused);
+            if (asink && asink->audio_clock()) asink->audio_clock()->reset_anchor();
+            {
+                std::lock_guard<std::mutex> lk(audio_mu);
+                audio_running = false;
+                audio_prime   = false;
+                audio_cv.notify_all();
+            }
             auto cb = eos_cb;
             if (cb) post_to_notify([cb]() { cb(); });
             continue;
         }
 
         present_frame(f);
-
-        if (dbg_resume_n_ > 0) {
-            --dbg_resume_n_;
-            const int64_t v_ms = f.pts.is_valid() ? f.pts.nanoseconds() / 1'000'000 : -1;
-            const int64_t v_ns = f.pts.is_valid() ? f.pts.nanoseconds() : INT64_MIN;
-            const int64_t v_delta_ms =
-                (v_ns != INT64_MIN && dbg_resume_last_pts_ns_ != INT64_MIN)
-                    ? (v_ns - dbg_resume_last_pts_ns_) / 1'000'000
-                    : -1;
-            const int64_t a_ns = master_now_ns();
-            const int64_t wall_ns = monotonic_now_ns();
-            const int64_t wall_delta_ms =
-                dbg_resume_last_wall_ns_ >= 0
-                    ? (wall_ns - dbg_resume_last_wall_ns_) / 1'000'000
-                    : -1;
-            AVF_INFO(TAG,
-                     "[DEBUG-stutter] resume frame: tick=%lldms content_pts=%lldms "
-                     "d_pts=%lldms A=%lldms wall_dt=%lldms dropped=%d",
-                     (long long)(tick_pts_ns / 1'000'000), (long long)v_ms,
-                     (long long)v_delta_ms,
-                     a_ns >= 0 ? (long long)(a_ns / 1'000'000) : -1,
-                     (long long)wall_delta_ms, adv.dropped ? 1 : 0);
-            dbg_resume_last_wall_ns_ = wall_ns;
-            dbg_resume_last_pts_ns_ = v_ns;
-        }
 
         // A/V-sync probe (logcat only): the just-presented VIDEO frame pts vs the
         // AUDIO master clock, throttled to ~250ms. Video paces to audio so the
@@ -1275,11 +1254,13 @@ void Editor::Impl::stop_workers_keep_graph() {
         std::lock_guard<std::mutex> lk(tl_mu);
         tl_keep_comp = false;
     }
-    // Quiesce both workers + drop the Mixer (keeps the decode pumps alive)...
+    // Quiesce both workers (the decode pumps stay alive)...
     stop_workers_keep_compositor();
-    // ...then also drop the Compositor (and its pumps): the cold half, used by
-    // teardown_timeline and reconcile()'s warm rebuild. Worker is already gone so
-    // no present can race the destruction (its context owns the texture).
+    // ...then drop the Mixer (its audio decoders) AND the Compositor (its pumps):
+    // the cold half, used by teardown_timeline and reconcile()'s warm rebuild.
+    // Worker is already gone so no present can race the destruction (its context
+    // owns the texture).
+    tl_mixer.reset();
     tl_comp.reset();
 }
 
@@ -1509,9 +1490,13 @@ void Editor::Impl::setup_compositor(
 
 Result<void> Editor::Impl::start_workers(
     std::vector<android::TrackClip> track_clips) {
-    tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
-    tl_mixer->set_clips(std::move(track_clips));
-    if (auto rc = tl_mixer->open(); !rc) return rc;
+    // Reuse a kept Mixer across an in-place reconcile (its audio decoders stay
+    // open — Mixer::reconcile already re-parameterised it). Otherwise build one.
+    if (!tl_mixer) {
+        tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
+        tl_mixer->set_clips(std::move(track_clips));
+        if (auto rc = tl_mixer->open(); !rc) return rc;
+    }
 
     {
         std::lock_guard<std::mutex> lk(audio_mu);
@@ -1556,7 +1541,10 @@ Result<void> Editor::Impl::start_timeline(
 }
 
 void Editor::Impl::stop_workers_keep_compositor() {
-    // Stop the audio mix worker before tearing down the Mixer it pulls.
+    // Stop the audio mix worker, but KEEP tl_mixer (and its open audio decoders)
+    // alive — the in-place reconcile re-parameterises it via Mixer::reconcile,
+    // mirroring how tl_comp is kept. stop_workers_keep_graph drops it for the
+    // cold/warm teardown. With the worker joined no reader races the reparam.
     {
         std::lock_guard<std::mutex> lk(audio_mu);
         audio_stop    = true;
@@ -1564,7 +1552,6 @@ void Editor::Impl::stop_workers_keep_compositor() {
     }
     audio_cv.notify_all();
     if (audio_thread.joinable()) audio_thread.join();
-    tl_mixer.reset();
 
     // Stop + join the timeline (consumer) worker, but KEEP tl_comp and its decode
     // pumps running — the pumps own their own threads and survive a worker
@@ -1608,10 +1595,14 @@ bool Editor::Impl::inplace_eligible(
         d.reserve(it->second.size());
         for (const auto* p : it->second) d.push_back({p->id, p->source_uri, false});
         const ReconcilePlan plan = compute_reconcile_plan(c, d);
-        // Additive: every existing clip must keep its decoder (so the on-screen
-        // clip never reopens), but a NEW clip MAY be opened — duplicate / split.
-        // A removal or source-replace still degrades to the warm rebuild.
-        if (!reconcile_plan_keeps_all_current(plan, c.size())) return false;
+        // In-place covers two shapes: ADDITIVE (keep every existing clip, a NEW
+        // clip may open — duplicate / split) and DELETE/reparam (open nothing,
+        // a clip may close — trim / move / delete). An edit that both opens and
+        // closes (source-replace, or delete+add at once) degrades to rebuild.
+        if (!reconcile_plan_keeps_all_current(plan, c.size()) &&
+            !reconcile_plan_is_reparam_or_delete(plan)) {
+            return false;
+        }
     }
     return true;
 }
@@ -1933,9 +1924,15 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
         }
         impl_->stop_workers_keep_compositor();
         auto rc = impl_->tl_comp->reconcile(track_clips, z_order, playhead);
+        if (rc && impl_->tl_mixer) {
+            // Audio mirror: re-parameterise the kept Mixer in place too — audio
+            // decoders stay open (no avformat re-open → no audible gap). Failure
+            // degrades to the warm rebuild like the video side.
+            rc = impl_->tl_mixer->reconcile(track_clips, playhead);
+        }
         if (rc) {
-            // Re-stage audio + restart the consumer worker OVER the same (now
-            // re-parameterised) Compositor — no decoder reopen for video.
+            // Restart the consumer + audio workers OVER the same (now
+            // re-parameterised) Compositor + Mixer — no decoder reopen.
             rc = impl_->start_workers(track_clips);
         }
         if (rc) {
@@ -1949,6 +1946,7 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
                 std::lock_guard<std::mutex> lk(impl_->tl_mu);
                 impl_->tl_keep_comp = false;
             }
+            impl_->tl_mixer.reset();
             impl_->tl_comp.reset();
             impl_->tl_active = false;
         }

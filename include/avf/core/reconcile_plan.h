@@ -79,4 +79,15 @@ struct ReconcilePlan {
 [[nodiscard]] bool reconcile_plan_keeps_all_current(
     const ReconcilePlan& plan, std::size_t current_size) noexcept;
 
+// True iff `plan` opens NOTHING (every desired clip is a Reuse) — closes ARE
+// allowed. The gate for the DELETE in-place reconcile: a clip is dropped (its
+// source closed) and the rest keep their decoders, or it is a plain trim/reorder
+// (no close either). Complements reconcile_plan_keeps_all_current (the additive
+// gate): an edit that BOTH closes and opens — a source-replace, or a delete and
+// an add in one commit — satisfies neither and degrades to the warm rebuild.
+// Deleting the on-screen clip is caught downstream by VideoTrack::reconcile
+// (active clip vanished) which fails the in-place apply → fallback.
+[[nodiscard]] bool reconcile_plan_is_reparam_or_delete(
+    const ReconcilePlan& plan) noexcept;
+
 }  // namespace avf

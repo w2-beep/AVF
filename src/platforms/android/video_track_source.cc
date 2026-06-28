@@ -13,6 +13,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -67,6 +68,51 @@ uniform samplerExternalOES u_tex;
 void main() { frag = texture(u_tex, v_uv); }
 )";
 
+// --- Deferred GL texture reaper (lease-owned texture lifetime) --------------
+//
+// Per EGL share group (keyed by the shared root EGLContext) queue of texture
+// ids whose last TextureLease has dropped. Enqueue is lock-only and callable
+// from any thread; drain runs glDeleteTextures and MUST be called with a
+// context in that group current. See video_track_source.h for the rationale.
+class GlTextureReaper {
+public:
+    static GlTextureReaper& instance() {
+        static GlTextureReaper r;
+        return r;
+    }
+    void enqueue(void* share_ctx, uint32_t tex) noexcept {
+        if (!share_ctx || !tex) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        groups_[share_ctx].push_back(tex);
+    }
+    void drain(void* share_ctx) noexcept {
+        if (!share_ctx) return;
+        std::vector<uint32_t> dead;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = groups_.find(share_ctx);
+            if (it == groups_.end() || it->second.empty()) return;
+            dead.swap(it->second);
+        }
+        for (uint32_t tex : dead) glDeleteTextures(1, &tex);
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<void*, std::vector<uint32_t>> groups_;
+};
+
+}  // namespace
+
+void gl_reaper_enqueue(void* share_ctx, uint32_t tex) noexcept {
+    GlTextureReaper::instance().enqueue(share_ctx, tex);
+}
+void gl_reaper_drain(void* share_ctx) noexcept {
+    GlTextureReaper::instance().drain(share_ctx);
+}
+
+namespace {
+
 class GlFrameCache {
     struct Entry {
         std::shared_ptr<TextureLease> lease;
@@ -81,6 +127,10 @@ public:
         width_  = width;
         height_ = height;
         budget_ = budget ? budget : kDefaultCacheBudget;
+        // Share-group key for the deferred texture reaper: every texture this
+        // cache owns is freed via this group so it survives the cache's own
+        // teardown (drained by any live cache/Compositor sharing the group).
+        share_ctx_ = share_context;
 
         // Headless ES3 context sharing the display sink's context (issue 0023),
         // so the 2D textures blitted here are visible to the sink/Compositor.
@@ -265,10 +315,9 @@ public:
         auto it = retired_.begin();
         while (it != retired_.end()) {
             if (!it->lease || it->lease.use_count() <= 1) {
-                if (it->lease && it->lease->tex) {
-                    const uint32_t tex = it->lease->tex;
-                    glDeleteTextures(1, &tex);
-                }
+                // Drop the entry; ~TextureLease enqueues its texture to the
+                // reaper, which a GL thread in the share group frees. No direct
+                // glDeleteTextures here — the lease owns the lifetime.
                 it = retired_.erase(it);
             } else {
                 ++it;
@@ -279,11 +328,13 @@ public:
     void retire_or_delete(Entry e) {
         if (!e.lease || !e.lease->tex) return;
         if (e.lease.use_count() <= 1) {
-            const uint32_t tex = e.lease->tex;
-            glDeleteTextures(1, &tex);
-        } else {
-            retired_.push_back(std::move(e));
+            // Sole owner: drop now; ~TextureLease enqueues the id to the reaper.
+            return;
         }
+        // Still referenced downstream (pump ring / hold-last / sink): keep the
+        // entry so lease_for() can still resolve it; freed by cleanup_retired
+        // once the external reference drops.
+        retired_.push_back(std::move(e));
     }
 
     // 查找小于等于 target_ns 的最后一帧
@@ -356,46 +407,19 @@ public:
     void teardown() {
         if (!ctx_.ready()) return;
         ctx_.make_current();
-        // Defensive: only delete textures whose lease is purely owned by this
-        // cache (use_count <= 1). Anything still referenced externally — e.g.
-        // a CachedFrame sitting in a downstream pump ring — must NOT have its
-        // GL ID released, because glGenTextures would then immediately recycle
-        // the same ID and any subsequent capture would visually mutate the
-        // ring frame. (This is exactly the clip-boundary "black flash" we hit
-        // in ADR-0015 multi-clip play.) Externally-referenced textures leak
-        // here; in practice VideoTrack's retired_sources_ GC keeps the cache
-        // alive until those leases drop, so this branch is a belt-and-braces
-        // safety net rather than a hot path.
-        size_t in_use_pool = 0;
-        for (auto& e : pool_) {
-            if (e.lease && e.lease->tex) {
-                if (e.lease.use_count() <= 1) {
-                    const uint32_t tex = e.lease->tex;
-                    glDeleteTextures(1, &tex);
-                } else {
-                    ++in_use_pool;
-                }
-            }
-        }
+        // Lease-owned texture lifetime (see TextureLease): dropping the pool /
+        // retired entries releases this cache's references. Sole-owned textures
+        // are enqueued to the reaper by ~TextureLease and freed by the drain
+        // below (ctx_ still current). Textures still referenced externally
+        // (a CachedFrame in a downstream ring / hold-last / sink) stay alive —
+        // their id is enqueued only when that last reference drops, and a live
+        // cache or the Compositor in the same share group reaps it then. No id
+        // is ever deleted while referenced, so glGenTextures cannot recycle it
+        // into a live frame (the historic clip-boundary "black flash"), and
+        // nothing orphans (the historic "teardown leaked N textures").
         pool_.clear();
-        size_t in_use_retired = 0;
-        for (auto& e : retired_) {
-            if (e.lease && e.lease->tex) {
-                if (e.lease.use_count() <= 1) {
-                    const uint32_t tex = e.lease->tex;
-                    glDeleteTextures(1, &tex);
-                } else {
-                    ++in_use_retired;
-                }
-            }
-        }
         retired_.clear();
-        if (in_use_pool || in_use_retired) {
-            AVF_WARN(TAG,
-                     "GlFrameCache: teardown leaked %zu pool + %zu retired textures "
-                     "(still referenced externally)",
-                     in_use_pool, in_use_retired);
-        }
+        gl_reaper_drain(share_ctx_);
         if (fbo_)       glDeleteFramebuffers(1, &fbo_);
         quad_.teardown();
         if (program_)   glDeleteProgram(program_);
@@ -416,18 +440,31 @@ private:
     // capacity + texture-reuse decisions in core/frame_pool_policy; GOP-aware
     // eviction (ADR-0002) is future work — only the GL lifecycle stays here.
     std::shared_ptr<TextureLease> acquire_slot_(int64_t pts_ns) {
+        // ctx_ is current here: reap any textures freed by leases dropped on
+        // other threads (this cache's or a sibling's in the same share group).
+        gl_reaper_drain(share_ctx_);
         cleanup_retired();
-        uint32_t tex = 0;
+        std::shared_ptr<TextureLease> lease;
         if (frame_pool_full(pool_.size(), budget_)) {
             Entry e = std::move(pool_.front());
             pool_.pop_front();
             if (e.lease && frame_texture_reusable(e.lease.use_count())) {
-                tex = e.lease->tex;   // reuse unleased texture object
+                // Reuse the SAME lease object (and its texture): extracting the
+                // raw id and dropping the lease would enqueue that id for
+                // deletion (~TextureLease) while we re-bind it — a use-after-free
+                // against the reaper. use_count<=1 guarantees no external holder.
+                lease = std::move(e.lease);
+                lease->pts_ns = pts_ns;
+                glBindTexture(GL_TEXTURE_2D, lease->tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+                glBindTexture(GL_TEXTURE_2D, 0);
             } else {
-                retire_or_delete(std::move(e));
+                retire_or_delete(std::move(e));  // still referenced: defer to GC
             }
         }
-        if (!tex) {
+        if (!lease) {
+            uint32_t tex = 0;
             glGenTextures(1, &tex);
             glBindTexture(GL_TEXTURE_2D, tex);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
@@ -437,13 +474,8 @@ private:
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glBindTexture(GL_TEXTURE_2D, 0);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, tex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
-                         GL_UNSIGNED_BYTE, nullptr);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            lease = std::make_shared<TextureLease>(tex, pts_ns, share_ctx_);
         }
-        auto lease = std::make_shared<TextureLease>(tex, pts_ns);
         pool_.push_back(Entry{lease, pts_ns});
         return lease;
     }
@@ -463,6 +495,7 @@ private:
     int32_t width_  = 0;
     int32_t height_ = 0;
     size_t  budget_ = kDefaultCacheBudget;
+    void*   share_ctx_ = nullptr;  // EGL share-group key for the texture reaper
     std::deque<Entry> pool_;
     std::deque<Entry> retired_;
     int64_t last_latched_ts_ = INT64_MIN;
@@ -1080,27 +1113,11 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         return fail(ErrorCode::InvalidState, "VideoTrackSource: not open");
     }
     impl_->gl->make_current();  // bind our context (may have been displaced)
-    AVF_INFO(TAG,
-             "[%s] [DEBUG-stutter] advance_next enter cursor=%lldus "
-             "streaming=%d forward_primed=%d",
-             impl_->name.c_str(),
-             impl_->last_returned_pts == INT64_MIN
-                 ? -1
-                 : (long long)(impl_->last_returned_pts / 1000),
-             impl_->streaming ? 1 : 0, impl_->forward_primed ? 1 : 0);
 
     // 快速路径：下一帧已经缓存，直接返回。
     {
         int64_t nxt_pts = 0;
         if (uint32_t tex = impl_->gl->lookup_after(impl_->last_returned_pts, nxt_pts)) {
-            AVF_INFO(TAG,
-                     "[%s] [DEBUG-stutter] advance_next cache hit "
-                     "cursor=%lldus -> nxt=%lldus tex=%u",
-                     impl_->name.c_str(),
-                     impl_->last_returned_pts == INT64_MIN
-                         ? -1
-                         : (long long)(impl_->last_returned_pts / 1000),
-                     (long long)(nxt_pts / 1000), tex);
             impl_->last_returned_pts = nxt_pts;
             out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
                                         ClockTime(nxt_pts));
@@ -1146,13 +1163,6 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         // Drop anything we've already handed out (defensive: a duplicate from a
         // prior cache serve, or a frame <= the cursor after a resume).
         if (pts <= impl_->last_returned_pts) {
-            AVF_INFO(TAG,
-                     "[%s] [DEBUG-stutter] advance_next drop stale "
-                     "item=%lldus cursor=%lldus",
-                     impl_->name.c_str(), (long long)(pts / 1000),
-                     impl_->last_returned_pts == INT64_MIN
-                         ? -1
-                         : (long long)(impl_->last_returned_pts / 1000));
             release_slot(item.buffer, false);
             continue;
         }
@@ -1160,20 +1170,9 @@ Result<void> VideoTrackSource::advance_next(CachedFrame& out, bool& reached_eos)
         int64_t latched = 0;
         auto lease = impl_->gl->capture_current_lease(latched);
         if (!lease || !lease->tex) {
-            AVF_INFO(TAG,
-                     "[%s] [DEBUG-stutter] advance_next miss latch item=%lldus",
-                     impl_->name.c_str(), (long long)(pts / 1000));
             continue;           // missed the latch; try next
         }
         impl_->gl->finish();                          // cross-context safe
-        AVF_INFO(TAG,
-                 "[%s] [DEBUG-stutter] advance_next decoded "
-                 "item=%lldus latched=%lldus cursor=%lldus",
-                 impl_->name.c_str(), (long long)(pts / 1000),
-                 (long long)(latched / 1000),
-                 impl_->last_returned_pts == INT64_MIN
-                     ? -1
-                     : (long long)(impl_->last_returned_pts / 1000));
         impl_->last_returned_pts = latched;
         ++impl_->frames_streamed;
         out = impl_->gl->make_frame(lease, impl_->width, impl_->height,

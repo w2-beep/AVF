@@ -182,15 +182,7 @@ struct VideoTrackPump::Impl {
             reached_eos ||
             (mx != INT64_MIN && mx >= tn + kAheadNs - kWarmTolNs);
         const bool ready = covers_resume && covers_ahead;
-        AVF_INFO(TAG,
-                 "[%s] [DEBUG-stutter] forward_ready @%lldms ring=%zu "
-                 "[%lldms,%lldms] ahead=%lldms -> %d",
-                 name.c_str(), (long long)(tn / 1'000'000),
-                 n,
-                 mn == INT64_MIN ? -1 : (long long)(mn / 1'000'000),
-                 mx == INT64_MIN ? -1 : (long long)(mx / 1'000'000),
-                 mx == INT64_MIN ? -1 : (long long)((mx - tn) / 1'000'000),
-                 ready ? 1 : 0);
+        (void)n;
         return ready;
     }
 
@@ -310,9 +302,6 @@ struct VideoTrackPump::Impl {
             return;
         }
         warmed.push_back(f);
-        AVF_INFO(TAG, "[%s] [DEBUG-stutter] warm seed pts=%lldus",
-                 name.c_str(),
-                 f.pts.is_valid() ? (long long)(f.pts.nanoseconds() / 1000) : -1);
 
         bool warm_eos = false;
         int  decoded_ahead = 0;
@@ -341,24 +330,6 @@ struct VideoTrackPump::Impl {
             }
             warmed.push_back(next);
             ++decoded_ahead;
-            AVF_INFO(TAG,
-                     "[%s] [DEBUG-stutter] warm advance[%d] pts=%lldus",
-                     name.c_str(), decoded_ahead,
-                     next.pts.is_valid()
-                         ? (long long)(next.pts.nanoseconds() / 1000)
-                         : -1);
-        }
-        std::string pts_list;
-        pts_list.reserve(warmed.size() * 12);
-        for (size_t i = 0; i < warmed.size(); ++i) {
-            if (i != 0) pts_list += ",";
-            char buf[32];
-            std::snprintf(
-                buf, sizeof(buf), "%lld",
-                warmed[i].pts.is_valid()
-                    ? (long long)(warmed[i].pts.nanoseconds() / 1000)
-                    : -1);
-            pts_list += buf;
         }
         {
             std::lock_guard<std::mutex> lk(ring_mu);
@@ -377,8 +348,6 @@ struct VideoTrackPump::Impl {
                  mn == INT64_MIN ? -1 : (long long)(mn / 1'000'000),
                  mx == INT64_MIN ? -1 : (long long)(mx / 1'000'000),
                  warm_eos ? 1 : 0);
-        AVF_INFO(TAG, "[%s] [DEBUG-stutter] warm ring pts_us=[%s]",
-                 name.c_str(), pts_list.c_str());
     }
 
     // In-place reconcile on the pump thread (ADR-0002 Option B). Re-parameterise
@@ -636,13 +605,6 @@ struct VideoTrackPump::Impl {
                 // Synchronous prewarm (Editor::play before the clock starts):
                 // prime for forward play at the playhead, unless already primed.
                 const bool ready = forward_ready(warm_cmd_t);
-                AVF_INFO(TAG,
-                         "[%s] [DEBUG-stutter] prewarm cmd @%lldms: already_primed=%d",
-                         name.c_str(),
-                         (long long)(warm_cmd_t.is_valid()
-                                         ? warm_cmd_t.nanoseconds() / 1'000'000
-                                         : -1),
-                         ready ? 1 : 0);
                 if (!ready) {
                     do_warm(warm_cmd_t);
                     warm_done_ns_ = warm_cmd_t.is_valid() ? warm_cmd_t.nanoseconds()
@@ -659,13 +621,6 @@ struct VideoTrackPump::Impl {
                 // Skip the decode if the source is already primed at the playhead
                 // (a MISS landing, or a pause taken mid-playback) — forward_ready_at
                 // is a cheap worker-thread snapshot.
-                AVF_INFO(TAG,
-                         "[%s] [DEBUG-stutter] idle-warm attempt @%lldms "
-                         "(once-per-playhead)",
-                         name.c_str(),
-                         (long long)(warm_t.is_valid()
-                                         ? warm_t.nanoseconds() / 1'000'000
-                                         : -1));
                 if (!forward_ready(warm_t)) do_warm(warm_t);
                 continue;
             }

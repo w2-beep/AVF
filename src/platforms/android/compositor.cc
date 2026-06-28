@@ -799,10 +799,6 @@ struct Compositor::Impl {
     // around where the user actually stopped (60s).
     int64_t  playhead_tl_ns           = 0;
 
-    // [DEBUG-stutter] transient: after play/resume, trace a small number of
-    // per-track samples so seek->play can be compared with pause->play.
-    int      debug_sample_n            = 0;
-
     // Global Effect Track spans (issue 0017). Applied to the composited frame
     // while timeline-time is inside a span.
     std::vector<EffectSpan>         effect_spans;
@@ -1255,6 +1251,11 @@ struct Compositor::Impl {
         // Lazy-init / rebuild the FBO at the Project Resolution (ADR-0016).
         if (!ensure_fbo()) return false;
         if (!fbo->make_current()) return false;
+        // Reap textures freed by decode-source leases dropped on other threads
+        // (this context shares their group). Runs every composite, so orphans
+        // from a torn-down clip's GlFrameCache are freed within a frame even
+        // when no source is actively capturing (idle hold-last / post-edit).
+        gl_reaper_drain(egl_share);
         fbo->begin();
 
         bool any_drawn = false;
@@ -1852,10 +1853,13 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
         want.reserve(desired.size());
         for (const auto& c : desired) want.push_back({c.id, c.source_uri, false});
         const ReconcilePlan plan = compute_reconcile_plan(cur, want);
-        if (!reconcile_plan_keeps_all_current(plan, cur.size())) {
+        // Additive (keep all, open new) OR delete/reparam (open none, may close).
+        // An edit that both opens and closes (source-replace / delete+add) is out.
+        if (!reconcile_plan_keeps_all_current(plan, cur.size()) &&
+            !reconcile_plan_is_reparam_or_delete(plan)) {
             return fail(ErrorCode::NotSupported,
                         "Compositor::reconcile: track '" + pt.id +
-                            "' drops or replaces a live source");
+                            "' both opens and closes a source");
         }
     }
 
@@ -1918,7 +1922,6 @@ void Compositor::play() {
     for (auto& t : impl_->tracks) {
         if (t.pump) t.pump->set_scrub_fill_active(false);
     }
-    impl_->debug_sample_n = 30;
     for (auto& t : impl_->tracks) if (t.pump) t.pump->play();
 }
 
@@ -2062,7 +2065,6 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     // frame is sitting in the ring. EOS is not an underrun → treat it as exact.
     constexpr int64_t kExactToleranceNs = 200'000'000LL;
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
-    const bool debug_sample = impl_->debug_sample_n > 0;
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         auto& pt = impl_->tracks[i];
         CachedFrame f;
@@ -2127,24 +2129,6 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
             }
         }
 
-        if (debug_sample) {
-            const char* names[] = {"none", "exact", "proxy", "hold-last",
-                                   "cold-accept", "black"};
-            const int path_idx = static_cast<int>(path);
-            const double pump_pts_ms =
-                got && f.pts.is_valid() ? f.pts.nanoseconds() / 1e6 : -1.0;
-            const double out_pts_ms =
-                frames[i].pts.is_valid() ? frames[i].pts.nanoseconds() / 1e6 : -1.0;
-            const double diff_ms = (diff == INT64_MAX) ? -1.0 : diff / 1e6;
-            AVF_INFO(TAG,
-                     "[DEBUG-stutter] sample track[%zu/%s] t=%.1fms "
-                     "path=%s got=%d bracketed=%d exact_close=%d "
-                     "pump_pts=%.1fms out_pts=%.1fms diff=%.1fms",
-                     i, pt.id.c_str(), tn / 1e6, names[path_idx], got ? 1 : 0,
-                     bracketed ? 1 : 0, exact_close ? 1 : 0, pump_pts_ms,
-                     out_pts_ms, diff_ms);
-        }
-
         if (path != pt.last_sample_path) {
             const char* names[] = {"none", "exact", "proxy", "hold-last",
                                    "cold-accept", "black"};
@@ -2165,7 +2149,6 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
 
         if (!pt.pump->reached_eos()) all_eos = false;
     }
-    if (debug_sample) --impl_->debug_sample_n;
 
     // ADR-0016: preview composition tick goes through the same synth+exec.
     // The pump/scrub/hold-last fallback above produces the per-track frame

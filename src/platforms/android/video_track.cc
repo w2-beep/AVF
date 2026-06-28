@@ -850,12 +850,27 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
     for (int i = 0; i < (int)next.size(); ++i) {
         if (had_active && next[i].id == active_id) new_active_ci = i;
     }
-    if (had_active) {
-        if (new_active_ci < 0) {
-            I.start_fill();  // restore the sweep before bailing
-            return fail(ErrorCode::InvalidState,
-                        "VideoTrack::reconcile: active clip vanished (not a reparam)");
-        }
+    if (had_active && new_active_ci < 0) {
+        // The active clip vanished — its id is gone from the desired set, i.e.
+        // the user deleted the clip currently under the playhead (ripple-delete).
+        // A vanished source can't be re-parameterised, but a warm rebuild is
+        // overkill: drop ONLY this source and let the post-reconcile seek
+        // re-activate whatever clip now occupies the landing playhead (a later
+        // clip rippled left into it, or — if the deleted one was last — the new
+        // last clip). The Compositor/pumps/Mixer/audio all stay in-place; only
+        // the new active clip cold-opens. Its last-presented frame's texture is
+        // lease-owned (reaper), so Compositor hold-last sustains it across the
+        // swap with no black and no orphaned texture. We do NOT retire_() the
+        // source under its old index: ripple shifts indices, so a later
+        // take_retired_(ci) could otherwise revive this DELETED clip's source
+        // for a different clip that now sits at that index.
+        AVF_INFO(TAG, "[%s] reconcile: active clip deleted; dropping source, "
+                      "seek will re-activate the landing clip", I.name.c_str());
+        I.active_src.reset();
+        I.active_src_ci_ = -1;
+        // new_active_ci stays -1: commit below records "no active source",
+        // exactly like a gap landing.
+    } else if (had_active) {
         if (next[new_active_ci].source_uri != active_uri) {
             I.start_fill();
             return fail(ErrorCode::InvalidState,

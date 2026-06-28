@@ -40,6 +40,14 @@ public:
     // caller validates non-overlap / source_out presence (Editor::prepare).
     void set_clips(std::vector<TrackClip> clips);
 
+    // In-place Timeline Reconcile (ADR-0002 Option B): re-parameterise this
+    // track's clip set WITHOUT reopening the streaming (active) decoder. The
+    // active clip is re-adopted by Clip Identity (id); its AudioTrackSource stays
+    // open across the swap (no avformat re-open → no audible gap). Fails (caller
+    // rebuilds) iff the active clip vanished or its source changed. The caller
+    // (Mixer) must reposition the puller to the landing time afterwards.
+    Result<void> reconcile(std::vector<TrackClip> clips);
+
     Result<void> open();
     void         close();
 

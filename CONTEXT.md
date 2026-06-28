@@ -478,11 +478,16 @@ opacity, Clip Effects, Layout, Keyframes) is a cheap re-parameterisation of the
 kept source. A Reconcile also **adds** clips in place (duplicate / split): every
 existing clip keeps its decoder — notably the one on screen — and only the new
 clip opens a decoder, lazily, when first played, so an append never reopens the
-visible clip and never flashes. The reconcile is applied on the one timeline
-worker that owns the pumps (never concurrently with sampling), at a single
-committed point per edit (discrete action or gesture release), so the picture
-never flashes black. A Rebuild stays the fallback for changes a Reconcile can't
-yet absorb (a clip removed, a source replaced, or the track set changed). See
+visible clip and never flashes. It likewise **removes** a clip in place (delete):
+the dropped clip's source closes and the rest keep their decoders. Both video
+(Compositor + VideoTrack) and audio (Mixer + AudioTrack) reconcile by Clip
+Identity in lock-step, so audio decoders are kept too — no avformat re-open, no
+audible gap. The reconcile is applied on the one timeline worker that owns the
+pumps (never concurrently with sampling), at a single committed point per edit
+(discrete action or gesture release), so the picture never flashes black. A
+Rebuild stays the fallback for changes a Reconcile can't yet absorb: deleting the
+on-screen clip (the active source vanishes), a source replace (Reverse toggle),
+an edit that both adds and removes at once, or a track added / removed. See
 ADR-0002 (demo).
 _Avoid_: 热创建 alone (the口语 term — say Timeline Reconcile), rebuild (reserve
 for the cold teardown path), refresh, hot reload.

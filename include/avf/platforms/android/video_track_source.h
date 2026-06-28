@@ -36,12 +36,40 @@
 namespace avf {
 namespace android {
 
+// Defer GL texture deletion to a thread that holds a context in the SAME EGL
+// share group (keyed by the shared root EGLContext, i.e. `egl_share`). A
+// TextureLease may be released on any thread (sink/pump/compositor dropping a
+// CachedFrame), where no GL context is current and — once the producing
+// GlFrameCache is gone — no valid context for that texture exists at all. So
+// the lease destructor only ENQUEUES the texture id; a GL thread in the group
+// (any live GlFrameCache or the Compositor) later drains and glDeleteTextures.
+// This makes the texture lifetime lease-owned (RAII) and closes the historic
+// "teardown leaked N textures" orphan: the id is freed exactly once, when its
+// last reference drops, regardless of which object outlives which.
+void gl_reaper_enqueue(void* share_ctx, uint32_t tex) noexcept;
+// Delete all textures queued for `share_ctx`. MUST be called with a context in
+// that share group current. Safe no-op if the queue is empty.
+void gl_reaper_drain(void* share_ctx) noexcept;
+
+// RAII owner of one GL 2D texture. The texture id stays valid until the LAST
+// lease referencing it drops (shared_ptr refcount → 0), at which point the
+// destructor enqueues it for deferred deletion (see gl_reaper_enqueue). Because
+// an id is only ever deleted when no lease holds it, glGenTextures can never
+// recycle a still-referenced id — structurally preventing the clip-boundary
+// texture-aliasing "black flash".
 struct TextureLease {
     uint32_t tex = 0;
     int64_t  pts_ns = 0;
+    void*    share_ctx = nullptr;  // share-group key for deferred deletion
 
     TextureLease() = default;
-    TextureLease(uint32_t t, int64_t pts) : tex(t), pts_ns(pts) {}
+    TextureLease(uint32_t t, int64_t pts, void* sc = nullptr)
+        : tex(t), pts_ns(pts), share_ctx(sc) {}
+    ~TextureLease() {
+        if (tex && share_ctx) gl_reaper_enqueue(share_ctx, tex);
+    }
+    TextureLease(const TextureLease&)            = delete;
+    TextureLease& operator=(const TextureLease&) = delete;
 };
 
 // 缓存帧

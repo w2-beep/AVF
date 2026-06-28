@@ -36,6 +36,7 @@ inline float soft_limit(float x) {
  * 包装一个AudioTrack，并提供一个pending缓冲区，用于存储未处理的音频数据。
  */
 struct MixTrackPuller {
+    std::string                 track_id;         // for in-place reconcile matching
     std::unique_ptr<AudioTrack> track;
     std::vector<float>          pending;          // interleaved canonical samples
     int64_t                     pending_frames = 0;
@@ -47,6 +48,13 @@ struct MixTrackPuller {
     }
     void close() {
         if (track) track->close();
+        pending.clear();
+        pending_frames = 0;
+        eos            = false;
+    }
+    // Drop buffered tail + EOS without touching the open decoder (used by the
+    // in-place reconcile; the post-reconcile get_block_at re-anchors the track).
+    void reset_buffer() {
         pending.clear();
         pending_frames = 0;
         eos            = false;
@@ -174,6 +182,7 @@ Result<void> Mixer::open() {
         const std::string aname =
             impl_->name + ".track" + std::to_string(idx++) +
             (track_id.empty() ? "" : "[" + track_id + "]");
+        puller->track_id = track_id;
         puller->track = std::make_unique<AudioTrack>(aname);
         puller->track->set_clips(std::move(tclips));
         if (auto rc = puller->open(); !rc) {
@@ -190,6 +199,49 @@ Result<void> Mixer::open() {
     impl_->cursor_ns = 0;
     AVF_INFO(TAG, "[%s] open: %zu track(s) over %zu clip(s)",
              impl_->name.c_str(), impl_->pullers.size(), impl_->clips.size());
+    return ok();
+}
+
+Result<void> Mixer::reconcile(std::vector<TrackClip> clips, ClockTime landing) {
+    if (impl_->pullers.empty()) {
+        return fail(ErrorCode::NotSupported, "Mixer::reconcile: not open");
+    }
+    if (clips.empty()) {
+        return fail(ErrorCode::NotSupported, "Mixer::reconcile: empty timeline");
+    }
+
+    // Bucket desired clips by RAW track_id (matching open()'s grouping).
+    std::map<std::string, std::vector<TrackClip>> by_track;
+    for (auto& c : clips) by_track[c.track_id].push_back(c);
+
+    // The track SET must be identical (no audio track added / removed).
+    if (by_track.size() != impl_->pullers.size()) {
+        return fail(ErrorCode::NotSupported, "Mixer::reconcile: track count changed");
+    }
+    for (auto& p : impl_->pullers) {
+        if (!by_track.count(p->track_id)) {
+            return fail(ErrorCode::NotSupported, "Mixer::reconcile: track set changed");
+        }
+    }
+
+    // Re-parameterise each track in place (active decoder kept), then drop the
+    // buffered tail. The eligibility gate (Editor::inplace_eligible) already
+    // vetted the diff; AudioTrack::reconcile still fails if the active clip
+    // vanished / changed source, so a partial apply degrades to the rebuild.
+    for (auto& p : impl_->pullers) {
+        auto desired = by_track[p->track_id];
+        if (auto rc = p->track->reconcile(std::move(desired)); !rc) {
+            AVF_ERROR(TAG, "[%s] reconcile: track '%s' failed (%s) — caller rebuilds",
+                      impl_->name.c_str(), p->track_id.c_str(),
+                      rc.error().message().c_str());
+            return rc;
+        }
+        p->reset_buffer();
+    }
+    impl_->clips     = std::move(clips);
+    impl_->cursor_ns = landing.is_valid() ? landing.nanoseconds() : 0;
+    AVF_INFO(TAG, "[%s] reconcile: in-place reused decoders for %zu track(s)",
+             impl_->name.c_str(), impl_->pullers.size());
     return ok();
 }
 

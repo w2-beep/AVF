@@ -72,4 +72,11 @@ bool reconcile_plan_keeps_all_current(const ReconcilePlan& plan,
     return reused == current_size;
 }
 
+bool reconcile_plan_is_reparam_or_delete(const ReconcilePlan& plan) noexcept {
+    for (const auto& e : plan.entries) {
+        if (e.action != ReconcileEntry::Action::Reuse) return false;  // an open
+    }
+    return true;  // closes (deletions) allowed
+}
+
 }  // namespace avf

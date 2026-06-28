@@ -206,3 +206,44 @@ TEST(ReconcilePlanKeepsAllCurrent, EmptyToEmptyKeepsAll) {
     auto p = compute_reconcile_plan({}, {});
     EXPECT_TRUE(reconcile_plan_keeps_all_current(p, 0));
 }
+
+// --- reconcile_plan_is_reparam_or_delete (the delete in-place gate) ---------
+// Every DESIRED clip is reused (no Open) — closes ARE allowed. Covers delete
+// (drop a clip, keep the rest) and plain trim/reorder. An Open (add / split /
+// source-replace) is out: keeps_all_current handles the additive case, and an
+// edit that BOTH closes and opens (delete+add, or a source-replace) degrades to
+// the warm rebuild. Deleting the on-screen clip is rejected later by
+// VideoTrack::reconcile (active clip vanished) → fallback.
+
+TEST(ReconcilePlanReparamOrDelete, TrimOnlyOk) {
+    auto p = compute_reconcile_plan({cid("a", "u1")}, {cid("a", "u1")});
+    EXPECT_TRUE(reconcile_plan_is_reparam_or_delete(p));
+}
+
+TEST(ReconcilePlanReparamOrDelete, DeleteMiddleOk) {
+    auto p = compute_reconcile_plan(
+        {cid("a", "u1"), cid("b", "u2"), cid("c", "u3")},
+        {cid("a", "u1"), cid("c", "u3")});
+    EXPECT_TRUE(reconcile_plan_is_reparam_or_delete(p));
+}
+
+TEST(ReconcilePlanReparamOrDelete, DeleteAllOk) {
+    auto p = compute_reconcile_plan({cid("a", "u1"), cid("b", "u2")}, {});
+    EXPECT_TRUE(reconcile_plan_is_reparam_or_delete(p));
+}
+
+TEST(ReconcilePlanReparamOrDelete, AddIsNotDelete) {
+    auto p = compute_reconcile_plan(
+        {cid("a", "u1")}, {cid("a", "u1"), cid("b", "u1")});
+    EXPECT_FALSE(reconcile_plan_is_reparam_or_delete(p));  // has an Open
+}
+
+TEST(ReconcilePlanReparamOrDelete, SourceReplaceIsNotDelete) {
+    auto p = compute_reconcile_plan({cid("a", "u1")}, {cid("a", "u2")});
+    EXPECT_FALSE(reconcile_plan_is_reparam_or_delete(p));  // close + open
+}
+
+TEST(ReconcilePlanReparamOrDelete, EmptyToEmptyOk) {
+    auto p = compute_reconcile_plan({}, {});
+    EXPECT_TRUE(reconcile_plan_is_reparam_or_delete(p));
+}
