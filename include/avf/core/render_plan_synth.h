@@ -158,12 +158,18 @@ struct RenderPlanPick {
 // transition window, the kept TrackPick for that track carries the live + frozen
 // partner clips, the responsible transition's index and progress. Gates still key off the LIVE clip's sample,
 // so a black live sample drops the whole track exactly as without a transition.
+// `frame_dur_ns` (the Composition Rate's frame duration; 0 = no quantisation)
+// frame-aligns each clip's START for the activation test so a clip placed at a
+// raw, sub-frame playhead (e.g. a Text Clip added while paused) is active from
+// the grid frame its start falls in — matching the floor-snapped paused landing
+// (ADR-0016). Only the lower activation bound moves; end / source mapping / the
+// zero-length (unresolved) rule are unchanged.
 [[nodiscard]] RenderPlanPick synthesise_render_plan(
     ClockTime grid_t,
     const std::vector<SynthTrack>&      tracks,
     const std::vector<SynthSpan>&       spans,
     const std::vector<SynthTransition>& transitions,
-    int proj_w, int proj_h);
+    int proj_w, int proj_h, int64_t frame_dur_ns = 0);
 
 // One static boundary frame the Compositor must snapshot before realtime use
 // (ADR-0029): clip `clip_index` on track `track_index`, its FIRST frame

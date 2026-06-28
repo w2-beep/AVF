@@ -100,6 +100,12 @@ public:
     // it. Safe to call before open(); changing it rebuilds the FBO.
     void set_project_resolution(int width, int height) noexcept;
 
+    // Composition Rate frame duration. Frame-aligns each clip's START in the
+    // render plan + Text Pass so a clip placed at a raw sub-frame playhead is
+    // active from the grid frame its start falls in, matching the floor-snapped
+    // paused landing (ADR-0016). 0/invalid = no quantisation.
+    void set_frame_duration(ClockTime frame_dur) noexcept;
+
     // Global Effect Track spans (issue 0017). Applied after compositing all
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.

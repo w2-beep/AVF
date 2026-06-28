@@ -1469,6 +1469,8 @@ void Editor::Impl::setup_compositor(
     tl_comp->set_clips(track_clips);          // copy; the Mixer needs them too
     tl_comp->set_track_order(z_order);        // explicit z-order (issue 0016)
     tl_comp->set_project_resolution(proj_w_, proj_h_);  // ADR-0016
+    tl_comp->set_frame_duration(ClockTime(                // ADR-0016: frame-align
+        project_frame_dur_ns.load(std::memory_order_relaxed)));  // clip activation
     if (!default_font_bytes_.empty()) {                 // ADR-0036
         tl_comp->set_default_font_bytes(default_font_bytes_);
     }
@@ -1989,6 +1991,10 @@ Result<void> Editor::set_project_fps(int fps) {
     if (fps > 240) fps = 240;
     impl_->project_frame_dur_ns.store(1'000'000'000LL / fps,
                                       std::memory_order_relaxed);
+    // Keep a live Compositor's clip-activation grid in sync (ADR-0016).
+    if (impl_->tl_comp) {
+        impl_->tl_comp->set_frame_duration(ClockTime(1'000'000'000LL / fps));
+    }
     AVF_INFO(TAG, "project fps set to %d (frame_dur=%lldns)", fps,
              (long long)(1'000'000'000LL / fps));
     return ok();

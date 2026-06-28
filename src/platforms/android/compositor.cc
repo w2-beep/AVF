@@ -723,6 +723,22 @@ struct Compositor::Impl {
     // and before synthesis, so the rendered text flows through the ordinary
     // Layout/opacity/composite path exactly like a decoded frame. Requires the
     // FBO (canvas size + shared GL context); a no-op if no font is registered.
+    // Frame-aligned clip activation, mirroring core active_clip_index: a clip is
+    // active at grid_t if grid_t ∈ [floor(start to grid), end). Keeps the Text
+    // Pass injection in lock-step with the render plan's gate so a Text Clip
+    // placed at a raw sub-frame playhead lights up on the floor-snapped landing.
+    bool clip_active_on_grid(const PlacedClipMap& p, ClockTime grid_t) const {
+        const int64_t tn   = grid_t.nanoseconds();
+        const int64_t orig = p.timeline_start().nanoseconds();
+        const int64_t end  = p.timeline_end().nanoseconds();
+        if (end <= orig) return false;  // unresolved / zero-length: never active
+        int64_t start = orig;
+        if (frame_dur_ns_ > 0 && start > 0) {
+            start = (start / frame_dur_ns_) * frame_dur_ns_;
+        }
+        return tn >= start && tn < end;
+    }
+
     void inject_text_frames(ClockTime grid_t, std::vector<CachedFrame>& frames) {
         if (font_bytes_.empty()) return;
         bool any = false;
@@ -730,7 +746,8 @@ struct Compositor::Impl {
             const auto& pt = tracks[i];
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 if (pt.clips[j].text.content.empty()) continue;
-                if (j >= pt.placed.size() || !pt.placed[j].contains(grid_t)) {
+                if (j >= pt.placed.size() ||
+                    !clip_active_on_grid(pt.placed[j], grid_t)) {
                     continue;
                 }
                 any = true;
@@ -746,15 +763,19 @@ struct Compositor::Impl {
             const auto& pt = tracks[i];
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 if (pt.clips[j].text.content.empty()) continue;
-                if (j >= pt.placed.size() || !pt.placed[j].contains(grid_t)) {
+                if (j >= pt.placed.size() ||
+                    !clip_active_on_grid(pt.placed[j], grid_t)) {
                     continue;
                 }
                 // Per-glyph animation (issue 0038): pass `text_anim` plus the
                 // clip-relative time so the Text Pass can phase-shift each
                 // glyph's local curve. Empty TextAnim collapses to the
-                // ADR-0036 §8 cache fast path inside TextPass::render.
-                const ClockTime clip_rel_t =
-                    grid_t - pt.placed[j].timeline_start();
+                // ADR-0036 §8 cache fast path inside TextPass::render. Clamp to
+                // 0 so the floor-snapped landing frame (grid_t just before the
+                // raw start) plays the entry animation from its first Keyframe.
+                const int64_t rel_ns =
+                    (grid_t - pt.placed[j].timeline_start()).nanoseconds();
+                const ClockTime clip_rel_t(rel_ns > 0 ? rel_ns : 0);
                 CachedFrame tf = text_pass_->render(
                     pt.clips[j].text, pt.clips[j].text_anim, clip_rel_t,
                     cw, ch, font_bytes_);
@@ -798,6 +819,13 @@ struct Compositor::Impl {
     // pause sequence would cache around the last seek (0s) rather than
     // around where the user actually stopped (60s).
     int64_t  playhead_tl_ns           = 0;
+
+    // Composition Rate frame duration (ns), pushed by the Editor. Frame-aligns
+    // each clip's START in the render plan + Text Pass so a clip placed at a raw,
+    // sub-frame playhead (e.g. a Text Clip added while paused) is active from the
+    // grid frame its start falls in, matching the floor-snapped paused landing
+    // (ADR-0016). 0 = no quantisation. Default 30fps until the Editor sets it.
+    int64_t  frame_dur_ns_            = 33'333'333;
 
     // Global Effect Track spans (issue 0017). Applied to the composited frame
     // while timeline-time is inside a span.
@@ -1055,7 +1083,7 @@ struct Compositor::Impl {
 
         const RenderPlanPick pick = synthesise_render_plan(
             grid_t, synth_tracks, synth_spans, synth_transitions,
-            proj_set_w_, proj_set_h_);
+            proj_set_w_, proj_set_h_, frame_dur_ns_);
 
         // --- preview-flicker diagnostic: log only on gate transition -----------
         // Issue 2 (preview flicker) traces back to here when a track gets
@@ -1406,6 +1434,11 @@ void Compositor::set_track_order(std::vector<std::string> order) {
 void Compositor::set_project_resolution(int width, int height) noexcept {
     impl_->proj_set_w_ = width;
     impl_->proj_set_h_ = height;
+}
+
+void Compositor::set_frame_duration(ClockTime frame_dur) noexcept {
+    impl_->frame_dur_ns_ =
+        frame_dur.is_valid() && frame_dur.nanoseconds() > 0 ? frame_dur.nanoseconds() : 0;
 }
 
 void Compositor::set_effect_spans(std::vector<EffectSpan> spans) {

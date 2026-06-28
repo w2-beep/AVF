@@ -1,5 +1,7 @@
 #include "avf/core/render_plan_synth.h"
 
+#include <algorithm>
+
 #include "avf/core/project_resolution.h"
 
 namespace avf {
@@ -21,9 +23,27 @@ int active_span_index(const std::vector<SynthSpan>& spans, ClockTime t,
 
 // First clip covering `t` on the track. Mirrors active_clip_at: first
 // placed.contains(t) wins; -1 for a gap or past the last clip's end.
-int active_clip_index(const SynthTrack& tr, ClockTime t) {
+//
+// `frame_dur_ns` > 0 frame-quantises the clip's START for the activation test:
+// a clip whose timeline_start falls inside grid frame k is treated as active
+// from the start of frame k (k·frame_dur), not from its sub-frame start. This
+// matches the preview==export grid (ADR-0016): a committed paused landing snaps
+// the playhead DOWN to the grid (floor), so a clip placed at the raw playhead
+// (e.g. a Text Clip added mid-frame) would otherwise be one frame "early" of the
+// landing and not show until the next scrub/tick. Only the lower bound moves;
+// the end, source mapping and zero-length (unresolved) semantics are unchanged.
+int active_clip_index(const SynthTrack& tr, ClockTime t, int64_t frame_dur_ns) {
+    const int64_t tn = t.nanoseconds();
     for (std::size_t j = 0; j < tr.clips.size(); ++j) {
-        if (tr.clips[j].placed.contains(t)) return static_cast<int>(j);
+        const PlacedClipMap& p = tr.clips[j].placed;
+        const int64_t orig_start = p.timeline_start().nanoseconds();
+        const int64_t end        = p.timeline_end().nanoseconds();
+        if (end <= orig_start) continue;  // unresolved / zero-length: never active
+        int64_t start = orig_start;
+        if (frame_dur_ns > 0 && start > 0) {
+            start = (start / frame_dur_ns) * frame_dur_ns;  // floor to grid frame
+        }
+        if (tn >= start && tn < end) return static_cast<int>(j);
     }
     return -1;
 }
@@ -86,7 +106,7 @@ RenderPlanPick synthesise_render_plan(
     const std::vector<SynthTrack>&      tracks,
     const std::vector<SynthSpan>&       spans,
     const std::vector<SynthTransition>& transitions,
-    int proj_w, int proj_h) {
+    int proj_w, int proj_h, int64_t frame_dur_ns) {
     RenderPlanPick out;
     const CanvasSize cs = resolve_project_resolution(proj_w, proj_h);
     out.out_w = cs.width;
@@ -104,7 +124,7 @@ RenderPlanPick synthesise_render_plan(
             continue;
         }
 
-        const int ci = active_clip_index(tr, grid_t);
+        const int ci = active_clip_index(tr, grid_t, frame_dur_ns);
         if (ci < 0) {
             // Gap or past the last clip's end: dropping (rather than holding the
             // last frame at fullscreen) keeps a stale frame from masking lower
@@ -120,9 +140,15 @@ RenderPlanPick synthesise_render_plan(
         // constant, so curves are evaluated in clip-relative TIMELINE-time
         // (grid_t - timeline_start) so the animation plays across the span.
         const SynthClip& live_clip = tr.clips[static_cast<std::size_t>(ci)];
+        // For a STILL clip whose start was frame-snapped (above) the landing grid
+        // can sit one frame before the raw start, making (grid_t - start) negative;
+        // clamp to 0 so an entry animation starts at its first Keyframe rather than
+        // a negative source-time.
         const ClockTime live_src =
-            live_clip.is_still ? grid_t - live_clip.placed.timeline_start()
-                               : live_clip.placed.source_at_timeline(grid_t);
+            live_clip.is_still
+                ? ClockTime(std::max<int64_t>(
+                      0, (grid_t - live_clip.placed.timeline_start()).nanoseconds()))
+                : live_clip.placed.source_at_timeline(grid_t);
         const float a = clamp01(eval_opacity(live_clip, live_src));
         if (a <= 0.0f) {
             out.gates[i] = PlanGate::kDroppedZeroOpacity;

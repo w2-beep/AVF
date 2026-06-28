@@ -417,3 +417,61 @@ TEST(RenderPlanSynth, PartnerOpacityClamped) {
     EXPECT_FLOAT_EQ(p.tracks[0].opacity, 0.5f);          // live (outgoing)
     EXPECT_FLOAT_EQ(p.tracks[0].partner_opacity, 1.0f);  // incoming 2.0 clamped
 }
+
+// --- Frame-quantised clip activation (ADR-0016) ----------------------------
+// A clip placed at a raw, sub-frame playhead (e.g. a Text Clip added while
+// paused) must be active from the grid frame its start falls in, so the
+// floor-snapped paused landing shows it immediately rather than one frame late.
+
+TEST(RenderPlanSynth, FrameSnapActivatesStillClipPlacedMidFrame) {
+    // A Text/Freeze still placed at 1.5s — mid-frame on a 1s grid — for 3s.
+    std::vector<SynthTrack> tracks{track("T", {still_clip_at(3 * kSec / 2, 3 * kSec)})};
+
+    // No quantisation: grid 1s precedes the raw 1.5s start, so nothing is active
+    // — exactly the "text doesn't show until the next tick" symptom.
+    EXPECT_EQ(synthesise_render_plan(ns(kSec), tracks, {}, {}, 0, 0, /*fdur=*/0)
+                  .gates[0],
+              PlanGate::kDroppedNoClip);
+
+    // Quantised to the 1s grid: the start floors to frame 1 (1s), so the clip is
+    // active at grid 1s.
+    auto p = synthesise_render_plan(ns(kSec), tracks, {}, {}, 0, 0, /*fdur=*/kSec);
+    ASSERT_EQ(p.tracks.size(), 1u);
+    EXPECT_EQ(p.gates[0], PlanGate::kKept);
+    EXPECT_EQ(p.tracks[0].clip_index, 0);
+}
+
+TEST(RenderPlanSynth, FrameSnapActivatesDecodedClipPlacedMidFrame) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(3 * kSec / 2, 3 * kSec)})};
+    EXPECT_EQ(synthesise_render_plan(ns(kSec), tracks, {}, {}, 0, 0, /*fdur=*/0)
+                  .gates[0],
+              PlanGate::kDroppedNoClip);
+    EXPECT_EQ(synthesise_render_plan(ns(kSec), tracks, {}, {}, 0, 0, /*fdur=*/kSec)
+                  .gates[0],
+              PlanGate::kKept);
+}
+
+TEST(RenderPlanSynth, FrameSnapLeavesEndAndPastEndUnchanged) {
+    // [1.5s, 4.5s): quantisation moves only the START. A grid past the END stays
+    // dropped, so a clip never lingers a frame beyond its end.
+    std::vector<SynthTrack> tracks{track("A", {clip_at(3 * kSec / 2, 3 * kSec)})};
+    EXPECT_EQ(synthesise_render_plan(ns(5 * kSec), tracks, {}, {}, 0, 0, /*fdur=*/kSec)
+                  .gates[0],
+              PlanGate::kDroppedNoClip);
+}
+
+TEST(RenderPlanSynth, FrameSnapKeepsFirstMatchAtContiguousCut) {
+    // Abutting A[0,4s) | B[4s,8s) with a frame-aligned cut. Quantisation must not
+    // flip the boundary frame's owner: first-match still returns the outgoing A
+    // at its last frame, B from the next.
+    std::vector<SynthTrack> tracks{
+        track("A", {clip_at(0, 4 * kSec), clip_at(4 * kSec, 4 * kSec)})};
+    // Last grid strictly inside A.
+    EXPECT_EQ(synthesise_render_plan(ns(4 * kSec - kSec), tracks, {}, {}, 0, 0, kSec)
+                  .tracks[0].clip_index,
+              0);
+    // At the cut grid (== B's start) B owns the frame.
+    EXPECT_EQ(synthesise_render_plan(ns(4 * kSec), tracks, {}, {}, 0, 0, kSec)
+                  .tracks[0].clip_index,
+              1);
+}
