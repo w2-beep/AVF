@@ -214,22 +214,22 @@ Result<void> Mixer::reconcile(std::vector<TrackClip> clips, ClockTime landing) {
     std::map<std::string, std::vector<TrackClip>> by_track;
     for (auto& c : clips) by_track[c.track_id].push_back(c);
 
-    // The track SET must be identical (no audio track added / removed).
-    if (by_track.size() != impl_->pullers.size()) {
-        return fail(ErrorCode::NotSupported, "Mixer::reconcile: track count changed");
-    }
-    for (auto& p : impl_->pullers) {
-        if (!by_track.count(p->track_id)) {
-            return fail(ErrorCode::NotSupported, "Mixer::reconcile: track set changed");
-        }
-    }
+    // ADR-0005: the track SET may differ by ADDED tracks (a new lane — e.g. a
+    // text overlay, which opens a silent AudioTrack mirroring Compositor's add)
+    // and/or REMOVED tracks (a lane moved/deleted empty). Kept tracks reuse their
+    // open decoders in place; AudioTrack::reconcile still fails if a kept track's
+    // active clip vanished / changed source, degrading the whole edit to rebuild.
 
-    // Re-parameterise each track in place (active decoder kept), then drop the
-    // buffered tail. The eligibility gate (Editor::inplace_eligible) already
-    // vetted the diff; AudioTrack::reconcile still fails if the active clip
-    // vanished / changed source, so a partial apply degrades to the rebuild.
-    for (auto& p : impl_->pullers) {
-        auto desired = by_track[p->track_id];
+    // (a) Re-parameterise kept tracks in place; mark vanished tracks for drop.
+    std::vector<size_t> drop_idx;
+    for (size_t i = 0; i < impl_->pullers.size(); ++i) {
+        auto&      p  = impl_->pullers[i];
+        const auto it = by_track.find(p->track_id);
+        if (it == by_track.end()) {   // removed track
+            drop_idx.push_back(i);
+            continue;
+        }
+        auto desired = it->second;
         if (auto rc = p->track->reconcile(std::move(desired)); !rc) {
             AVF_ERROR(TAG, "[%s] reconcile: track '%s' failed (%s) — caller rebuilds",
                       impl_->name.c_str(), p->track_id.c_str(),
@@ -238,10 +238,43 @@ Result<void> Mixer::reconcile(std::vector<TrackClip> clips, ClockTime landing) {
         }
         p->reset_buffer();
     }
+    // (b) Drop removed tracks back-to-front (close joins the decode thread).
+    for (auto rit = drop_idx.rbegin(); rit != drop_idx.rend(); ++rit) {
+        impl_->pullers[*rit]->close();
+        impl_->pullers.erase(impl_->pullers.begin() + static_cast<long>(*rit));
+    }
+    // (c) Build + open a puller for each newly added track (silent for a text
+    // lane). Mirrors open()'s per-track body so an added track matches rebuild.
+    size_t added = 0;
+    int    idx   = static_cast<int>(impl_->pullers.size());
+    for (auto& [track_id, tclips] : by_track) {
+        const std::string tid = track_id;  // C++17: don't capture a binding
+        const bool exists = std::any_of(
+            impl_->pullers.begin(), impl_->pullers.end(),
+            [&tid](const std::unique_ptr<MixTrackPuller>& p) {
+                return p->track_id == tid;
+            });
+        if (exists) continue;
+        auto puller = std::make_unique<MixTrackPuller>();
+        const std::string aname =
+            impl_->name + ".track" + std::to_string(idx++) +
+            (track_id.empty() ? "" : "[" + track_id + "]");
+        puller->track_id = track_id;
+        puller->track    = std::make_unique<AudioTrack>(aname);
+        puller->track->set_clips(tclips);
+        if (auto rc = puller->open(); !rc) {
+            AVF_ERROR(TAG, "[%s] reconcile: add track '%s' open failed (%s)",
+                      impl_->name.c_str(), track_id.c_str(),
+                      rc.error().message().c_str());
+            return rc;
+        }
+        impl_->pullers.push_back(std::move(puller));
+        ++added;
+    }
     impl_->clips     = std::move(clips);
     impl_->cursor_ns = landing.is_valid() ? landing.nanoseconds() : 0;
-    AVF_INFO(TAG, "[%s] reconcile: in-place reused decoders for %zu track(s)",
-             impl_->name.c_str(), impl_->pullers.size());
+    AVF_INFO(TAG, "[%s] reconcile: in-place %zu track(s) (+%zu added, -%zu removed)",
+             impl_->name.c_str(), impl_->pullers.size(), added, drop_idx.size());
     return ok();
 }
 

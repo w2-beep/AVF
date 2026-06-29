@@ -70,6 +70,14 @@ else()
     endif()
 endif()
 
+# [TEMP measurement] Force -O2 for avf-core even in Debug so the MSDF/layout
+# glue (glyph_msdf.cc, text_layout.cc, glyph_atlas.cc) isn't penalised by -O0.
+# Lets us tell whether the ~14ms/glyph is inherent MSDF cost (msdfgen-core is
+# already -O2) or just Debug overhead in our own core. Revert after measuring.
+if(NOT MSVC)
+    target_compile_options(avf-core PRIVATE $<$<CONFIG:Debug>:-O2>)
+endif()
+
 if(AVF_ENABLE_ASAN)
     target_compile_options(avf-core PUBLIC
         -fsanitize=address -fno-omit-frame-pointer)

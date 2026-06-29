@@ -1560,6 +1560,14 @@ void Editor::Impl::setup_compositor(
 
 Result<void> Editor::Impl::start_workers(
     std::vector<android::TrackClip> track_clips) {
+    // [txt timing] split the synchronous cost: Mixer::open (audio avformat) vs
+    // the blocking wait for tl_comp->open() (every VIDEO track's avformat +
+    // codec + first decode) — that wait is the bulk of a text-track add.
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::duration d) {
+        return std::chrono::duration<double, std::milli>(d).count();
+    };
+    const auto tw0 = clk::now();
     // Reuse a kept Mixer across an in-place reconcile (its audio decoders stay
     // open — Mixer::reconcile already re-parameterised it). Otherwise build one.
     if (!tl_mixer) {
@@ -1567,6 +1575,7 @@ Result<void> Editor::Impl::start_workers(
         tl_mixer->set_clips(std::move(track_clips));
         if (auto rc = tl_mixer->open(); !rc) return rc;
     }
+    const auto tw1 = clk::now();
 
     {
         std::lock_guard<std::mutex> lk(audio_mu);
@@ -1599,6 +1608,9 @@ Result<void> Editor::Impl::start_workers(
     tl_open_cv.wait(lk, [&] { return tl_open_done; });
     const bool ok_open = tl_open_ok;
     lk.unlock();
+    const auto tw2 = clk::now();
+    AVF_INFO(TAG, "[txt] start_workers: mixer_open=%.1fms comp_open(all video "
+                  "tracks decode)=%.1fms", ms(tw1 - tw0), ms(tw2 - tw1));
     if (!ok_open) return fail(ErrorCode::IoFailed, "timeline source open failed");
     return ok();
 }
@@ -1606,8 +1618,21 @@ Result<void> Editor::Impl::start_workers(
 Result<void> Editor::Impl::start_timeline(
     std::vector<android::TrackClip> track_clips,
     std::vector<std::string>        z_order) {
+    // [txt timing] Warm-rebuild phases (a track add forces this whole path; the
+    // text track itself is free, but the rebuild re-opens every OTHER track).
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::duration d) {
+        return std::chrono::duration<double, std::milli>(d).count();
+    };
+    const auto t0 = clk::now();
     setup_compositor(track_clips, z_order);
-    return start_workers(std::move(track_clips));
+    const auto t1 = clk::now();
+    auto rc = start_workers(std::move(track_clips));
+    const auto t2 = clk::now();
+    AVF_INFO(TAG, "[txt] start_timeline: setup_compositor=%.1fms "
+                  "start_workers=%.1fms total=%.1fms",
+             ms(t1 - t0), ms(t2 - t1), ms(t2 - t0));
+    return rc;
 }
 
 void Editor::Impl::stop_workers_keep_compositor() {
@@ -1654,11 +1679,15 @@ bool Editor::Impl::inplace_eligible(
     };
     auto cur = bucket(current);
     auto des = bucket(desired);
-    if (cur.size() != des.size()) return false;   // a track added / removed
-
+    // ADR-0005: the track SET may now differ. An ADDED track (in `des`, not in
+    // `cur`) is all-opens and a REMOVED track (in `cur`, not in `des`) is
+    // all-closes — both are absorbed in place by Compositor/Mixer::reconcile
+    // (build/start a new pump, or stop/drop an emptied one). Only a KEPT track
+    // (present in both) must still be purely additive OR purely reparam/delete;
+    // a kept track that both opens and closes a source degrades to rebuild.
     for (auto& kv : cur) {
         auto it = des.find(kv.first);
-        if (it == des.end()) return false;        // track set changed
+        if (it == des.end()) continue;            // removed track — dropped in place
         std::vector<ReconcileClipId> c, d;
         c.reserve(kv.second.size());
         for (const auto* p : kv.second) c.push_back({p->id, p->source_uri, false});

@@ -746,6 +746,19 @@ struct Compositor::Impl {
         return tn >= start && tn < end;
     }
 
+    // Pre-warm the Text Pass at cold open (ADR-0036): build the FontFace + GL
+    // programs now, while the rebuild spinner is already up, so the user's FIRST
+    // typed character doesn't pay the ~30ms font-parse + shader-compile spike on
+    // the render thread. A no-op without a font; cheap (idempotent) if the kept-
+    // alive text_pass_ survived an in-place reconcile.
+    void prewarm_text() {
+        if (font_bytes_.empty()) return;
+        if (!ensure_fbo() || !fbo->make_current()) return;
+        if (!text_pass_) text_pass_ = std::make_unique<TextPass>();
+        if (text_pass_->prewarm(font_bytes_))
+            AVF_INFO(TAG, "[%s] text pass prewarmed", name.c_str());
+    }
+
     void inject_text_frames(ClockTime grid_t, std::vector<CachedFrame>& frames) {
         if (font_bytes_.empty()) return;
         bool any = false;
@@ -935,6 +948,60 @@ struct Compositor::Impl {
             return false;
         }
         return true;
+    }
+
+    // Build ONE track: stash its clips (sorted) + the index-aligned PlacedClipMap,
+    // create + open its VideoTrack on the shared GL context. Shared by open() and
+    // reconcile()'s additive track-add (ADR-0005). `index` only names the track
+    // for logs. The pump is NOT attached here — start_pumps (cold) or
+    // start_pump_for (reconcile add) does that once the track is open.
+    Result<void> build_track(PerTrack& pt, const std::string& id,
+                             std::vector<TrackClip> tclips, size_t index) {
+        pt.id    = id;
+        pt.clips = std::move(tclips);
+        std::sort(pt.clips.begin(), pt.clips.end(),
+                  [](const TrackClip& a, const TrackClip& b) {
+                      return a.timeline_start < b.timeline_start;
+                  });
+        pt.placed.clear();
+        pt.placed.reserve(pt.clips.size());
+        for (const auto& c : pt.clips) {
+            if (c.still_duration.is_valid() && c.still_duration.nanoseconds() > 0) {
+                pt.placed.emplace_back(PlacedClipMap::freeze(
+                    c.source_in, c.still_duration, c.timeline_start));
+            } else {
+                pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
+                                       c.timeline_start);
+            }
+        }
+        pt.track = std::make_unique<VideoTrack>(
+            name + ".track" + std::to_string(index) + "[" + id + "]");
+        pt.track->set_clips(pt.clips);
+        pt.track->set_shared_egl_context(egl_display, egl_share, egl_config);
+        return pt.track->open();
+    }
+
+    // Attach + start ONE pump over an already-built (open) track — the reconcile
+    // additive-add path (ADR-0005), mirroring start_pumps' per-track body so a
+    // freshly added track behaves exactly like one brought up at open() time.
+    Result<void> start_pump_for(PerTrack& pt, size_t index) {
+        if (!pt.track) {
+            return fail(ErrorCode::InvalidState, "Compositor: track already moved");
+        }
+        pt.pump = std::make_unique<VideoTrackPump>(
+            std::move(pt.track),
+            name + ".pump" + std::to_string(index) + "[" + pt.id + "]");
+        if (frame_ready_cb) pt.pump->set_frame_ready_callback(frame_ready_cb);
+        if (auto rc = pt.pump->start(); !rc) {
+            pt.pump.reset();
+            return rc;
+        }
+        pt.pump->set_scrub_byte_budget(scrub_byte_budget);
+        pt.pump->set_scrub_geometry(scrub_dense_span_ns, scrub_dense_interval_ns,
+                                    scrub_coarse_interval_ns);
+        pt.pump->set_scrub_center(ClockTime{scrub_center_tl_ns});
+        pt.pump->set_scrub_fill_active(scrub_fill_active);
+        return ok();
     }
 
     // True once `grid_t` has reached or passed the end of this track's last
@@ -1573,36 +1640,9 @@ Result<void> Compositor::open() {
     for (size_t i = 0; i < order.size(); ++i) {
         const auto& id = order[i];
         Impl::PerTrack pt;
-        pt.id    = id;
-        pt.clips = buckets[id];  // copy; VideoTrack::set_clips will move
-        std::sort(pt.clips.begin(), pt.clips.end(),
-                  [](const TrackClip& a, const TrackClip& b) {
-                      return a.timeline_start < b.timeline_start;
-                  });
-        pt.placed.clear();
-        pt.placed.reserve(pt.clips.size());
-        for (const auto& c : pt.clips) {
-            // Still clip (ADR-0032 Freeze / ADR-0036 Text Clip): the constant
-            // hold map gives the clip its [timeline_start, timeline_start +
-            // still_duration) extent. Without this the plain ctor sees an invalid
-            // source_out and collapses to a ZERO-length placement, so the plan
-            // synth's active_clip_index never matches in the span and the track
-            // is dropped to black.
-            if (c.still_duration.is_valid() &&
-                c.still_duration.nanoseconds() > 0) {
-                pt.placed.emplace_back(PlacedClipMap::freeze(
-                    c.source_in, c.still_duration, c.timeline_start));
-            } else {
-                pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
-                                       c.timeline_start);
-            }
-        }
-        pt.track = std::make_unique<VideoTrack>(impl_->name + ".track" +
-                                           std::to_string(i) + "[" + id + "]");
-        pt.track->set_clips(buckets[id]);
-        pt.track->set_shared_egl_context(impl_->egl_display, impl_->egl_share,
-                                         impl_->egl_config);
-        if (auto rc = pt.track->open(); !rc) {
+        // build_track stashes clips + PlacedClipMaps (still clips get a freeze
+        // map, ADR-0032/0036) and opens the VideoTrack on the shared context.
+        if (auto rc = impl_->build_track(pt, id, buckets[id], i); !rc) {
             AVF_ERROR(TAG, "[%s] track[%zu/%s] open failed: %s",
                       impl_->name.c_str(), i, id.c_str(),
                       rc.error().message().c_str());
@@ -1618,6 +1658,10 @@ Result<void> Compositor::open() {
     }
     AVF_INFO(TAG, "[%s] open: %zu track(s) over %zu clip(s)",
              impl_->name.c_str(), impl_->tracks.size(), impl_->clips.size());
+    // Pre-warm the Text Pass before returning so the cold open (already behind
+    // the rebuild spinner) absorbs the font-parse + shader-compile cost instead
+    // of the user's first keystroke (ADR-0036).
+    impl_->prewarm_text();
     return ok();
 }
 
@@ -1940,24 +1984,20 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
                   });
     }
 
-    // v1: the track SET must be identical (no track added or removed). A track
-    // restack (z-order change) is also out of scope for the in-place path.
-    if (desired_ids.size() != impl_->tracks.size()) {
-        return fail(ErrorCode::NotSupported, "Compositor::reconcile: track count changed");
-    }
-    for (const auto& pt : impl_->tracks) {
-        if (!buckets.count(pt.id)) {
-            return fail(ErrorCode::NotSupported, "Compositor::reconcile: track set changed");
-        }
-    }
+    // ADR-0005: the track SET may now differ by ADDED tracks (a new lane — all
+    // additive, opens only) and/or REMOVED tracks (a lane moved/deleted empty —
+    // absent from `buckets`, all closes). A KEPT track still follows ADR-0002's
+    // per-track shape (additive OR reparam/delete). A track that BOTH opens and
+    // closes a source still degrades to the warm rebuild.
 
-    // Pass 1 — VALIDATE every track keeps all its current sources BEFORE
-    // touching anything, so an ineligible edit leaves the live preview intact
-    // and the caller can rebuild without a half-applied state. Additive: a NEW
-    // clip MAY be opened (duplicate / split) as long as every existing clip
-    // keeps its decoder; a removal or source-replace still degrades to rebuild.
+    // Pass 1 — VALIDATE before touching anything, so an ineligible edit leaves
+    // the live preview intact and the caller can rebuild from a clean state.
+    // Only KEPT tracks need the shape check; an added track is trivially
+    // additive and a removed track is trivially all-closes.
     for (const auto& pt : impl_->tracks) {
-        const auto& desired = buckets[pt.id];
+        auto it = buckets.find(pt.id);
+        if (it == buckets.end()) continue;  // removed track — dropped in Pass 2
+        const auto& desired = it->second;
         std::vector<ReconcileClipId> cur, want;
         cur.reserve(pt.clips.size());
         for (const auto& c : pt.clips) cur.push_back({c.id, c.source_uri, false});
@@ -1974,11 +2014,19 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
         }
     }
 
-    // Pass 2 — APPLY. Re-parameterise each pump in place (decoders kept) and
-    // refresh the Compositor's per-track stash (clips + placement) that the
-    // realtime sample path and the Text Pass read.
-    for (auto& pt : impl_->tracks) {
-        auto desired = buckets[pt.id];   // copy: the pump consumes one, stash keeps one
+    // Pass 2 — APPLY. (a) Re-parameterise kept tracks in place (decoders kept).
+    // (b) Drop tracks that vanished from the desired set (moved/deleted empty).
+    // (c) Build + start a pump for each newly added track (a text lane opens no
+    // decoder, so this is ~free; a media lane opens only its own source).
+    std::vector<size_t> drop_idx;
+    for (size_t i = 0; i < impl_->tracks.size(); ++i) {
+        auto&      pt = impl_->tracks[i];
+        const auto it = buckets.find(pt.id);
+        if (it == buckets.end()) {     // (b) removed track
+            drop_idx.push_back(i);
+            continue;
+        }
+        auto desired = it->second;     // copy: the pump consumes one, stash keeps one
         if (auto rc = pt.pump->reconcile(desired, landing); !rc) {
             AVF_ERROR(TAG,
                       "[%s] reconcile: pump '%s' failed (%s) — caller must rebuild",
@@ -2001,9 +2049,39 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
         pt.has_last = false;   // hold-last frame was stamped through the old trim
         pt.synced   = false;
     }
+    // (b) Drop removed tracks back-to-front (stop joins the decode thread).
+    for (auto rit = drop_idx.rbegin(); rit != drop_idx.rend(); ++rit) {
+        auto& pt = impl_->tracks[*rit];
+        if (pt.pump)  pt.pump->stop();
+        if (pt.track) pt.track->close();
+        impl_->tracks.erase(impl_->tracks.begin() + static_cast<long>(*rit));
+    }
+    // (c) Add new tracks in desired (z) order, building + starting each pump.
+    size_t added = 0;
+    for (const auto& id : desired_ids) {
+        const bool exists = std::any_of(
+            impl_->tracks.begin(), impl_->tracks.end(),
+            [&](const Impl::PerTrack& pt) { return pt.id == id; });
+        if (exists) continue;
+        Impl::PerTrack pt;
+        const size_t index = impl_->tracks.size();
+        if (auto rc = impl_->build_track(pt, id, buckets[id], index); !rc) {
+            AVF_ERROR(TAG, "[%s] reconcile: add track '%s' open failed (%s) — "
+                           "caller must rebuild", impl_->name.c_str(), id.c_str(),
+                      rc.error().message().c_str());
+            return rc;
+        }
+        if (auto rc = impl_->start_pump_for(pt, index); !rc) {
+            AVF_ERROR(TAG, "[%s] reconcile: add track '%s' pump start failed (%s)",
+                      impl_->name.c_str(), id.c_str(), rc.error().message().c_str());
+            return rc;
+        }
+        impl_->tracks.push_back(std::move(pt));
+        ++added;
+    }
     impl_->track_order = std::move(z_order);
-    AVF_INFO(TAG, "[%s] reconcile: in-place reused decoders for %zu track(s)",
-             impl_->name.c_str(), impl_->tracks.size());
+    AVF_INFO(TAG, "[%s] reconcile: in-place %zu track(s) (+%zu added, -%zu removed)",
+             impl_->name.c_str(), impl_->tracks.size(), added, drop_idx.size());
     return ok();
 }
 

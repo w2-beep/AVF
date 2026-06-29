@@ -62,6 +62,15 @@ public:
                        ClockTime clip_relative_t, int canvas_w, int canvas_h,
                        const std::vector<unsigned char>& font_bytes);
 
+    // Pre-warm the one-time, content-independent costs so the user's FIRST typed
+    // character does not pay them on the render thread: parse `font_bytes` into a
+    // FontFace (HarfBuzz + FreeType, ~10ms for a CJK font) and compile the glyph
+    // + background GL programs (driver shader compile). The Compositor calls this
+    // at cold open (ADR-0036), where the work hides behind the rebuild that is
+    // already in flight. Idempotent (each ensure_* no-ops once done). Requires a
+    // shared GL context current. Returns false if the font/programs failed.
+    bool prewarm(const std::vector<unsigned char>& font_bytes);
+
     // Free every GL object. Call with the shared context current (Compositor
     // teardown), before the context is destroyed.
     void teardown() noexcept;

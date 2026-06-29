@@ -73,4 +73,13 @@ foreach(_t freetype harfbuzz msdfgen-core)
         set_target_properties(${_t} PROPERTIES
             INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_inc}")
     endif()
+    # Always optimise the text stack, even in Debug. msdfgen's per-glyph MSDF
+    # generation is O(pixels x edges); at -O0 a complex CJK glyph took ~110ms,
+    # so a fresh sentence froze the render thread for >1s on a Debug native
+    # build. These are third-party value-libraries we never step through, so
+    # -O2 in Debug costs no debuggability of our own code and turns the freeze
+    # into the few-ms/glyph the algorithm is meant to be.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(${_t} PRIVATE $<$<CONFIG:Debug>:-O2>)
+    endif()
 endforeach()

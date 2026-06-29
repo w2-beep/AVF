@@ -4,9 +4,9 @@
 #include "avf/platforms/android/text_pass.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
-
 #include "avf/api/text_cache_key.h"  // text_cache_key
 #include "avf/core/logger.h"
 #include "avf/core/text_anim.h"
@@ -24,7 +24,7 @@ constexpr const char* TAG = "TextPass";
 // resolution-independent, so one atlas serves every display size; these only
 // trade atlas memory vs. edge-band headroom. The pad also caps how far outline /
 // shadow bands can reach (ADR-0037).
-constexpr int kAtlasPxEm = 48;
+constexpr int kAtlasPxEm = 32;
 constexpr int kAtlasPad  = 6;
 
 // Per-vertex alpha rides alongside pos/uv so per-glyph TextAnim opacity (issue
@@ -362,6 +362,17 @@ bool TextPass::ensure_bg_program() noexcept {
     return true;
 }
 
+bool TextPass::prewarm(const std::vector<unsigned char>& font_bytes) {
+    // Do the content-independent one-time work up front (see header). ensure_font
+    // parses the (big CJK) font; ensure_program / ensure_bg_program trigger the
+    // driver's shader compile. The first real render then only pays its own
+    // glyph MSDF, not this ~30ms spike.
+    const bool ok_font = ensure_font(font_bytes);
+    const bool ok_prog = ensure_program();
+    const bool ok_bg   = ensure_bg_program();
+    return ok_font && ok_prog && ok_bg;
+}
+
 bool TextPass::ensure_font(const std::vector<unsigned char>& font_bytes) {
     if (face_) return true;
     if (font_bytes.empty()) return false;
@@ -469,9 +480,20 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
         }
     }
 
+    // One-time diagnostics for the first display of a text block (cache miss /
+    // non-anim). CJK first-encounter MSDF generation + big-font parse are the
+    // suspected cost; time them so the bottleneck is measured, not guessed.
+    using clk = std::chrono::steady_clock;
+    const auto t_render0 = clk::now();
+    const bool font_was_loaded = face_.has_value();
+    const auto t_font0 = clk::now();
     if (!ensure_font(font_bytes)) return empty;
+    const double font_ms =
+        std::chrono::duration<double, std::milli>(clk::now() - t_font0).count();
     if (!ensure_program())        return empty;
     if (!ensure_bg_program())     return empty;
+
+    const std::size_t glyphs_before = atlas_->glyph_count();
 
     TextBlockOpts opts;
     opts.align            = to_core_align(spec.align);
@@ -481,11 +503,15 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
         spec.wrap_width > 0.0f ? spec.wrap_width * static_cast<float>(canvas_w)
                                : 0.0f;
 
+    const auto t_layout0 = clk::now();
     const TextLayout tight =
         layout_text_block(*face_, *atlas_, spec.content, display_px, opts);
+    const double layout_ms =
+        std::chrono::duration<double, std::milli>(clk::now() - t_layout0).count();
     if (tight.quads.empty() || tight.out_width <= 0 || tight.out_height <= 0) {
         return empty;
     }
+    const std::size_t glyphs_new = atlas_->glyph_count() - glyphs_before;
 
     // Resolve every em→px→median style magnitude in host-tested core (ADR-0037);
     // this layer only binds the results. `tight.px_range` is the MSDF spread in
@@ -809,12 +835,16 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
     }
 
     cache_[key] = e;
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(clk::now() - t_render0).count();
     AVF_INFO(TAG,
              "rendered text \"%.16s\" -> tex %u (%dx%d), %zu glyph(s), "
-             "outline=%d shadow=%d bg=%d glow=%d",
+             "outline=%d shadow=%d bg=%d glow=%d | TIMING total=%.1fms "
+             "font_parse=%.1fms(first=%d) layout+msdf=%.1fms new_glyphs=%zu",
              spec.content.c_str(), (unsigned)e.tex, e.w, e.h, lay.quads.size(),
              has_outline ? 1 : 0, spec.shadow.enabled ? 1 : 0,
-             spec.background.enabled ? 1 : 0, glow_active ? 1 : 0);
+             spec.background.enabled ? 1 : 0, glow_active ? 1 : 0,
+             total_ms, font_ms, font_was_loaded ? 0 : 1, layout_ms, glyphs_new);
     return as_frame(e);
 }
 
