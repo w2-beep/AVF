@@ -515,6 +515,19 @@ class Editor {
 
     Result<void> set_preview_surface(void* native_surface);
 
+    // Live-rebind the preview surface on an ALREADY-PREPARED editor WITHOUT a
+    // teardown/rebuild — the host calls this when Android destroys + recreates
+    // the preview SurfaceView's Surface (app background→foreground, or a media-
+    // picker Activity round-trip). Unlike set_preview_surface (rejected after
+    // prepare), this keeps the Compositor, decoders, the timeline and the
+    // playhead alive and only swaps the GL sink's window EGLSurface in place,
+    // re-presenting the current frame — so the picture returns with no black gap
+    // and no timeline reload. Pass nullptr when the Surface is DESTROYED (detaches
+    // the sink so it stops drawing to a dead window) and the new handle when it is
+    // recreated. Before prepare() it just records the window (== set_preview_
+    // surface). Android-only; the host build returns NotSupported.
+    Result<void> rebind_preview_surface(void* native_surface);
+
     // Set the timeline's composition rate (project fps) — the fixed rate at
     // which preview produces composited frames, independent of any source's
     // frame rate (ADR-0011). The playhead is sampled once per composition tick;

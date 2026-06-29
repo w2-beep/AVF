@@ -51,6 +51,14 @@ struct AudioTrack::Impl {
         bool is_still() const noexcept {
             return still_duration.is_valid() && still_duration.nanoseconds() > 0;
         }
+        // Silent on the audio track: a Freeze/Text still, OR a visual-only clip
+        // (e.g. an Image Pass clip) whose audio source_uri is empty. Such clips
+        // keep a normal PlacedClipMap (sized from source_in/out) for gap timing
+        // but never open an AudioTrackSource — the track emits silence across
+        // their span instead of failing to fopen a non-existent audio source.
+        bool is_silent() const noexcept {
+            return is_still() || source_uri.empty();
+        }
     };
 
     std::string         name;
@@ -208,6 +216,10 @@ struct AudioTrack::Impl {
     }
 
     std::unique_ptr<AudioTrackSource> make_source(int ci) {
+        // Visual-only / silent clip (empty audio URI, e.g. an Image clip): no
+        // audio source to open. Return null quietly — the playback path treats
+        // it as a silent span — instead of logging an open failure every block.
+        if (clips[ci].is_silent()) return nullptr;
         auto s = std::make_unique<AudioTrackSource>(name + ".clip" + std::to_string(ci));
         s->set_source_url(clips[ci].source_uri);
         if (auto rc = s->open(); !rc) {
@@ -446,7 +458,7 @@ Result<void> AudioTrack::open() {
     // Open the first clip to resolve a missing source_out (single non-Freeze
     // clip "to end" case). A Freeze (ADR-0032) ignores source_out and decodes no
     // audio, so don't open a source for it.
-    if (!impl_->clips[0].is_still()) {
+    if (!impl_->clips[0].is_silent()) {
         if (auto rc = impl_->activate(0); !rc) return rc;
         if (!impl_->clips[0].source_out.is_valid()) {
             impl_->clips[0].source_out = impl_->active_src->duration();
@@ -530,10 +542,11 @@ Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) 
         I.emit_silence(out, frames);
         return ok();
     }
-    if (I.clips[ci].is_still()) {
-        // Freeze (ADR-0032): silent across its span. Treat like a gap — emit
-        // silence up to the clip's end, decoding no audio. Leave active_ci=-1 so
-        // the next advance_next re-resolves (and keeps emitting silence).
+    if (I.clips[ci].is_silent()) {
+        // Freeze (ADR-0032) or a visual-only Image clip (empty audio URI): silent
+        // across its span. Treat like a gap — emit silence up to the clip's end,
+        // decoding no audio. Leave active_ci=-1 so the next advance_next
+        // re-resolves (and keeps emitting silence).
         const int64_t end = I.clips[ci].placed.timeline_end().nanoseconds();
         int64_t frames = std::min<int64_t>(kAudioBlockFrames,
                                            ns_to_frames(end - I.cursor_ns));
@@ -622,9 +635,10 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
 
         // Not streaming: decide what is at the cursor — a clip, a gap, or end.
         const int ci = I.find_clip_at(I.cursor_ns);
-        if (ci >= 0 && I.clips[ci].is_still()) {
-            // Freeze (ADR-0032): silent span. Emit silence up to its end without
-            // decoding; cursor walks the span block by block until the next clip.
+        if (ci >= 0 && I.clips[ci].is_silent()) {
+            // Freeze (ADR-0032) or visual-only Image clip (empty audio URI):
+            // silent span. Emit silence up to its end without decoding; the
+            // cursor walks the span block by block until the next clip.
             const int64_t end = I.clips[ci].placed.timeline_end().nanoseconds();
             int64_t frames = std::min<int64_t>(kAudioBlockFrames,
                                                ns_to_frames(end - I.cursor_ns));

@@ -134,6 +134,20 @@ public:
         display_window_ = window;
     }
 
+    // Live-rebind the display window WITHOUT tearing the sink down — the host
+    // calls this when Android destroys + recreates the preview SurfaceView's
+    // Surface (app background→foreground, or a media-picker Activity round-trip),
+    // so the editor's EGL window surface goes stale but the Compositor, decoders
+    // and timeline are all still fine. Thread-safe: stashes the new ANativeWindow
+    // and wakes the render thread, which OWNS the EGL window surface and swaps it
+    // in place (eglMakeCurrent(EGL_NO_SURFACE) → eglDestroySurface old →
+    // eglCreateWindowSurface on the new window → re-present the last frame). Pass
+    // nullptr to DETACH on a surface-destroyed callback: the render thread drops
+    // its EGLSurface and stops swapping to the dead window until the next rebind,
+    // so no draw ever targets a destroyed Surface. A no-op before the render
+    // thread is up (set_display_surface seeds the first window for READY).
+    void rebind_display_surface(NativeWindowHandle window) noexcept;
+
     // Ordered Clip Effect chain (CONTEXT: Effect Instance). Each entry's
     // `name` must be one of builtin_effects(); per-instance `params` override
     // the definition's defaults (issue 0019 / ADR-0012). Unknown names cause
@@ -276,6 +290,12 @@ private:
     // owns the context.
     bool init_egl_and_gl_();
     void teardown_egl_and_gl_();
+
+    // Render-thread half of rebind_display_surface(): swap egl_surface_ to
+    // rebind_window_ (or detach to EGL_NO_SURFACE if it is null), re-querying the
+    // window size and re-presenting the last frame. Only ever runs on the render
+    // thread, which owns the EGL window surface.
+    void apply_rebind_();
     bool compile_effect_chain_();
     void resize_fbo_chain_(int32_t width, int32_t height);
 
@@ -388,6 +408,14 @@ private:
     mutable std::mutex          state_mu_;
     NativeWindowHandle          display_window_ = nullptr;
     std::vector<EffectInstance> requested_effects_;
+
+    // --- live surface rebind (background/foreground, picker round-trip) ---
+    // The request is stashed under rebind_mu_ and serviced on the render thread
+    // (apply_rebind_) so the EGL window surface is only ever touched by its
+    // owning thread. rebind_window_ == nullptr means "detach" (drop the surface).
+    std::mutex          rebind_mu_;
+    NativeWindowHandle  rebind_window_ = nullptr;
+    std::atomic<bool>   rebind_pending_{false};
 
     // Cached video caps (set from Caps event).
     int32_t caps_width_  = 0;

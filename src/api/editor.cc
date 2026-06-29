@@ -638,6 +638,28 @@ Result<void> Editor::set_preview_surface(void* native_surface) {
     return ok();
 }
 
+Result<void> Editor::rebind_preview_surface(void* native_surface) {
+    // Always keep the recorded window in sync so a later cold rebuild (e.g.
+    // teardown + prepare) uses the current surface.
+    impl_->preview_surface = native_surface;
+
+    // Before prepare (or after teardown) the GL sink doesn't exist yet — there
+    // is nothing to rebind, so recording the window is all set_preview_surface
+    // would do anyway. The eventual prepare()/build_preview_graph() picks it up.
+    if (!impl_->prepared_tl || !impl_->vsink) {
+        AVF_INFO(TAG, "rebind_preview_surface (no live sink): %p", native_surface);
+        return ok();
+    }
+
+    // Live path: hand the new window to the GL sink, which swaps its EGL window
+    // surface on its own render thread (keeping the Compositor / decoders /
+    // timeline intact). A null handle detaches until the next rebind.
+    impl_->vsink->rebind_display_surface(
+        static_cast<android::NativeWindowHandle>(native_surface));
+    AVF_INFO(TAG, "rebind_preview_surface (live): %p", native_surface);
+    return ok();
+}
+
 /**
  * 构建时间线预览图。
  * 视频sink（EGL + present only; pull tree feeds it）。
@@ -1047,25 +1069,37 @@ void Editor::Impl::audio_loop() {
         return s16.size() * sizeof(int16_t);
     };
 
+    // Bytes of the current `blk` already written to the ring. Persists across a
+    // pause/seek interruption so the RE-attempt resumes from the unwritten tail
+    // instead of re-sending the whole block. Re-sending duplicated the already-
+    // written prefix in the byte ring — both an audible repeated fragment AND a
+    // half-frame byte shift that desynced L/R for the rest of the stream — heard
+    // as an intermittent "呲" pop right after resume. Reset to 0 whenever a fresh
+    // block replaces `blk` (see the get_block_at + advance_next sites below).
+    size_t blk_written = 0;
+
     // Convert one canonical block to S16 and write it to the ring, blocking on a
-    // full ring. Returns false if pause/seek/stop interrupted the write.
+    // full ring. Resumes from blk_written so a pause/seek-interrupted block is
+    // completed (not duplicated) on the next attempt. Returns false if
+    // pause/seek/stop interrupted the write (blk_written keeps the progress).
     auto write_block = [&](android::AudioBlock& b) -> bool {
-        size_t rem = to_s16(b);
-        if (rem == 0) return true;
-        const auto* p = reinterpret_cast<const uint8_t*>(s16.data());
-        while (rem > 0) {
+        const size_t total = to_s16(b);
+        if (total == 0) { blk_written = 0; return true; }
+        if (blk_written > total) blk_written = 0;  // guard: block changed unexpectedly
+        const auto* base = reinterpret_cast<const uint8_t*>(s16.data());
+        while (blk_written < total) {
             {
                 std::lock_guard<std::mutex> lk(audio_mu);
                 if (audio_stop || !audio_running || audio_dirty) return false;
             }
-            const size_t n = sink->write_external(p, rem);
+            const size_t n = sink->write_external(base + blk_written, total - blk_written);
             if (n == 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            p += n;
-            rem -= n;
+            blk_written += n;
         }
+        blk_written = 0;  // whole block flushed; the next block starts fresh
         return true;
     };
 
@@ -1115,8 +1149,9 @@ void Editor::Impl::audio_loop() {
                 if (audio_stop) return;
                 continue;  // primed stays false → retry the seek next wake
             }
-            primed  = true;
-            pending = true;  // the freshly-seeked block still needs writing
+            primed      = true;
+            pending     = true;  // the freshly-seeked block still needs writing
+            blk_written = 0;     // fresh block + flushed ring: write from the start
         }
 
         if (prime) {
@@ -1170,9 +1205,9 @@ void Editor::Impl::audio_loop() {
                 if (audio_stop) return;
                 if (!audio_running || audio_dirty) break;
             }
-            // Re-attempt the last (possibly pause-interrupted) block first; in
-            // the common full-ring case it had 0 bytes written so this is a
-            // clean continuation, not a duplicate.
+            // Re-attempt the last (pause-interrupted) block first. write_block
+            // resumes from blk_written, so any bytes already in the ring are NOT
+            // re-sent — a clean continuation, never a duplicate.
             if (pending) {
                 if (!write_block(blk)) break;  // interrupted again → stay pending
                 pending = false;
@@ -2306,6 +2341,9 @@ Result<void> Editor::materialize_reversals(ProgressCallback progress_cb,
 #else  // non-Android host build
 
 Result<void> Editor::set_preview_surface(void*) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::rebind_preview_surface(void*) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<void> Editor::prepare() {

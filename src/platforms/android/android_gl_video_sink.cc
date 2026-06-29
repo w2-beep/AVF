@@ -781,25 +781,31 @@ void AndroidGLVideoSink::teardown_egl_and_gl_() {
     jni_surface_global_         = nullptr;
     jni_surface_texture_global_ = nullptr;
 
-    // GL teardown — context must still be current.
-    if (egl_display_ && egl_context_ != EGL_NO_CONTEXT) {
+    // GL teardown — needs the context current against a surface. If we were torn
+    // down while DETACHED (egl_surface_ == EGL_NO_SURFACE after a rebind to no
+    // window) the context can't be made current portably, so skip the explicit
+    // glDelete*: eglDestroyContext below frees every GL object the context owned
+    // anyway. Either way clear the CPU-side handles so we don't reuse stale ids.
+    const bool have_surface = egl_surface_ != EGL_NO_SURFACE;
+    if (have_surface && egl_display_ && egl_context_ != EGL_NO_CONTEXT) {
         eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_);
+        for (auto& pass : effect_passes_) {
+            if (pass.program) glDeleteProgram(pass.program);
+        }
+        if (present2d_program_) glDeleteProgram(present2d_program_);
+        for (int i = 0; i < 2; ++i) {
+            if (fbo_[i])     glDeleteFramebuffers(1, &fbo_[i]);
+            if (fbo_tex_[i]) glDeleteTextures   (1, &fbo_tex_[i]);
+        }
+        if (quad_vbo_)    glDeleteBuffers (1, &quad_vbo_);
+        if (oes_texture_) glDeleteTextures(1, &oes_texture_);
     }
-    for (auto& pass : effect_passes_) {
-        if (pass.program) glDeleteProgram(pass.program);
-    }
-    if (present2d_program_) {
-        glDeleteProgram(present2d_program_);
-        present2d_program_ = 0;
-    }
-    present2d_root_ = {};
+    present2d_program_ = 0;
+    present2d_root_    = {};
     effect_passes_.clear();
-    for (int i = 0; i < 2; ++i) {
-        if (fbo_[i])     { glDeleteFramebuffers(1, &fbo_[i]);    fbo_[i]     = 0; }
-        if (fbo_tex_[i]) { glDeleteTextures   (1, &fbo_tex_[i]); fbo_tex_[i] = 0; }
-    }
-    if (quad_vbo_)    { glDeleteBuffers (1, &quad_vbo_);   quad_vbo_    = 0; }
-    if (oes_texture_) { glDeleteTextures(1, &oes_texture_); oes_texture_ = 0; }
+    for (int i = 0; i < 2; ++i) { fbo_[i] = 0; fbo_tex_[i] = 0; }
+    quad_vbo_    = 0;
+    oes_texture_ = 0;
 
     if (egl_display_) {
         eglMakeCurrent(egl_display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -1044,6 +1050,10 @@ bool AndroidGLVideoSink::draw_external_2d_(uint32_t texture) {
 }
 
 bool AndroidGLVideoSink::maybe_present_scrub_() {
+    // Detached (surface destroyed under us): there is no window to swap to. Leave
+    // scrub_pending_ untouched so the present is re-issued once a rebind restores
+    // the EGL surface (apply_rebind_ also re-arms it).
+    if (egl_surface_ == EGL_NO_SURFACE) return false;
     if (!scrub_pending_.exchange(false, std::memory_order_acq_rel)) return false;
     // Gap present: clear the window to opaque black and swap (issue 0012).
     if (scrub_black_.exchange(false, std::memory_order_acq_rel)) {
@@ -1091,6 +1101,67 @@ void AndroidGLVideoSink::present_black() noexcept {
     scrub_pending_.store(true, std::memory_order_release);
     { std::lock_guard<std::mutex> lk(q_mu_);    q_cv_.notify_one(); }
     { std::lock_guard<std::mutex> lk(flush_mu_); flush_cv_.notify_all(); }
+}
+
+void AndroidGLVideoSink::rebind_display_surface(NativeWindowHandle window) noexcept {
+    { std::lock_guard<std::mutex> lk(rebind_mu_); rebind_window_ = window; }
+    rebind_pending_.store(true, std::memory_order_release);
+    // Wake whichever render loop is parked (push: q_cv_; pull: flush_cv_) so the
+    // swap happens promptly even while paused/idle, not on the 1s heartbeat.
+    { std::lock_guard<std::mutex> lk(q_mu_);    q_cv_.notify_one(); }
+    { std::lock_guard<std::mutex> lk(flush_mu_); flush_cv_.notify_all(); }
+    AVF_INFO(TAG, "rebind_display_surface req: win=%p", (void*)window);
+}
+
+void AndroidGLVideoSink::apply_rebind_() {
+    if (egl_display_ == EGL_NO_DISPLAY) return;  // render thread not up yet
+
+    NativeWindowHandle win = nullptr;
+    { std::lock_guard<std::mutex> lk(rebind_mu_); win = rebind_window_; }
+
+    // Release the context from the thread (fully current-less, so we don't
+    // depend on EGL_KHR_surfaceless_context) and destroy the old window surface.
+    // The old ANativeWindow is very likely already dead (Android destroyed the
+    // SurfaceView), so do NOT touch it beyond eglDestroySurface.
+    eglMakeCurrent(egl_display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (egl_surface_ != EGL_NO_SURFACE) {
+        eglDestroySurface(egl_display_, egl_surface_);
+        egl_surface_ = EGL_NO_SURFACE;
+    }
+    display_window_ = win;
+    if (!win) {
+        // Detach only — stay surfaceless (the swap sites skip while
+        // egl_surface_ == EGL_NO_SURFACE) until the next rebind hands us a window.
+        AVF_INFO(TAG, "rebind: detached (no window)");
+        return;
+    }
+
+    egl_surface_ = eglCreateWindowSurface(egl_display_, egl_config_,
+                                          static_cast<ANativeWindow*>(win), nullptr);
+    if (egl_surface_ == EGL_NO_SURFACE) {
+        AVF_ERROR(TAG, "rebind: eglCreateWindowSurface failed: 0x%x", eglGetError());
+        return;
+    }
+    if (!eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_)) {
+        AVF_ERROR(TAG, "rebind: eglMakeCurrent failed: 0x%x", eglGetError());
+        eglDestroySurface(egl_display_, egl_surface_);
+        egl_surface_ = EGL_NO_SURFACE;
+        return;
+    }
+    eglQuerySurface(egl_display_, egl_surface_, EGL_WIDTH,  &surface_w_);
+    eglQuerySurface(egl_display_, egl_surface_, EGL_HEIGHT, &surface_h_);
+    AVF_INFO(TAG, "rebind: new surface %dx%d", surface_w_, surface_h_);
+
+    // Re-present the last frame so the picture returns immediately while paused
+    // (the common picker/background return). The last external-2D (Compositor /
+    // scrub) texture is still valid — the rebind kept the shared GL context and
+    // every texture; only the window surface changed. If nothing was ever
+    // presented, clear to black rather than show undefined window content.
+    if (scrub_tex_.load(std::memory_order_acquire) != 0) {
+        scrub_pending_.store(true, std::memory_order_release);
+    } else {
+        present_black();
+    }
 }
 
 bool AndroidGLVideoSink::wait_for_new_frame_locked_() {
@@ -1190,7 +1261,8 @@ void AndroidGLVideoSink::render_thread_main() {
             q_cv_.wait_for(lk, std::chrono::milliseconds(kHeartbeatPeriodMs),
                            [this] {
                                return q_stop_ || !q_.empty() ||
-                                      scrub_pending_.load(std::memory_order_acquire);
+                                      scrub_pending_.load(std::memory_order_acquire) ||
+                                      rebind_pending_.load(std::memory_order_acquire);
                            });
             const auto now = clk_t::now();
             if (now - last_heartbeat >=
@@ -1223,6 +1295,11 @@ void AndroidGLVideoSink::render_thread_main() {
         // Free slot for any chain_fn currently blocked in enqueue_frame().
         q_cv_.notify_one();
 
+        // Live surface rebind (background/foreground, picker round-trip): swap
+        // the EGL window surface in place BEFORE any present so we never draw to
+        // a dead window.
+        if (rebind_pending_.exchange(false, std::memory_order_acq_rel)) apply_rebind_();
+
         // Scrub present (no-op unless a request is pending).
         if (maybe_present_scrub_()) continue;
 
@@ -1247,6 +1324,22 @@ void AndroidGLVideoSink::process_pending_frame_(PendingFrame& frame) {
     render_stage_frame_.fetch_add(1, std::memory_order_relaxed);
 
     if (flushing_.load(std::memory_order_acquire)) {
+        if (frame.buffer) {
+            if (auto* m = find_meta<AndroidVideoFrameMeta>(frame.buffer)) {
+                m->release_now(/*render=*/false);
+            }
+        }
+        return;
+    }
+
+    // Detached (surface destroyed under us, e.g. backgrounded): there is no
+    // window to present to and the render thread's context is current-less.
+    // DROP the frame (release the codec slot WITHOUT queueing into a
+    // SurfaceTexture we are not draining — that would fill the BufferQueue and
+    // block this thread) and return. Touches no GL, so it is safe with no
+    // current context. The picture is restored by the next rebind, which
+    // re-presents the last composited frame.
+    if (egl_surface_ == EGL_NO_SURFACE) {
         if (frame.buffer) {
             if (auto* m = find_meta<AndroidVideoFrameMeta>(frame.buffer)) {
                 m->release_now(/*render=*/false);
@@ -1464,6 +1557,9 @@ void AndroidGLVideoSink::render_thread_main_pull_() {
             std::lock_guard<std::mutex> lk(q_mu_);
             if (q_stop_) break;
         }
+        // Live surface rebind (background/foreground, picker round-trip): swap
+        // the EGL window surface in place before any present.
+        if (rebind_pending_.exchange(false, std::memory_order_acq_rel)) apply_rebind_();
         // Scrub present (no-op unless a request is pending). This is how scrub
         // frames reach the display while preview is suspended (flushing): the
         // editor flushes the preview graph so this loop parks below instead of
@@ -1477,7 +1573,8 @@ void AndroidGLVideoSink::render_thread_main_pull_() {
                 lk, std::chrono::milliseconds(kHeartbeatPeriodMs),
                 [this] {
                     return !flushing_.load(std::memory_order_acquire) ||
-                           scrub_pending_.load(std::memory_order_acquire);
+                           scrub_pending_.load(std::memory_order_acquire) ||
+                           rebind_pending_.load(std::memory_order_acquire);
                 });
             continue;
         }
@@ -1497,7 +1594,8 @@ void AndroidGLVideoSink::render_thread_main_pull_() {
                 [this] {
                     return playing_requested_.load(std::memory_order_acquire) ||
                            flushing_.load(std::memory_order_acquire) ||
-                           scrub_pending_.load(std::memory_order_acquire);
+                           scrub_pending_.load(std::memory_order_acquire) ||
+                           rebind_pending_.load(std::memory_order_acquire);
                 });
             continue;
         }

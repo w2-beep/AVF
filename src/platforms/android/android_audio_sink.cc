@@ -238,6 +238,32 @@ StateChangeReturn AndroidAudioSink::change_state_null_to_ready() {
 StateChangeReturn AndroidAudioSink::change_state_ready_to_paused() {
     if (format_known_) {
         if (!open_stream()) return StateChangeReturn::Failure;
+        // Warm-start the device NOW, while still PAUSED. An Exclusive LowLatency
+        // stream takes hundreds of ms to actually begin advancing its frame
+        // counter after requestStart() (cold start). If we deferred that to the
+        // first play(), the audio master clock couldn't anchor for that warm-up
+        // window, so the video paced off the wall clock and ran ahead — then,
+        // when the clock finally anchored at the play cursor, the picture had to
+        // freeze (~300ms observed) for the audio to catch up: the "卡一下" at the
+        // very start of playback. Starting here (fade_target_ defaults to 0, so
+        // the callback emits pure silence — see onAudioReady's faded-out path)
+        // makes the device clock already fresh by the time play() arms the
+        // fade-in, so the first play anchors instantly, exactly like a warm
+        // pause→resume. The stream is closed again on Paused->Ready.
+        if (auto* s = stream_.load(std::memory_order_acquire)) {
+            const auto st = s->getState();
+            if (st != oboe::StreamState::Started &&
+                st != oboe::StreamState::Starting) {
+                const auto rc = s->requestStart();
+                if (rc != oboe::Result::OK) {
+                    AVF_ERROR(TAG, "AudioSink: warm requestStart failed: %d",
+                              static_cast<int>(rc));
+                } else {
+                    AVF_INFO(TAG, "AudioSink READY -> PAUSED: stream warm-started "
+                             "(silent, clock priming) stream=%p", (void*)s);
+                }
+            }
+        }
     }
     // 返回 Async:语义是"PAUSED 还没真正完成,要等 preroll(收到第一个 buffer)才算完"
     return StateChangeReturn::Async;  // signals preroll-pending semantics
