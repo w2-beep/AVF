@@ -230,6 +230,19 @@ struct TextSpec {
     float wrap_width = 0.0f;
 };
 
+// Image Clip source (CONTEXT "Image Clip"). The other kind of still clip whose
+// picture comes from outside the timeline's decoded media: a non-empty `uri`
+// makes the owning clip an Image Clip — no `source_uri` (so the demux never
+// touches it), silent, picture decoded ONCE by the Image Pass (stb_image) into
+// one RGBA texture that flows through the ordinary Compositor Layout/opacity/
+// composite path exactly like a video frame or a Text Pass picture. Empty (the
+// default) leaves it an ordinary media clip. Mirrors TextSpec's role. See
+// is_image_clip().
+struct ImageSpec {
+    // Absolute path to the image file to decode (jpg/png/etc, per stb_image).
+    std::string uri;
+};
+
 struct ClipDescriptor {
     // Clip Identity (CONTEXT "Clip Identity", ADR-0002 demo): the host-assigned
     // stable id that names this Clip across edits, so a Timeline Reconcile can
@@ -301,6 +314,13 @@ struct ClipDescriptor {
     // empty ⇒ the Text Pass evaluates it per frame in clip-relative time and
     // re-renders without caching.
     TextAnim text_anim;
+
+    // Image Clip source (CONTEXT "Image Clip"). A non-empty `image.uri` makes
+    // this an Image Clip: no `source_uri`, silent, picture from the Image Pass,
+    // occupying its `still_duration` on a video track. Empty (the default)
+    // leaves it an ordinary media clip / Freeze / Text Clip. See
+    // is_image_clip(); mutually exclusive with `text`.
+    ImageSpec image;
 
     // Reverse (剪映's 倒放, ADR-0031). When true, this clip plays its trimmed
     // source span BACKWARDS. Realised by materialising a reversed rendition of
@@ -388,8 +408,16 @@ struct ClipDescriptor {
         return !text.content.empty();
     }
 
+    // An Image Clip is marked by a non-empty image uri (CONTEXT "Image Clip"):
+    // no media source, picture from an Image Pass. Mutually exclusive with a
+    // Text Clip.
+    [[nodiscard]] bool is_image_clip() const noexcept {
+        return !image.uri.empty();
+    }
+
     // A still clip holds a fixed picture for a stored timeline duration — a
-    // Freeze or a Text Clip (ADR-0032 / ADR-0036) — rather than streaming.
+    // Freeze, a Text Clip, or an Image Clip (ADR-0032 / ADR-0036) — rather than
+    // streaming.
     [[nodiscard]] bool is_still() const noexcept {
         return still_duration.is_valid() && still_duration.nanoseconds() > 0;
     }

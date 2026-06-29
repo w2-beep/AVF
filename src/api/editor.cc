@@ -1410,6 +1410,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         tc.still_duration = c.still_duration;   // still clip: Freeze/Text (ADR-0032/0036)
         tc.text           = c.text;             // Text Clip content + style (ADR-0036)
         tc.text_anim      = c.text_anim;        // Per-glyph stagger animation (issue 0038)
+        tc.image          = c.image;            // Image Clip source (CONTEXT "Image Clip")
         tc.opacity        = c.opacity;
         tc.dst_x          = c.dst_rect.x;
         tc.dst_y          = c.dst_rect.y;

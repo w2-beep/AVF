@@ -93,6 +93,7 @@ set(AVF_ANDROID_SOURCES
     video_track.cc
     video_track_pump.cc
     text_pass.cc
+    image_pass.cc
     compositor.cc
     audio_track_source.cc
     audio_track.cc
@@ -125,6 +126,12 @@ endif()
 # Header-only time-stretch; PRIVATE because it's only used inside avf-core's
 # audio_stretch.cc and not exposed through any public avf header.
 target_link_libraries(avf-core PRIVATE avf_signalsmith_stretch)
+
+# Header-only image decoder (stb_image, public domain). PRIVATE + SYSTEM:
+# only image_pass.cc compiles STB_IMAGE_IMPLEMENTATION, and stb's headers
+# would otherwise trip avf-core's -Wall -Wextra -Wpedantic.
+target_include_directories(avf-core SYSTEM PRIVATE
+    ${avf_SOURCE_DIR}/thirdparty/stb)
 
 target_link_libraries(avf-core PUBLIC
     ${_avf_oboe_target}

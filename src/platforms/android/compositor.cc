@@ -25,6 +25,7 @@
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
 #include "avf/platforms/android/text_pass.h"               // ADR-0036 Text Pass
+#include "avf/platforms/android/image_pass.h"              // Image Clip Image Pass
 #include "avf/platforms/android/video_track_pump.h"             // preview decode pumps
 
 namespace avf {
@@ -717,6 +718,12 @@ struct Compositor::Impl {
     std::vector<unsigned char>      font_bytes_;
     std::unique_ptr<TextPass>       text_pass_;
 
+    // Image Pass (CONTEXT "Image Clip"). The GL decoder that turns an Image
+    // Clip's file into one premultiplied RGBA texture, injected as that track's
+    // per-frame source before synthesis — the still-clip twin of the Text Pass.
+    // Lazy: built on first image render, sharing the CompositorFbo's GL context.
+    std::unique_ptr<ImagePass>      image_pass_;
+
     // Replace `frames[i]` with the Text Pass picture for any track whose ACTIVE
     // clip at `grid_t` is a Text Clip (ADR-0036). Runs after the per-track frame
     // is pulled (the pump yields black for a Text Clip — no decodable source)
@@ -782,6 +789,47 @@ struct Compositor::Impl {
                 if (tf.texture != 0) {
                     tf.pts    = grid_t;
                     frames[i] = std::move(tf);
+                }
+                break;  // one active clip per track
+            }
+        }
+    }
+
+    // Replace `frames[i]` with the Image Pass picture for any track whose ACTIVE
+    // clip at `grid_t` is an Image Clip (CONTEXT "Image Clip") — the still-clip
+    // twin of inject_text_frames. The pump yields black for an Image Clip (no
+    // decodable source, like a Text Clip), and the decoded image overwrites it
+    // here so it flows through the ordinary Layout/opacity/composite path. Same
+    // frame-aligned activation gate; a no-op when no track has an active image.
+    void inject_image_frames(ClockTime grid_t, std::vector<CachedFrame>& frames) {
+        bool any = false;
+        for (size_t i = 0; i < tracks.size() && i < frames.size(); ++i) {
+            const auto& pt = tracks[i];
+            for (size_t j = 0; j < pt.clips.size(); ++j) {
+                if (pt.clips[j].image.uri.empty()) continue;
+                if (j >= pt.placed.size() ||
+                    !clip_active_on_grid(pt.placed[j], grid_t)) {
+                    continue;
+                }
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+        if (!ensure_fbo() || !fbo->make_current()) return;
+        if (!image_pass_) image_pass_ = std::make_unique<ImagePass>();
+        for (size_t i = 0; i < tracks.size() && i < frames.size(); ++i) {
+            const auto& pt = tracks[i];
+            for (size_t j = 0; j < pt.clips.size(); ++j) {
+                if (pt.clips[j].image.uri.empty()) continue;
+                if (j >= pt.placed.size() ||
+                    !clip_active_on_grid(pt.placed[j], grid_t)) {
+                    continue;
+                }
+                CachedFrame imf = image_pass_->render(pt.clips[j].image);
+                if (imf.texture != 0) {
+                    imf.pts   = grid_t;
+                    frames[i] = std::move(imf);
                 }
                 break;  // one active clip per track
             }
@@ -1580,16 +1628,19 @@ void Compositor::close() {
     }
     impl_->tracks.clear();
     if (impl_->fbo) {
-        // Text Pass GL objects share the FBO's context — free them while it is
-        // still current, before the FBO context is torn down (ADR-0036).
-        if (impl_->text_pass_ && impl_->fbo->make_current()) {
-            impl_->text_pass_->teardown();
+        // Text/Image Pass GL objects share the FBO's context — free them while
+        // it is still current, before the FBO context is torn down (ADR-0036).
+        if (impl_->fbo->make_current()) {
+            if (impl_->text_pass_)  impl_->text_pass_->teardown();
+            if (impl_->image_pass_) impl_->image_pass_->teardown();
         }
         impl_->text_pass_.reset();
+        impl_->image_pass_.reset();
         impl_->fbo->teardown();
         impl_->fbo.reset();
     } else {
         impl_->text_pass_.reset();
+        impl_->image_pass_.reset();
     }
 }
 
@@ -1617,6 +1668,7 @@ Result<void> Compositor::get_frame_at(ClockTime timeline_time, CachedFrame& out)
         impl_->tracks[i].synced = true;
     }
     impl_->inject_text_frames(timeline_time, frames);  // ADR-0036
+    impl_->inject_image_frames(timeline_time, frames);  // Image Clip
     const FramePlan plan = impl_->synthesise_plan(timeline_time, frames);
     if (!impl_->execute_plan(plan, out)) {
         out         = CachedFrame{};
@@ -1673,6 +1725,7 @@ Result<void> Compositor::advance_next(CachedFrame& out, bool& reached_eos) {
         if (!frames[i].black) all_eos = false;
     }
     impl_->inject_text_frames(tl, frames);  // ADR-0036
+    impl_->inject_image_frames(tl, frames);  // Image Clip
     const FramePlan plan = impl_->synthesise_plan(tl, frames);
     if (!impl_->execute_plan(plan, out)) {
         out       = CachedFrame{};
@@ -1754,6 +1807,7 @@ Result<void> Compositor::advance_to(ClockTime grid_t, CachedFrame& out,
     // Effects on single-track exports — Preview and Export now agree pixel-
     // for-pixel through the same synth+exec.
     impl_->inject_text_frames(grid_t, frames);  // ADR-0036
+    impl_->inject_image_frames(grid_t, frames);  // Image Clip
     const FramePlan plan = impl_->synthesise_plan(grid_t, frames);
     if (!impl_->execute_plan(plan, out)) {
         out       = CachedFrame{};
@@ -2213,6 +2267,7 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     // spans uniformly — single-track included (the pre-0016 fast path here
     // skipped Layout for the same reason as get_frame_at).
     impl_->inject_text_frames(t, frames);  // ADR-0036
+    impl_->inject_image_frames(t, frames);  // Image Clip
     const FramePlan plan = impl_->synthesise_plan(t, frames);
     if (!impl_->execute_plan(plan, out)) {
         out       = CachedFrame{};

@@ -115,11 +115,12 @@ a timeline), encoder (it's the whole encode+mux write-out, not one codec).
 
 **Still clip**:
 The shared *shape* of a clip that shows one fixed picture for an explicit,
-*stored* timeline duration, silent — a Freeze frame now, an imported image
-later. A shape, not a runtime mechanism: still clips differ in where the picture
-comes from (a Freeze re-decodes one frame of its source video; an image clip
-decodes an image file). The common property is stored duration (the *Clip*
-exception) and held serving. See ADR-0032.
+*stored* timeline duration, silent — a Freeze frame, a Text Clip, or an imported
+Image Clip. A shape, not a runtime mechanism: still clips differ in where the
+picture comes from (a Freeze re-decodes one frame of its source video; a Text
+Clip rasterizes glyphs; an Image Clip decodes an image file). The common
+property is stored duration (the *Clip* exception) and held serving. See
+ADR-0032.
 _Avoid_: Still Source (retired — there is no separate decoder-less source kind;
 a Freeze uses an ordinary VideoTrackSource), photo.
 
@@ -147,6 +148,29 @@ multiple Text Clips on multiple (stacked, non-overlapping-per-track) video
 tracks, 剪映's 文本轨道 modelled without a new overlapping-track kind.
 _Avoid_: caption / subtitle (name a *use*; the clip is a Text Clip), text layer,
 sticker (a future image overlay, not text), 文本框 (UI term).
+
+**Image Clip (图片)**:
+A still clip whose picture is a decoded image *file* rather than a video frame
+(Freeze) or rasterized text (Text Clip): it shows the image for an explicit
+*stored* timeline duration, silent, and otherwise behaves as an ordinary clip —
+composing with Layout transform, opacity, Clip Effects, transitions and z-order
+exactly like a Freeze. It carries an `image.uri` and **no `source_uri`**; its
+picture comes from an **Image Pass** (stb_image decode → one premultiplied GL
+texture, keyed/cached by uri), injected into the compositor's per-track frame
+before synthesis — the still-clip twin of the Text Pass. VideoTrack serves a
+BLACK placeholder for it (no decoder), exactly as for a Text Clip. See ADR-0040.
+_Avoid_: photo, picture, sticker (a future overlay concept), Still Source
+(retired mechanism name), image source / image decoder (there is no
+VideoTrackSource-like element — just the Image Pass).
+
+**Image Pass**:
+The GL half of an Image Clip (the still-clip twin of the Text Pass): decodes an
+image file via stb_image into one premultiplied-alpha RGBA texture (cached by
+uri, so each image decodes once), which the Compositor injects as the clip's
+per-track frame so it flows through the ordinary Layout/opacity/composite path.
+See ADR-0040.
+_Avoid_: image decoder (it's a render pass that owns decode+upload, not a codec
+element), thumbnailer.
 
 **Pitch Follow (声音变调)**:
 A per-Clip audio flag governing how pitch responds to Speed. Off (the default):

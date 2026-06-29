@@ -73,6 +73,13 @@ struct TrackClip {
     // grid_t at `(grid_t - placed.timeline_start())` clip-relative time.
     TextAnim    text_anim;
 
+    // Image Clip source (CONTEXT "Image Clip"). A non-empty `image.uri` makes
+    // this the other kind of still clip: no media source, picture decoded by the
+    // Compositor's Image Pass. VideoTrack decodes nothing for it (black
+    // placeholder); AudioTrack treats it as a silent still. Empty (default)
+    // leaves an ordinary media clip / Freeze / Text Clip.
+    ImageSpec   image;
+
     // Per-clip Pitch Follow (声音变调, ADR-0017 / M1-03). Consulted by AudioTrack
     // only. false (default) = pitch preserved across Speed; true = pitch tracks
     // Speed via a 12·log2(Speed)-semitone transpose on the same AudioStretch
