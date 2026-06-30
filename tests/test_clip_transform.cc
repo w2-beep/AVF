@@ -91,5 +91,65 @@ TEST(ClipTransform, Rotate90RigidOnNonSquareCanvas) {
     EXPECT_NEAR(top[1], 0.0f, kEps);
 }
 
+// ---- text_base_model_matrix: the glyph stays put while decorations grow ----
+
+// Map the base sub-rect's corners (top-left & bottom-right, in top-down texture
+// px) to NDC through `m`. The full texture is the unit quad [-1,1]^2 with the
+// texture TOP at +y; a texel (px_x, px_y_topdown) sits at unit coords
+// (2*px_x/tex_w - 1, 1 - 2*px_y/tex_h).
+struct BaseNdc { std::array<float, 2> tl, br; };
+BaseNdc map_base(const Mat4& m, float bx, float by, float bw, float bh,
+                 int tex_w, int tex_h) {
+    const float lx = 2.0f * bx / tex_w - 1.0f;
+    const float rx = 2.0f * (bx + bw) / tex_w - 1.0f;
+    const float ty = 1.0f - 2.0f * by / tex_h;            // top edge (y-up)
+    const float byy = 1.0f - 2.0f * (by + bh) / tex_h;    // bottom edge
+    return {apply(m, lx, ty), apply(m, rx, byy)};
+}
+
+// The invariant behind the no-jitter fix (ADR-0038): a glyph whose tight box is
+// constant must land at the SAME screen rect regardless of how big its outline /
+// shadow / glow inflate the surrounding texture. We fit a 2:1 base box into a
+// wide centred band (like a 剪映 text clip) for three decoration sizes — 0px,
+// 50px, 137px per side — and require the base box's NDC corners to be identical.
+TEST(ClipTransform, TextBaseRectPinnedWhileDecorationsGrow) {
+    constexpr int kOut = 1000;
+    constexpr float kBaseW = 400.0f, kBaseH = 200.0f;  // tight glyph box (const)
+    // 剪映-style band: full width, 0.18 tall, vertically centred.
+    constexpr float dx = 0.0f, dy = (1.0f - 0.18f) / 2.0f, dw = 1.0f, dh = 0.18f;
+
+    auto rect_for_inset = [&](float inset) {
+        const float bx = inset, by = inset;
+        const int tex_w = static_cast<int>(kBaseW + 2 * inset);
+        const int tex_h = static_cast<int>(kBaseH + 2 * inset);
+        const Mat4 m = text_base_model_matrix(dx, dy, dw, dh, bx, by, kBaseW,
+                                              kBaseH, tex_w, tex_h, kOut, kOut, {});
+        return map_base(m, bx, by, kBaseW, kBaseH, tex_w, tex_h);
+    };
+
+    const BaseNdc ref = rect_for_inset(0.0f);
+    for (float inset : {0.0f, 17.0f, 50.0f, 137.0f}) {
+        const BaseNdc r = rect_for_inset(inset);
+        EXPECT_NEAR(r.tl[0], ref.tl[0], kEps) << "inset=" << inset;
+        EXPECT_NEAR(r.tl[1], ref.tl[1], kEps) << "inset=" << inset;
+        EXPECT_NEAR(r.br[0], ref.br[0], kEps) << "inset=" << inset;
+        EXPECT_NEAR(r.br[1], ref.br[1], kEps) << "inset=" << inset;
+    }
+}
+
+// With no decorations (base == full texture) the placement must match the plain
+// aspect-fit clip_model_matrix, so undecorated text is unchanged. Uses
+// evenly-dividing dims so the integer aspect_fit in clip_model_matrix and the
+// float fit here agree exactly (otherwise they differ by sub-pixel rounding).
+TEST(ClipTransform, TextBaseRectFullTextureMatchesPlainFit) {
+    constexpr int kOut = 1000;
+    const Mat4 base = text_base_model_matrix(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f,
+                                             500.0f, 1000.0f, 500, 1000, kOut,
+                                             kOut, {});
+    const Mat4 plain = clip_model_matrix(0.0f, 0.0f, 1.0f, 1.0f, 500, 1000, kOut,
+                                         kOut, {});
+    for (int i = 0; i < 16; ++i) EXPECT_NEAR(base[i], plain[i], kEps) << "i=" << i;
+}
+
 }  // namespace
 }  // namespace avf

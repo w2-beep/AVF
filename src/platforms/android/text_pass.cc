@@ -452,13 +452,23 @@ CachedFrame TextPass::as_frame(const Entry& e) const {
     // like a normal CachedFrame. Its deleter frees the lease struct, not the GL
     // texture (teardown() owns that), matching VideoTrackSource's contract.
     f.texture_lease = std::make_shared<TextureLease>(e.tex, 0);
-    // Static-text cache path (ADR-0038): no anim margin, base_rect equals the
-    // full texture so the Compositor's existing fit-to-texture behaviour stays
-    // bit-identical.
-    f.base_rect_x = 0.0f;
-    f.base_rect_y = 0.0f;
-    f.base_rect_w = static_cast<float>(e.w);
-    f.base_rect_h = static_cast<float>(e.h);
+    // Fit the tight glyph box (not the full inked texture) into the clip dst so
+    // outline/shadow/glow/background spill OUTSIDE dst and the 字号 stays put as
+    // they grow (the fix for "调描边时字在抖/变大"). Falls back to the whole texture
+    // when the tight box wasn't recorded (base_w/h == 0): for un-decorated text
+    // the insets are ~0 so the tight box already equals the texture — bit-identical
+    // to the pre-base_rect behaviour.
+    if (e.base_w > 0.0f && e.base_h > 0.0f) {
+        f.base_rect_x = e.base_x;
+        f.base_rect_y = e.base_y;
+        f.base_rect_w = e.base_w;
+        f.base_rect_h = e.base_h;
+    } else {
+        f.base_rect_x = 0.0f;
+        f.base_rect_y = 0.0f;
+        f.base_rect_w = static_cast<float>(e.w);
+        f.base_rect_h = static_cast<float>(e.h);
+    }
     return f;
 }
 
@@ -513,6 +523,8 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
         text_cache_key(spec, canvas_w, canvas_h, gfill, glow_active, render_scale);
     if (!has_anim) {
         if (auto it = cache_.find(key); it != cache_.end()) {
+            // Touch: move to MRU front so the LRU cap evicts truly cold entries.
+            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
             return as_frame(it->second);
         }
     }
@@ -635,6 +647,16 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
     Entry e;
     e.w = total_w;
     e.h = total_h;
+    // Tight glyph box within the texture (excludes outline/shadow/glow/background
+    // insets + any anim margin). The Compositor fits this into the clip dst, so
+    // the on-screen 字号 depends ONLY on the decoration-independent glyph box —
+    // changing the outline grows the texture/decorations OUTSIDE dst and never
+    // resizes or jitters the letter. (Anim overrides base_rect below with the full
+    // static box so per-glyph overdraw spills into the margin instead.)
+    e.base_x = draw_off_x + rs.insets.left;
+    e.base_y = draw_off_y + rs.insets.top;
+    e.base_w = static_cast<float>(tight.out_width);
+    e.base_h = static_cast<float>(tight.out_height);
     if (has_anim) {
         if (anim_tex_ && (anim_tex_w_ != total_w || anim_tex_h_ != total_h)) {
             glDeleteTextures(1, &anim_tex_);
@@ -896,7 +918,21 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
         return f;
     }
 
+    lru_.push_front(key);
+    e.lru_it = lru_.begin();
     cache_[key] = e;
+    // Bound the texture pool (LRU): evict the coldest entries beyond the cap and
+    // free their GL textures here on the worker/GL thread. Never touches the entry
+    // just inserted (it is at the front) nor the in-flight frame (front-most), so
+    // a live colour/HSV drag can no longer leak textures to OOM.
+    while (cache_.size() > kMaxCacheEntries && !lru_.empty()) {
+        const std::string victim = lru_.back();
+        lru_.pop_back();
+        if (auto vit = cache_.find(victim); vit != cache_.end()) {
+            if (vit->second.tex) glDeleteTextures(1, &vit->second.tex);
+            cache_.erase(vit);
+        }
+    }
     const double total_ms =
         std::chrono::duration<double, std::milli>(clk::now() - t_render0).count();
     AVF_INFO(TAG,
@@ -915,6 +951,7 @@ void TextPass::teardown() noexcept {
         if (e.tex) glDeleteTextures(1, &e.tex);
     }
     cache_.clear();
+    lru_.clear();
     if (anim_tex_)   { glDeleteTextures(1, &anim_tex_);  anim_tex_ = 0; }
     anim_tex_w_ = anim_tex_h_ = 0;
     if (glow_tex_a_) { glDeleteTextures(1, &glow_tex_a_); glow_tex_a_ = 0; }

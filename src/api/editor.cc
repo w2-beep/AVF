@@ -224,6 +224,17 @@ struct Editor::Impl {
               rotation_deg = 0.0f;
     };
     std::vector<PendingClipXf>            tl_pending_xf;
+    // 剪映 实时调样式 热路径: pending live Text Clip STYLE writes (sibling of
+    // tl_pending_xf). set_clip_text_style() enqueues here under tl_mu; the worker
+    // drains at loop top and applies each to the LIVE Compositor clip set
+    // (Compositor::set_clip_text_style), then re-composites — so a slider tracks
+    // the finger with no reconcile/rebuild. Guarded by tl_mu.
+    struct PendingClipTextStyle {
+        std::string id;
+        TextSpec    style;
+        float       dst_x = 0.0f, dst_y = 0.0f, dst_w = 1.0f, dst_h = 1.0f;
+    };
+    std::vector<PendingClipTextStyle>     tl_pending_text_style;
     bool                                  tl_open_done  = false;
     bool                                  tl_open_ok    = false;
     bool                                  tl_first_presented = false;
@@ -828,18 +839,22 @@ void Editor::Impl::timeline_loop() {
         int       step_dir = 0;   // -1 / 0 / +1 — consume one step per loop
         ClockTime target;
         std::vector<PendingClipXf> apply_xf;  // ADR-0003: live transform writes
+        std::vector<PendingClipTextStyle> apply_ts;  // live text-style writes
         {
             std::unique_lock<std::mutex> lk(tl_mu);
             tl_cv.wait(lk, [this] {
                 return tl_stop || tl_has_target || tl_playing
                     || tl_step_pending != 0 || tl_repaint_request
-                    || tl_pause_pending || !tl_pending_xf.empty();
+                    || tl_pause_pending || !tl_pending_xf.empty()
+                    || !tl_pending_text_style.empty();
             });
             if (tl_stop) break;
             // Drain pending live transform writes (ADR-0003): applied below on
             // THIS worker thread, so there is no race with sample_composite
             // reading the same clip set.
             if (!tl_pending_xf.empty()) apply_xf.swap(tl_pending_xf);
+            if (!tl_pending_text_style.empty())
+                apply_ts.swap(tl_pending_text_style);
             if (tl_has_target) {
                 target            = tl_target;    // 合并最新的目标时间
                 seek_interactive  = tl_target_interactive;
@@ -871,6 +886,15 @@ void Editor::Impl::timeline_loop() {
             for (const auto& x : apply_xf) {
                 tl_comp->set_clip_transform(x.id, x.scale, x.translate_x,
                                             x.translate_y, x.rotation_deg);
+            }
+        }
+        // Same for live Text Clip STYLE writes (剪映 实时调样式 热路径): mutate the
+        // running clip's `text` style + let the next composite re-rasterise it
+        // (Text Pass cache miss on content+style). Same thread as sample_composite.
+        if (!apply_ts.empty() && tl_comp) {
+            for (const auto& x : apply_ts) {
+                tl_comp->set_clip_text_style(x.id, x.style,
+                                             x.dst_x, x.dst_y, x.dst_w, x.dst_h);
             }
         }
 
@@ -2117,6 +2141,50 @@ Result<void> Editor::set_clip_transform(const std::string& id, float scale,
     return ok();
 }
 
+Result<void> Editor::set_clip_text_style(const std::string& id,
+                                         const TextSpec& style,
+                                         float dst_x, float dst_y,
+                                         float dst_w, float dst_h) {
+    if (!impl_->prepared_tl) {
+        return fail(ErrorCode::InvalidState, "set_clip_text_style before prepare");
+    }
+    if (id.empty()) {
+        return fail(ErrorCode::InvalidArgument, "set_clip_text_style: empty id");
+    }
+    // Keep the live set (the reconcile path diffs against it) in sync so a later
+    // structural edit doesn't snap the style/dst back to its pre-drag value. Copy
+    // STYLE only; keep content / size / font.
+    bool known = false;
+    for (auto& c : impl_->live_clips_) {
+        if (c.id != id) continue;
+        if (c.text.content.empty()) continue;  // only Text Clips carry style
+        c.text.fill_rgba      = style.fill_rgba;
+        c.text.gradient       = style.gradient;
+        c.text.outline        = style.outline;
+        c.text.shadow         = style.shadow;
+        c.text.background     = style.background;
+        c.text.glow           = style.glow;
+        c.text.align          = style.align;
+        c.text.letter_spacing = style.letter_spacing;
+        c.text.line_spacing   = style.line_spacing;
+        c.text.wrap_width     = style.wrap_width;
+        c.dst_x = dst_x; c.dst_y = dst_y; c.dst_w = dst_w; c.dst_h = dst_h;
+        known = true;
+    }
+    if (!known) {
+        return fail(ErrorCode::NotFound, "set_clip_text_style: no live text clip id");
+    }
+    // Enqueue for the worker to apply to the running Compositor + re-composite.
+    {
+        std::lock_guard<std::mutex> lk(impl_->tl_mu);
+        impl_->tl_pending_text_style.push_back(
+            Impl::PendingClipTextStyle{id, style, dst_x, dst_y, dst_w, dst_h});
+        impl_->tl_repaint_request = true;  // wake + redraw when paused
+    }
+    impl_->tl_cv.notify_one();
+    return ok();
+}
+
 Result<void> Editor::set_project_fps(int fps) {
     if (fps < 1)   fps = 1;
     if (fps > 240) fps = 240;
@@ -2396,6 +2464,10 @@ Result<void> Editor::reconcile(ClockTime) {
 }
 Result<void> Editor::set_clip_transform(const std::string&, float, float, float,
                                         float) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_clip_text_style(const std::string&, const TextSpec&,
+                                         float, float, float, float) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<Editor::TextMeasure> Editor::measure_text(const TextSpec&, int, int) const {

@@ -118,6 +118,20 @@ public:
                             float translate_x, float translate_y,
                             float rotation_deg) noexcept;
 
+    // Live re-parameterise one Text Clip's STYLE + dst rect by Clip Identity
+    // (剪映 实时调样式 热路径, sibling of set_clip_transform). Finds the clip in the
+    // LIVE set and overwrites its `text` style fields (fill / gradient / outline /
+    // shadow / background / glow / align / spacing) from `style`, KEEPING content /
+    // size / font, plus its dst rect (dst_{x,y,w,h}, read per-composite). The Text
+    // Pass cache is keyed by content+style (text_cache_key), so the next composite
+    // sees a miss and re-rasterises that one texture; the new dst lands on the same
+    // composite so the 字号 holds when a band inset grew the texture — no decoder
+    // touch, no reconcile/rebuild. Returns false if no live clip carries `id`.
+    // MUST run on the timeline worker thread (same as sample_composite), never UI.
+    bool set_clip_text_style(const std::string& id, const TextSpec& style,
+                             float dst_x, float dst_y,
+                             float dst_w, float dst_h) noexcept;
+
     // Global Effect Track spans (issue 0017). Applied after compositing all
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.

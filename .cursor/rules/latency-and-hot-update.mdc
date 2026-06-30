@@ -1,0 +1,25 @@
+---
+description: 热更新 / 低延迟 / 流畅度优先的实现准则
+alwaysApply: true
+---
+
+# 最高优先级：热更新、低延迟、丝滑
+
+任何编辑/参数/特效的生效逻辑，**优先选能热更新、延迟最低、最流畅的方案**。这条压倒「实现简单」。
+
+## 方案优先级（从优到次）
+
+1. **native 就地热路径**：只更新目标对象、重绘它那一份产物再合成，不重建时间线。对标 `setClipTransform`（ADR-0003 直推）。新参数若高频拖动，**优先为它加这样的 native setter**。
+2. **合并式暖 reconcile**：拿不到热路径时，用「立即跑 + 跑时标脏 + 跑完若脏再跑」的合并循环（见 `StudioViewModel.scheduleLiveReconcile`），**不要用固定 `delay` 节流**（防抖只在手指停下才出图，固定节流是纯白等延迟）。
+3. **全量 rebuild**：仅用于冷启动 / 空工程 / 结构性变更，绝不用于实时拖动。
+
+## 实时拖动（slider / 拖拽）铁律
+
+- **live = 无 undo + 最轻更新**；松手 commit 折叠成**一个 undo**（base→final）。参考 `SetTextStyleLive` / `SetTextStyleCommit`。
+- **每个输入事件不得阻塞主线程**：能跳就跳。例：仅在「真会改变结果的字段」才做 `measureText`（JNI、且与 reconcile 抢 `@Synchronized` 锁）；颜色/角度/对齐这类不改尺寸的直接套用（见 `styleAffectsSize`）。
+- live 路径**不要动** `isRebuilding` / `isPlaying`（spinner 闪烁、播放态抖动会被当成卡顿）。
+- 重活放 `Dispatchers.Default`；UI 状态每次都更新好让控件跟手，重绘自己按合并循环节流。
+
+## 提交习惯
+
+发现仍有可感延迟时，**主动提议加 native 热路径**而不是接受现状；这类优化属于「应当主动做」的范畴。

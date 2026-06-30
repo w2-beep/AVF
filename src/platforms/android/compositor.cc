@@ -1380,18 +1380,31 @@ struct Compositor::Impl {
     // re-thread the placement scalars.
     CompositorFbo::BlitResult draw_clip(const ClipRenderItem& item,
                                         const CachedFrame& f) {
-        // ADR-0038 base_rect: fit the static-content sub-rect of `f.texture`
-        // (not the full texture) into Layout, so a Text Pass anim margin
-        // (issue 0038) spills outside Layout and clips only at the canvas. The
-        // pure rect math (incl. the "whole texture is the base rect" sentinel
-        // for decoded video / static text) lives in core, host-tested.
-        const LayoutRect ex = expand_layout_for_base_rect(
-            {item.layout.x, item.layout.y, item.layout.w, item.layout.h},
-            f.base_rect_x, f.base_rect_y, f.base_rect_w, f.base_rect_h,
-            f.width, f.height);
+        // ADR-0038 base_rect: when the frame carries a real sub-rect (text — the
+        // decoration-free glyph box; anim — the static content box), aspect-fit
+        // ONLY that base box into Layout and lay the full texture around it at the
+        // same scale. Fitting the base (not the whole texture) is what keeps a
+        // glyph rock-steady while its outline/shadow/glow grow the texture
+        // non-uniformly OUTSIDE the box — the old expand+aspect_fit path re-fit
+        // the *full* texture, whose changing aspect (plus integer aspect_fit
+        // rounding) made the glyph jitter as you dragged a decoration slider.
+        if (f.base_rect_w > 0.0f && f.base_rect_h > 0.0f) {
+            return fbo->blit_2d_transformed(
+                f.texture, item.opacity,
+                text_base_model_matrix(item.layout.x, item.layout.y,
+                                       item.layout.w, item.layout.h,
+                                       f.base_rect_x, f.base_rect_y,
+                                       f.base_rect_w, f.base_rect_h,
+                                       f.width, f.height,
+                                       fbo->output_width(), fbo->output_height(),
+                                       item.transform));
+        }
+        // No base sub-rect (decoded video / full-texture static text): plain
+        // aspect-fit of the whole texture into Layout.
         return fbo->blit_2d_transformed(
             f.texture, item.opacity,
-            clip_model_matrix(ex.x, ex.y, ex.w, ex.h,
+            clip_model_matrix(item.layout.x, item.layout.y,
+                              item.layout.w, item.layout.h,
                               f.width, f.height,
                               fbo->output_width(), fbo->output_height(),
                               item.transform));
@@ -1598,6 +1611,39 @@ bool Compositor::set_clip_transform(const std::string& id, float scale,
             c.translate_x_curve = PropertyCurve{};
             c.translate_y_curve = PropertyCurve{};
             c.rotation_curve    = PropertyCurve{};
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool Compositor::set_clip_text_style(const std::string& id, const TextSpec& style,
+                                     float dst_x, float dst_y,
+                                     float dst_w, float dst_h) noexcept {
+    bool found = false;
+    for (auto& pt : impl_->tracks) {
+        for (auto& c : pt.clips) {
+            if (c.id != id) continue;
+            if (c.text.content.empty()) continue;  // only Text Clips carry style
+            // Overwrite STYLE only; keep content / size / font so the Text Pass
+            // re-rasterises the same string with the new look (cache miss on the
+            // content+style key).
+            c.text.fill_rgba      = style.fill_rgba;
+            c.text.gradient       = style.gradient;
+            c.text.outline        = style.outline;
+            c.text.shadow         = style.shadow;
+            c.text.background     = style.background;
+            c.text.glow           = style.glow;
+            c.text.align          = style.align;
+            c.text.letter_spacing = style.letter_spacing;
+            c.text.line_spacing   = style.line_spacing;
+            c.text.wrap_width     = style.wrap_width;
+            // dst rescaled by the host so the 字号 holds when a band inset grew the
+            // texture (read per-composite at make_item, like the transform scalars).
+            c.dst_x = dst_x;
+            c.dst_y = dst_y;
+            c.dst_w = dst_w;
+            c.dst_h = dst_h;
             found = true;
         }
     }

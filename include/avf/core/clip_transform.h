@@ -42,4 +42,22 @@ using Mat4 = std::array<float, 16>;
                                      int out_w, int out_h,
                                      const ClipTransform& xf) noexcept;
 
+// Place a texture so its `base` sub-rect (the decoration-free glyph box for
+// static text, or the static content box for an anim margin — ADR-0038) is the
+// thing that aspect-fits into dst_rect, with the FULL texture laid out AROUND it
+// at the same px-per-texel scale (decorations / margin spill outside dst_rect,
+// clipped only at the canvas). Crucially this fits ONLY the base box — not the
+// full texture — so a glyph whose outline/shadow/glow grow the texture
+// non-uniformly stays pinned in place (no jitter), and the whole computation is
+// float (no integer aspect_fit staircase). base_x/base_y are the base box's
+// top-left within the texture (top-down px); base_w/base_h its size (px). A
+// degenerate base (<=0) or clamped-away rect returns identity.
+[[nodiscard]] Mat4 text_base_model_matrix(float dst_x, float dst_y,
+                                          float dst_w, float dst_h,
+                                          float base_x, float base_y,
+                                          float base_w, float base_h,
+                                          int tex_w, int tex_h,
+                                          int out_w, int out_h,
+                                          const ClipTransform& xf) noexcept;
+
 }  // namespace avf

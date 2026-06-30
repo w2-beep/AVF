@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -87,6 +88,16 @@ private:
         GLuint tex = 0;
         int    w   = 0;
         int    h   = 0;
+        // The tight glyph box (decoration-independent) within the texture, in
+        // texture px: {x,y} = top-left offset (the ink insets), {w,h} = the glyph
+        // box. The Compositor fits THIS sub-rect into the clip dst so the 字号 is
+        // set by the outline/shadow-independent glyph box and decorations spill
+        // outside dst — adjusting outline never resizes/jitters the letter. 0 ⇒
+        // fall back to the whole texture (as_frame).
+        float  base_x = 0.0f, base_y = 0.0f, base_w = 0.0f, base_h = 0.0f;
+        // Position of this entry's key in lru_ (front = most-recently used). Lets
+        // a cache hit splice to front in O(1) and bounds the texture pool below.
+        std::list<std::string>::iterator lru_it{};
     };
 
     bool ensure_program() noexcept;
@@ -169,7 +180,16 @@ private:
     int    glow_tex_h_    = 0;
 
     // content/size/canvas → rendered output texture (static text renders once).
+    // Bounded LRU pool of rendered text textures (keyed by content+style+size).
+    // UNBOUNDED growth here was a GL-texture leak: live restyling (e.g. dragging
+    // the colour/HSV picker) mints a new key — hence a new ~MBs RGBA texture —
+    // every frame, exhausting GPU/native memory in seconds (SIGBUS/OOM). The cap
+    // bounds the pool; a miss just re-renders (single-digit ms). Eviction is safe:
+    // the lease doesn't own the GL texture and the Compositor only references the
+    // most-recent render, so the oldest entry is never in flight.
     std::unordered_map<std::string, Entry> cache_;
+    std::list<std::string>                 lru_;  // front = MRU, back = evict next
+    static constexpr std::size_t           kMaxCacheEntries = 16;
 
     // Single-slot scratch texture for the per-glyph-animation path (issue 0038,
     // ADR-0038). Each animated `render()` reallocates this slot (the previous

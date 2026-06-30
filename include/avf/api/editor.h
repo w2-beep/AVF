@@ -655,6 +655,28 @@ class Editor {
                                     float translate_x, float translate_y,
                                     float rotation_deg);
 
+    // Live-set one Text Clip's STYLE + dst rect by Clip Identity, WITHOUT a
+    // reconcile or rebuild (剪映 实时调样式 热路径; sibling of set_clip_transform).
+    // The timeline worker overwrites the matching live clip's `text` style fields
+    // (fill / gradient / outline / shadow / background / glow / align / spacing)
+    // from `style` — keeping content / size / font — AND its dst rect, then
+    // re-composites: a repaint when paused, naturally every tick when playing.
+    //
+    // The dst is carried because size-affecting style (描边/阴影/发光/背景 粗细) grows
+    // the Text Pass output texture (expand_to_ink_bounds insets), which the
+    // compositor aspect-fits into dst — so a FIXED dst would shrink the glyphs.
+    // The host rescales dst by the picture-box growth (proportional, about its
+    // centre) so the 字号 holds; both the texture re-raster (Text Pass cache miss
+    // on content+style) and the new dst land on the SAME composite, no flicker.
+    // For style that doesn't change the box (颜色/渐变角度/对齐/间距) the host passes
+    // the unchanged dst (a no-op). No decoder touch, no timeline diff. The host
+    // streams this per slider-move for instant feedback and reconciles only on
+    // commit (to collapse one undo). Returns InvalidState if not prepared,
+    // NotFound if no live clip carries `id`. Requires prepare(). Android-only.
+    Result<void> set_clip_text_style(const std::string& id, const TextSpec& style,
+                                     float dst_x, float dst_y,
+                                     float dst_w, float dst_h);
+
     // Duration of the prepared clip (kClockTimeNone until prepared).
     [[nodiscard]] ClockTime duration() const;
 
