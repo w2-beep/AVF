@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>base_rect 钉字消抖原理</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0f1115; color: #e8e8ea;
+         font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         line-height: 1.7; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 32px 24px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 28px 0 10px; }
+  .sub { color: #9aa0a6; margin: 0 0 24px; }
+  .bad { color: #ff6b6b; }
+  .good { color: #39d98a; }
+  .panel { background: #161a21; border: 1px solid #2a2f37; border-radius: 12px;
+           padding: 18px 20px; margin: 16px 0; }
+  .frames { display: flex; gap: 24px; flex-wrap: wrap; margin: 8px 0 4px; }
+  .frame { text-align: center; }
+  .cap { color: #9aa0a6; font-size: 13px; margin-bottom: 6px; }
+  .band { position: relative; width: 220px; height: 92px;
+          border: 1px dashed #5a6068; border-radius: 4px; }
+  /* texture box (decoration) */
+  .tex { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+         border-radius: 3px; display: flex; align-items: center; justify-content: center;
+         font-weight: 700; color: #e8e8ea; }
+  .tex.old { background: #1c2230; border: 1px solid #3a76f0; }
+  .tex.deco { background: #13261d; border: 1px solid #2f7a55; }
+  /* the tight glyph box, constant size, drawn on top */
+  .glyph { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+           width: 52px; height: 52px; display: flex; align-items: center; justify-content: center;
+           font-size: 30px; font-weight: 700; color: #e8e8ea; }
+  .glyph.green { border: 2px solid #39d98a; border-radius: 3px; }
+  .ruler { font-size: 11px; margin-top: 6px; }
+  .ruler.bad { color: #ff6b6b; }
+  .ruler.good { color: #39d98a; }
+  .note { color: #c7ccd1; font-size: 14px; margin-top: 10px; }
+  code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  pre { background: #0c0e12; border: 1px solid #2a2f37; border-radius: 8px;
+        padding: 14px 16px; overflow-x: auto; color: #9cdcfe; font-size: 13.5px; }
+  .hl { color: #c586c0; }
+  .cmt { color: #6a9955; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>base_rect 钉字消抖 · 原理图</h1>
+  <p class="sub">滑描边/外发光/阴影偏移时为什么会抖,以及 <code>text_base_model_matrix</code> 怎么把字钉死。</p>
+
+  <!-- OLD -->
+  <h2 class="bad">旧路径 ✗ &nbsp;整张纹理 aspect-fit 进固定带 → 字缩放/平移 = 抖</h2>
+  <div class="panel">
+    <div class="frames">
+      <div class="frame">
+        <div class="cap">描边细</div>
+        <div class="band">
+          <div class="tex old" style="width:78px;height:60px;font-size:30px;">我</div>
+        </div>
+        <div class="ruler bad">字宽 ≈ 大</div>
+      </div>
+      <div class="frame">
+        <div class="cap">描边中</div>
+        <div class="band">
+          <div class="tex old" style="width:70px;height:54px;font-size:26px;">我</div>
+        </div>
+        <div class="ruler bad">字变小 ↘</div>
+      </div>
+      <div class="frame">
+        <div class="cap">描边粗</div>
+        <div class="band">
+          <div class="tex old" style="width:62px;height:48px;font-size:22px;">我</div>
+        </div>
+        <div class="ruler bad">又变小 ↘↘</div>
+      </div>
+    </div>
+    <p class="note">蓝框 = <b>整张文字纹理</b>(含描边)。描边变粗 → 纹理非等比变大、宽高比漂移 → 把整张纹理等比塞进<b>固定带高</b>时,缩放比例每帧都不同(再叠加 <code>aspect_fit</code> 整数取整的台阶)→ 字一直在缩/移 = <span class="bad">抖</span>。</p>
+  </div>
+
+  <!-- NEW -->
+  <h2 class="good">新路径 ✓ &nbsp;只把「紧框」fit 进带,纹理向外溢出 → 字钉死</h2>
+  <div class="panel">
+    <div class="frames">
+      <div class="frame">
+        <div class="cap">描边细</div>
+        <div class="band">
+          <div class="tex deco" style="width:54px;height:50px;"></div>
+          <div class="glyph green">我</div>
+        </div>
+        <div class="ruler good">字宽 恒定</div>
+      </div>
+      <div class="frame">
+        <div class="cap">描边中</div>
+        <div class="band">
+          <div class="tex deco" style="width:74px;height:64px;"></div>
+          <div class="glyph green">我</div>
+        </div>
+        <div class="ruler good">字宽 恒定</div>
+      </div>
+      <div class="frame">
+        <div class="cap">描边粗(溢出带外→画布裁)</div>
+        <div class="band">
+          <div class="tex deco" style="width:104px;height:80px;"></div>
+          <div class="glyph green">我</div>
+        </div>
+        <div class="ruler good">字宽 恒定</div>
+      </div>
+    </div>
+    <p class="note">绿框 = <b>紧框</b>(纯字形盒子,<b>尺寸恒定</b>,描边只在它外面长)。只把这个恒定绿框 fit 进带 → 字的位置/大小每帧一致;暗绿块 = 纹理随描边<b>向外溢出</b>,超出带子的部分只被画布裁,完全不挤压字 → <span class="good">不抖</span>。</p>
+  </div>
+
+  <h2>关键(全浮点,绕开整张纹理的二次整数 aspect-fit)</h2>
+  <pre><span class="hl">const float</span> scale = lw / base_w;            <span class="cmt">// 像素/纹素 — base_w 恒定 ⇒ scale 恒定 ⇒ 字号恒定</span>
+<span class="hl">const float</span> fx    = bx + lx - base_x*scale;   <span class="cmt">// 纹理左移,让紧框落在固定屏幕位置</span>
+<span class="hl">const float</span> fy    = (by+ly) - (tex_h-(base_y+base_h))*scale;
+<span class="hl">const float</span> fw    = tex_w * scale;             <span class="cmt">// 纹理整体变大,但只把装饰推向外,不动字</span></pre>
+  <p class="note">一句话:<b>抖动</b> = 让一个尺寸/宽高比一直在变的纹理去做 aspect-fit;<b>修复</b> = 改成只 fit 那个永远不变的字形紧框,装饰当作溢出物挂在外面。验证:inset 从 0 加到 137px,紧框映射到屏幕的 NDC 误差<b>恒为 0</b>,已写进 <code>test_clip_transform.cc</code> 锁死回归。</p>
+</div>
+</body>
+</html>

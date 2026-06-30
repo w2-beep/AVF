@@ -94,3 +94,55 @@ transforms, extended to per-glyph motion inside the Text Pass.**
   transform already has: motion is clipped by the canvas, not by Layout — so a
   letter can fly in from outside Layout and never abruptly disappear at its
   edge.
+
+## Amendment (jitter fix): fit the base_rect directly, all-float
+
+The original Decision realised the fit by **pre-expanding the Layout rect** and
+letting `clip_model_matrix` aspect-fit the *full* texture into it. That is wrong
+whenever the clip's dst aspect ≠ the base_rect aspect — which is the normal case
+for text, since a 剪映 text clip's dst is a fixed full-width band (`dstW=1,
+dstH≈0.18`), not the glyph's aspect. Two failure modes resulted, both observed
+as the glyph **jittering** while dragging an outline / glow / shadow-offset
+slider:
+
+1. **Aspect coupling.** `clip_model_matrix → fit_clip_viewport → aspect_fit`
+   fills the expanded rect exactly only when the dst-pixel aspect equals the
+   base_rect aspect; otherwise it letterboxes. As a decoration grows the texture
+   **non-uniformly** (outline adds to all sides → aspect drifts toward 1; shadow
+   offset adds to one side only), the texture aspect changes every frame, so the
+   letterbox scale/offset — and thus the glyph — moves.
+2. **Integer staircase.** `aspect_fit` is integer math (`core/aspect_fit.cc`);
+   re-fitting an ever-growing texture makes the result jump in ~1px steps even
+   when the aspect happens to match.
+
+**Revised decision: for a real base sub-rect, aspect-fit ONLY the base box into
+Layout and lay the full texture around it at the same px-per-texel scale, all in
+float — never re-fit the whole texture.** `core/clip_transform` gains
+`text_base_model_matrix(...)`; `compositor::draw_clip` routes frames with
+`base_rect_w/h > 0` (text, static + animated) through it and keeps plain
+`clip_model_matrix` for full-texture frames (decoded video / image). Because the
+base box size is constant while decorations inflate the texture *outside* it, the
+per-texel scale and the glyph's on-screen rect are constant ⇒ no jitter. Verified
+by `test_clip_transform.cc` (`TextBaseRectPinnedWhileDecorationsGrow`): growing
+the inset 0→137px maps the base box to an identical NDC rect (error 0).
+`expand_layout_for_base_rect` is retained only as the now-unused pure-rect helper
+/ reference; the live text path no longer calls it.
+
+## Design constraint (invariant)
+
+**A glyph's on-screen size and aspect ratio are an INVARIANT.** No styling or
+decoration operation may change them — outline, shadow, glow, background, and
+gradient only grow the texture *outside* the `base_rect` and spill toward the
+canvas; they must never feed back into the glyph's measured size. The single
+source of truth for glyph size/aspect is the decoration-free tight box
+(`base_rect` = `tight.out_width × tight.out_height`), fit **uniformly**
+(aspect-preserving) into Layout.
+
+Corollary — **deliberate deformation is a separate, explicit channel.** Effects
+that *intentionally* squash/stretch the font (压缩字体), or manual
+scale/rotate/translate, act on the glyph's target geometry and go through
+`ClipTransform` (today: similarity — uniform scale + rotate + translate) or a
+future explicit non-uniform `scaleX/scaleY` channel. They must NOT be smuggled
+in via decoration insets. This keeps the two concerns from polluting each other,
+and in particular **forbids reintroducing host-side text measurement to rescale
+`dst`** in response to a decoration change — the bug class this fix removed.
