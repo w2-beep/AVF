@@ -27,7 +27,13 @@ namespace avf {
 // is the Text Pass's own glow predicate (so the key matches whether the glow
 // pre-pass actually ran). Solid, non-glow text keys exactly as it did before the
 // gradient/glow features existed (no churn).
+//
+// `render_scale` supersamples the raster (the on-screen Layout transform scale,
+// ADR-0034): the texture is keyed by the ENLARGED display em so an enlarged clip
+// re-rasterises crisp instead of magnifying a fixed-em texture. The default 1.0
+// keeps untransformed text byte-identical to the legacy key (no churn).
 std::string text_cache_key(const TextSpec& spec, int canvas_w, int canvas_h,
-                           const GradientFill& gfill, bool glow_active);
+                           const GradientFill& gfill, bool glow_active,
+                           float render_scale = 1.0f);
 
 }  // namespace avf

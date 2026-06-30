@@ -58,9 +58,16 @@ public:
     // unchanged). When `anim` is non-empty the Text Pass evaluates per-glyph
     // animation at `clip_relative_t`, grows the texture by `compute_anim_extents`
     // on each side and skips its content cache (per-frame re-render).
+    // `render_scale` (>=1) supersamples the raster to the clip's on-screen
+    // Layout transform scale (ADR-0034). The composite magnifies the text
+    // texture by the clip's scale, so a fixed-em texture goes soft once scaled
+    // up; rasterising the em (and wrap width) at `render_scale` keeps strokes
+    // crisp because the aspect — hence the aspect-fit placement — is unchanged,
+    // only the texel density grows. Default 1.0 == legacy behaviour.
     CachedFrame render(const TextSpec& spec, const TextAnim& anim,
                        ClockTime clip_relative_t, int canvas_w, int canvas_h,
-                       const std::vector<unsigned char>& font_bytes);
+                       const std::vector<unsigned char>& font_bytes,
+                       float render_scale = 1.0f);
 
     // Pre-warm the one-time, content-independent costs so the user's FIRST typed
     // character does not pay them on the render thread: parse `font_bytes` into a

@@ -2175,9 +2175,10 @@ Result<Editor::TextMeasure> Editor::measure_text(const TextSpec& spec,
         return fail_as<TextMeasure>(ErrorCode::InvalidState,
                                     "measure_text: bad font bytes");
     }
-    // Same generation size / pad as the Text Pass atlas so px_range — and thus
-    // the resolved ink insets — match the rendered texture exactly.
-    GlyphAtlas atlas(*face, 48, 6);
+    // Same generation size / pad as the Text Pass atlas (kAtlasPxEm / kAtlasPad)
+    // so px_range — and thus the resolved ink insets — match the rendered texture
+    // exactly. Keep these two in lock-step with text_pass.cc.
+    GlyphAtlas atlas(*face, 48, 3);
 
     TextBlockOpts opts;
     opts.align = spec.align == TextSpec::Align::Center ? TextAlign::Center

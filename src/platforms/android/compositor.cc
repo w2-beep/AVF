@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -796,9 +797,32 @@ struct Compositor::Impl {
                 const int64_t rel_ns =
                     (grid_t - pt.placed[j].timeline_start()).nanoseconds();
                 const ClockTime clip_rel_t(rel_ns > 0 ? rel_ns : 0);
+                // Supersample the text raster to the clip's on-screen Layout
+                // scale (ADR-0034): the composite magnifies this texture by the
+                // clip's scale, so rasterising at a fixed em then scaling up goes
+                // soft. Take the max over any scale animation so the peak frame
+                // stays crisp, then quantise to 0.5 steps and cap at 10x to bound
+                // texture memory and cache churn (a continuous pinch lands on a
+                // small set of buckets, not a new texture per delta).
+                //
+                // The FLOOR also supersamples *unscaled* text: the MSDF coverage
+                // edge is ~1 texel wide, so a higher em shrinks the edge's
+                // fraction of a thin small stroke — small text reads as crisp as
+                // enlarged text. The MSDF gen cost is unchanged by render_scale
+                // and the per-miss GPU fill is single-digit ms (cached after), so
+                // a high floor is ~free for short titles; TextPass clamps it down
+                // to GL_MAX_TEXTURE_SIZE so a long line can never over-allocate.
+                constexpr float kMinTextSupersample = 8.0f;
+                constexpr float kMaxTextSupersample = 10.0f;
+                float rscale = pt.clips[j].scale;
+                for (const auto& k : pt.clips[j].scale_curve.keys())
+                    if (k.value > rscale) rscale = k.value;
+                if (rscale < kMinTextSupersample) rscale = kMinTextSupersample;
+                if (rscale > kMaxTextSupersample) rscale = kMaxTextSupersample;
+                rscale = std::ceil(rscale * 2.0f) * 0.5f;
                 CachedFrame tf = text_pass_->render(
                     pt.clips[j].text, pt.clips[j].text_anim, clip_rel_t,
-                    cw, ch, font_bytes_);
+                    cw, ch, font_bytes_, rscale);
                 if (tf.texture != 0) {
                     tf.pts    = grid_t;
                     frames[i] = std::move(tf);

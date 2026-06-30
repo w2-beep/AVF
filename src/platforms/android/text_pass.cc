@@ -21,11 +21,38 @@ namespace {
 constexpr const char* TAG = "TextPass";
 
 // Fixed MSDF generation size + spread border for the shared glyph atlas. MSDF is
-// resolution-independent, so one atlas serves every display size; these only
-// trade atlas memory vs. edge-band headroom. The pad also caps how far outline /
-// shadow bands can reach (ADR-0037).
-constexpr int kAtlasPxEm = 32;
-constexpr int kAtlasPad  = 6;
+// resolution-independent for SCALING, but two generation parameters set the
+// quality ceiling for dense CJK glyphs:
+//   - kAtlasPxEm: the raster resolution a glyph's shape is captured at. 48 captures
+//     CJK detail; bumping it is QUADRATIC in both gen time and atlas VRAM
+//     (≈(px_em+2·pad)²), so it is NOT the lever to chase crispness with.
+//   - kAtlasPad: half the MSDF distance spread (px_range = 2·pad). This is the real
+//     crispness/weight lever. At pad=6 the spread is 12px — WIDER than a CJK
+//     stroke (~4–5px at 48px em), so a stroke's two edges' distance fields overlap,
+//     the median never crosses the edge between them, and strokes render FATTENED +
+//     round-cornered + soft. pad=3 (px_range=6) keeps the spread under the stroke
+//     width, so strokes stay thin and corners stay sharp (closer to 剪映). It still
+//     leaves enough band for the default no-outline path; outline/shadow/glow reach
+//     (ADR-0037) is capped by this spread, which is the deliberate trade.
+// kAtlasPxEm MUST match the size measure_text() builds its transient atlas at
+// (editor.cc) so resolved ink insets / text-box geometry line up with the texture.
+constexpr int kAtlasPxEm = 48;
+constexpr int kAtlasPad  = 3;
+
+// GL_MAX_TEXTURE_SIZE, queried once (requires a current context; callers query
+// only after ensure_program() succeeds). The supersample clamp uses this as the
+// hard ceiling on the text raster's longest side so a high render_scale on a
+// long line can never fail texture allocation. Conservative 2048 fallback if
+// the query yields nothing.
+int gl_max_texture_side() {
+    static int cached = 0;
+    if (cached == 0) {
+        GLint v = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v);
+        cached = v > 0 ? v : 2048;
+    }
+    return cached;
+}
 
 // Per-vertex alpha rides alongside pos/uv so per-glyph TextAnim opacity (issue
 // 0038) attenuates the MSDF coverage on the way out. Static text just sets
@@ -438,13 +465,23 @@ CachedFrame TextPass::as_frame(const Entry& e) const {
 CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
                              ClockTime clip_relative_t,
                              int canvas_w, int canvas_h,
-                             const std::vector<unsigned char>& font_bytes) {
+                             const std::vector<unsigned char>& font_bytes,
+                             float render_scale) {
     CachedFrame empty;
     if (spec.content.empty() || canvas_w <= 0 || canvas_h <= 0) return empty;
 
-    const float display_px = spec.size * static_cast<float>(canvas_h);
+    // Supersample to the clip's on-screen scale: the em (and the wrap width,
+    // below) grow with `render_scale` so the texture carries enough texels for
+    // the composite's magnify, while the box aspect — hence aspect-fit placement
+    // — is unchanged. Clamp to >=1 (minified text needs no extra texels).
+    if (!(render_scale >= 1.0f)) render_scale = 1.0f;
+    // `display_px`/`em` track `render_scale`; both may be reduced below if the
+    // supersampled box would exceed GL_MAX_TEXTURE_SIZE (see the clamp after the
+    // first layout).
+    float display_px =
+        spec.size * static_cast<float>(canvas_h) * render_scale;
     if (display_px <= 0.0f) return empty;
-    const float em = display_px;
+    float em = display_px;
 
     // ADR-0036 §8 static-cache fast path requires an EMPTY TextAnim: the
     // moment any curve is non-empty, every grid_t evaluates a different
@@ -473,7 +510,7 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
     // Cache key: identical text + style + size/canvas reuses its texture. The
     // "identical key <=> identical texture" invariant lives in core (host-tested).
     const std::string key =
-        text_cache_key(spec, canvas_w, canvas_h, gfill, glow_active);
+        text_cache_key(spec, canvas_w, canvas_h, gfill, glow_active, render_scale);
     if (!has_anim) {
         if (auto it = cache_.find(key); it != cache_.end()) {
             return as_frame(it->second);
@@ -500,12 +537,37 @@ CachedFrame TextPass::render(const TextSpec& spec, const TextAnim& anim,
     opts.letter_spacing_em = spec.letter_spacing;
     opts.line_spacing     = spec.line_spacing;
     opts.wrap_width_px =
-        spec.wrap_width > 0.0f ? spec.wrap_width * static_cast<float>(canvas_w)
-                               : 0.0f;
+        spec.wrap_width > 0.0f
+            ? spec.wrap_width * static_cast<float>(canvas_w) * render_scale
+            : 0.0f;
 
     const auto t_layout0 = clk::now();
-    const TextLayout tight =
+    TextLayout tight =
         layout_text_block(*face_, *atlas_, spec.content, display_px, opts);
+
+    // GL_MAX_TEXTURE_SIZE guard: a high supersample on a long line can push the
+    // raster box past the driver's max texture side (alloc fails -> black text)
+    // or into excessive VRAM. If so, shrink render_scale just enough to fit and
+    // re-layout once (glyphs are already in the atlas, so the second layout is
+    // cheap and adds no MSDF cost). Short text keeps the full requested scale.
+    if (render_scale > 1.0f && !tight.quads.empty()) {
+        const int longest = std::max(tight.out_width, tight.out_height);
+        const int budget   = gl_max_texture_side();
+        if (longest > budget) {
+            const float shrink = static_cast<float>(budget) /
+                                 static_cast<float>(longest);
+            render_scale = std::max(1.0f, render_scale * shrink);
+            display_px = spec.size * static_cast<float>(canvas_h) * render_scale;
+            em = display_px;
+            opts.wrap_width_px =
+                spec.wrap_width > 0.0f
+                    ? spec.wrap_width * static_cast<float>(canvas_w) * render_scale
+                    : 0.0f;
+            tight = layout_text_block(*face_, *atlas_, spec.content, display_px,
+                                      opts);
+        }
+    }
+
     const double layout_ms =
         std::chrono::duration<double, std::milli>(clk::now() - t_layout0).count();
     if (tight.quads.empty() || tight.out_width <= 0 || tight.out_height <= 0) {

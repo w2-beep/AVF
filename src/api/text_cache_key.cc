@@ -5,10 +5,14 @@
 namespace avf {
 
 std::string text_cache_key(const TextSpec& spec, int canvas_w, int canvas_h,
-                           const GradientFill& gfill, bool glow_active) {
+                           const GradientFill& gfill, bool glow_active,
+                           float render_scale) {
     // TextSpec::size is a fraction of canvas height; the display em (px) is what
     // actually drives rasterisation, so the key carries it (not the fraction).
-    const float display_px = spec.size * static_cast<float>(canvas_h);
+    // `render_scale` (>=1) supersamples the raster to the clip's on-screen scale,
+    // so the keyed em is the ENLARGED em — render_scale==1 reproduces the legacy
+    // key byte-for-byte.
+    const float display_px = spec.size * static_cast<float>(canvas_h) * render_scale;
 
     char buf[256];
     std::snprintf(
