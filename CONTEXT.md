@@ -293,6 +293,26 @@ Keyed by (font, glyph id); independent of font size for the MSDF kind.
 _Avoid_: font cache (it caches rasterized glyphs, not font files), texture atlas
 (say Glyph Atlas), bitmap (the MSDF kind is a distance field, not a bitmap).
 
+**base_rect (字形紧框 / tight box)**:
+The decoration-free glyph box inside a Text Pass output texture — the ink of the
+glyphs (`tight.out_width × tight.out_height` at render resolution) with NO
+outline/shadow/background/glow ink insets and no per-glyph anim margin. Carried on
+the frame as `base_rect_{x,y,w,h}` (px, top-down within the texture); `base_w == 0
+|| base_h == 0` is the sentinel "the whole texture IS the base rect" (decoded
+video / undecorated frames). The Compositor fits ONLY this box — uniformly,
+aspect-preserving — into the clip's Layout via `text_base_model_matrix`, then lays
+the full texture around it at the same px-per-texel scale, so decorations spill
+OUTSIDE Layout and clip only at the canvas (ADR-0038). Consequence: a glyph's
+on-screen size/aspect is an **INVARIANT** — growing an outline/shadow/glow
+inflates the texture around the base_rect and never resizes or jitters the letter;
+deliberate squash/stretch (压缩字体) or manual scale/rotate is a SEPARATE explicit
+channel (Layout transform), never smuggled in through decoration insets. Animated
+text overrides base_rect to the full static box so per-glyph motion spills into
+the anim margin instead.
+_Avoid_: ink box (that INCLUDES the decoration insets — base_rect excludes them),
+bounding box (overloaded), dst / Layout (base_rect is the SOURCE sub-rect fit INTO
+Layout), tight — say base_rect or 字形紧框.
+
 **Layout**:
 A clip's BASE destination rectangle on the Project Resolution canvas: position +
 size in normalised coordinates [0..1], top-left origin (UI convention, y-down).
