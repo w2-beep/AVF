@@ -137,6 +137,10 @@ public:
     // false = at-or-before (forward scrub), true = at-or-after (backward scrub),
     // so the proxy→exact convergence nudges with the drag (ADR-0013).
     bool scrub_sample(ClockTime t, bool prefer_after, CachedFrame& out) const;
+    // Filmstrip Cache sample at a timeline time (ADR-0044); forwards to the track.
+    bool filmstrip_sample(ClockTime t, CachedFrame& out,
+                          int64_t* clip_start_ns = nullptr,
+                          int64_t* clip_end_ns = nullptr) const;
 
     // Install a callback fired whenever the pump publishes a new ring frame
     // (post-seek preview decode or playing decode-ahead). Used by the editor's
@@ -165,6 +169,10 @@ public:
                             int64_t coarse_interval_ns);
     void set_scrub_byte_budget(std::size_t bytes);
     void set_scrub_fill_active(bool active);
+
+    // ADR-0044: forward the Filmstrip visible timeline range + Ladder rung to the
+    // owned VideoTrack's Filmstrip Cache fill. No-op until start() opened it.
+    void set_filmstrip_view(ClockTime lo, ClockTime hi, int64_t rung_interval_ns);
 
     // True once start() opened the VideoTrack successfully.
     [[nodiscard]] bool open_ok() const noexcept;

@@ -136,6 +136,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// The Timeline Filmstrip (ADR-0044) reuses this exact GPU texture cache as its
+// "Texture Cache Core" — same downscale + upload thread + TextureLease LRU keyed
+// by (clip_index, pts). It is a SEPARATE instance from the scrub cache, driven by
+// a Filmstrip fill/budget/eviction-center policy (whole-clip coverage of the
+// visible range at a Thumbnail Ladder rung) instead of the Scrub Window policy.
+// The alias documents that intent at Filmstrip call sites; no behaviour differs.
+using FilmstripCache = ScrubCache;
+
 }  // namespace android
 }  // namespace avf
 

@@ -573,6 +573,41 @@ class Editor {
                                                    int canvas_w,
                                                    int canvas_h) const;
 
+    // --- Timeline Filmstrip (ADR-0044) -------------------------------------
+    // Report the timeline's currently VISIBLE time range and zoom so the engine
+    // fills each track's Filmstrip Cache (a GPU thumbnail-texture store) across
+    // that range at the matching Thumbnail Ladder rung. The fill reuses the same
+    // background sweep as the Scrub Cache (no extra decoder) and runs only while
+    // paused/idle, refining behind scroll/zoom; already-cached thumbnails are
+    // reused so stretching only fills newly exposed gaps. This drives FILL only;
+    // presenting the thumbnails into a Filmstrip Surface is a separate step.
+    // `px_per_sec` is the host's timeline zoom (pixels per timeline-second) and
+    // selects the Ladder rung. An empty range (visible_hi <= visible_lo) or
+    // px_per_sec <= 0 disables Filmstrip fill. Safe before or after prepare()
+    // (a pre-prepare call is applied when the timeline is built). High-frequency;
+    // the host should debounce pan/zoom. Android-only; host build returns
+    // NotSupported.
+    Result<void> set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
+                                    double px_per_sec);
+
+    // ADR-0044: push the Filmstrip RENDER center (the timeline-time under the
+    // playhead) directly, bypassing the seek worker. Un-debounced and cheap, this
+    // lets the strip pixel-lock to the host ruler with zero latency during a
+    // scrub; the worker's coalesced (older) seek target would otherwise hop the
+    // strip backwards at the start of a slide. Android-only; host returns
+    // NotSupported.
+    Result<void> set_filmstrip_center(ClockTime center);
+
+    // ADR-0044: attach the host's Filmstrip Surface — a SECOND output window
+    // (an ANativeWindow*, nullptr detaches) beside the Preview Surface, where the
+    // engine's FilmstripRenderer presents tiled Filmstrip Cache thumbnails.
+    // set_filmstrip_surface stashes the window (safe before prepare; adopted when
+    // the timeline is built); rebind_filmstrip_surface swaps/detaches a live
+    // surface on the render thread (Compose surface destroyed/recreated), like
+    // rebind_preview_surface. Android-only; host build returns NotSupported.
+    Result<void> set_filmstrip_surface(void* native_surface);
+    Result<void> rebind_filmstrip_surface(void* native_surface);
+
     // --- Timeline preview (ADR-0004 go-forward API) ------------------------
     // prepare() opens the (first) clip for random access WITHOUT starting
     // playback. It builds the lean preview graph — a standalone audio push

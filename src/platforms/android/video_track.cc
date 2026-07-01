@@ -35,6 +35,15 @@ constexpr int64_t kDefaultDenseIntervalNs = 100'000'000LL;     // 100 ms
 constexpr int64_t kDefaultCoarseIntervalNs = 1'000'000'000LL;  // 1 s
 constexpr std::size_t kDefaultByteBudget = 512ull * 1024 * 1024;
 
+// Timeline Filmstrip knobs (ADR-0044). The Filmstrip Cache reuses ScrubCache as
+// its Texture Cache Core, so these mirror the scrub knobs but with a much smaller
+// proxy (thumbnails are tiny) and budget (its own, separate from the 512MB scrub
+// budget so the two never compete). The Ladder rung interval is host-driven via
+// set_filmstrip_view; this default is only the pre-open placeholder.
+constexpr int32_t     kFilmstripProxyMaxDim    = 128;
+constexpr std::size_t kDefaultFilmstripBudget  = 64ull * 1024 * 1024;
+constexpr int64_t     kDefaultFilmRungNs       = 1'000'000'000LL;  // 1 s rung
+
 // Warm-source retention (ADR-0008 amendment). Beyond the active clip and the
 // prefetched next clip, keep this many most-recently-retired sources OPEN and
 // revivable, surviving GC, so re-activating a just-crossed clip (the backward-
@@ -99,12 +108,26 @@ struct VideoTrack::Impl {
     void*                egl_share   = nullptr;
     void*                egl_config  = nullptr;
     std::vector<ClipRt>  clips;
+    // Guards `clips` against the ONE cross-thread reader that isn't otherwise
+    // serialised with reconcile: the Filmstrip render thread (filmstrip_sample,
+    // ADR-0044). The pump-thread readers (get_frame_at/advance/reconcile) all run
+    // on the pump thread, and scrub_sample's caller is quiesced during reconcile,
+    // so only filmstrip_sample (read) and reconcile's clip-set commit (write) take
+    // this lock — a torn read of a vector mid-`std::move` would be use-after-free.
+    mutable std::mutex   clips_mu_;
     bool                 opened = false;
 
     // Persistent Scrub Cache (ADR-0013): owned here, NOT by the churning
     // sources, so background-filled proxies for far clips survive until the
     // playhead reaches them. Started in open() when EGL handles are present.
     std::unique_ptr<ScrubCache> scrub;
+
+    // Persistent Filmstrip Cache (ADR-0044): a SECOND instance of the same
+    // Texture Cache Core, holding tiny thumbnail textures for the timeline
+    // Filmstrip. Filled by the SAME fill sweep (no second decoder), at the
+    // Thumbnail Ladder rung across the host's visible range — see film view state
+    // below and the sweep's idle point-fetch. Started alongside `scrub` in open().
+    std::unique_ptr<FilmstripCache> filmstrip;
 
     // Background GPU fill (ADR-0014/0015): a dedicated decode source streams
     // forward through the timeline-sorted clips and registers downscaled proxies
@@ -118,6 +141,12 @@ struct VideoTrack::Impl {
     // VideoTrack's lifetime; only the per-clip VideoTrackSource churns. See
     // start_fill() / stop_fill().
     std::thread       fill_thread;
+    // Filmstrip fill runs on its OWN thread with its OWN decode source (ADR-0044),
+    // concurrent with the scrub sweep — otherwise scrub, which re-sweeps on every
+    // seek tick, monopolises the single fill thread and the strip only trickles in
+    // (right edge never fills during a scrub). Both are quiesced together by
+    // stop_fill() around reconcile. Separate caches, so no cross-contention.
+    std::thread       film_fill_thread;
     std::atomic<bool> fill_stop{false};
 
     // --- Scrub Window state (ADR-0015), guarded by window_mu_ ---------------
@@ -134,11 +163,30 @@ struct VideoTrack::Impl {
     int64_t    scrub_coarse_interval_ns_ = kDefaultCoarseIntervalNs;
     std::size_t scrub_byte_budget_      = kDefaultByteBudget;
 
+    // --- Filmstrip view state (ADR-0044), guarded by window_mu_ -------------
+    // The host pushes the currently VISIBLE timeline range + Ladder rung interval
+    // via set_filmstrip_view; the fill sweep point-fetches this range into
+    // `filmstrip` at `film_rung_ns_` cadence when it is idle and not preempted by
+    // a fresh seek (scrub keeps priority). An empty range (hi<=lo) disables
+    // Filmstrip fill. Budget is separate from the scrub budget.
+    // film_seq_ is a SEPARATE stimulus counter from window_seq_: a Filmstrip
+    // view change (host pan/zoom) bumps only this, so the fill thread re-targets
+    // the strip WITHOUT re-running a full scrub sweep (which is gated on
+    // window_seq_). Both feed the post-sweep park predicate.
+    uint64_t    film_seq_          = 0;
+    bool        film_view_valid_   = false;
+    int64_t     film_view_lo_ns_   = 0;
+    int64_t     film_view_hi_ns_   = 0;
+    int64_t     film_rung_ns_      = kDefaultFilmRungNs;
+    std::size_t film_byte_budget_  = kDefaultFilmstripBudget;
+
     void start_fill() {
         if (!scrub || clips.empty()) return;
-        if (fill_thread.joinable()) return;   // already sweeping (defensive)
         fill_stop = false;
-        fill_thread = std::thread([this] { fill_loop(); });
+        if (!fill_thread.joinable())                       // scrub proxy sweep
+            fill_thread = std::thread([this] { fill_loop(); });
+        if (filmstrip && !film_fill_thread.joinable())     // filmstrip sweep
+            film_fill_thread = std::thread([this] { film_fill_loop(); });
     }
 
     void stop_fill() {
@@ -148,6 +196,7 @@ struct VideoTrack::Impl {
         }
         window_cv_.notify_all();
         if (fill_thread.joinable()) fill_thread.join();
+        if (film_fill_thread.joinable()) film_fill_thread.join();
     }
 
     // Push the current clip layout to the Scrub Cache so it can map
@@ -165,6 +214,11 @@ struct VideoTrack::Impl {
         }
         scrub->set_clip_layout(starts.data(), ins.data(), speeds.data(),
                                static_cast<int32_t>(clips.size()));
+        // Same (clip_index, src_pts) → timeline mapping for the Filmstrip Cache
+        // so its distance-from-center eviction ranks by timeline distance too.
+        if (filmstrip)
+            filmstrip->set_clip_layout(starts.data(), ins.data(), speeds.data(),
+                                       static_cast<int32_t>(clips.size()));
     }
 
     // ADR-0015: snapshot of the live Scrub Window state, taken under
@@ -228,43 +282,86 @@ struct VideoTrack::Impl {
     // doing, runs ONE adaptive-density sweep, then parks again.
     void fill_loop() {
         std::unique_lock<std::mutex> lk(window_mu_);
+        // Scrub sweeps are gated on window_seq_ (ADR-0044): a completed sweep
+        // records the seq it served, so a wake that only bumped film_seq_ (host
+        // changed the Filmstrip visible range) runs the Filmstrip pass WITHOUT a
+        // redundant full scrub re-decode. ~0 forces the first scrub sweep.
+        uint64_t served_window_seq = ~0ull;
         while (!fill_stop) {
             // Park until something has changed AND we're actively filling.
             window_cv_.wait(lk, [this] {
                 return fill_stop || (fill_active_ && !clips.empty());
             });
             if (fill_stop) break;
-            const uint64_t entered_seq = window_seq_;
-            const int64_t  center_at_wake = scrub_center_tl_ns_;
+            const uint64_t entered_seq      = window_seq_;
+            const uint64_t entered_film_seq = film_seq_;
+            const int64_t  center_at_wake   = scrub_center_tl_ns_;
+            const bool     scrub_dirty      = (entered_seq != served_window_seq);
             lk.unlock();
-            AVF_INFO(TAG, "[%s] fill: outer wake -> sweep (seq=%llu center=%.3fs)",
+            AVF_INFO(TAG,
+                     "[%s] fill: outer wake (seq=%llu film_seq=%llu center=%.3fs "
+                     "scrub_dirty=%d)",
                      name.c_str(), (unsigned long long)entered_seq,
-                     center_at_wake / 1e9);
+                     (unsigned long long)entered_film_seq, center_at_wake / 1e9,
+                     scrub_dirty ? 1 : 0);
 
-            run_sweep();   // owns its own fill_src; checks state via snapshot
+            // Scrub keeps priority: run its sweep first (it owns its own fill_src
+            // and reacts to fresh seeks internally). Skip it when only the
+            // Filmstrip view changed, so panning the strip never re-decodes scrub.
+            if (scrub_dirty) {
+                run_sweep();
+                served_window_seq = entered_seq;
+            }
+            // Filmstrip fill now runs on its own thread (film_fill_loop), concurrent
+            // with this scrub sweep, so the strip fills even while the user scrubs.
+            (void)entered_film_seq;
 
             lk.lock();
-            const uint64_t seq_after_sweep = window_seq_;
-            const bool     active_after    = fill_active_;
-            const int64_t  center_after    = scrub_center_tl_ns_;
             AVF_INFO(TAG,
                      "[%s] fill: post-sweep wait (entered_seq=%llu now_seq=%llu "
                      "active=%d center=%.3fs)",
                      name.c_str(), (unsigned long long)entered_seq,
-                     (unsigned long long)seq_after_sweep,
-                     active_after ? 1 : 0, center_after / 1e9);
-            // After a sweep: wait for the next stimulus (window change OR
-            // fill_active toggle OR stop). The seq we entered with marks the
-            // boundary so we don't immediately re-run on stale state.
+                     (unsigned long long)window_seq_,
+                     fill_active_ ? 1 : 0, scrub_center_tl_ns_ / 1e9);
+            // After a sweep: wait for the next SCRUB stimulus (window change,
+            // fill_active toggle, OR stop). Filmstrip-view changes (film_seq_) no
+            // longer wake this loop — they drive the dedicated film_fill_loop.
             window_cv_.wait(lk, [this, entered_seq] {
                 return fill_stop || !fill_active_ || window_seq_ != entered_seq;
             });
             AVF_INFO(TAG,
-                     "[%s] fill: post-sweep wake (seq=%llu active=%d center=%.3fs)",
+                     "[%s] fill: post-sweep wake (seq=%llu film_seq=%llu active=%d "
+                     "center=%.3fs)",
                      name.c_str(), (unsigned long long)window_seq_,
+                     (unsigned long long)film_seq_,
                      fill_active_ ? 1 : 0, scrub_center_tl_ns_ / 1e9);
         }
         AVF_INFO(TAG, "[%s] fill: loop exit", name.c_str());
+    }
+
+    // ADR-0044: dedicated Filmstrip fill loop, running concurrently with the scrub
+    // fill_loop on its OWN decode source. Parks until a Filmstrip view exists +
+    // fill is active, runs one coarse→fine sweep over the host's visible range,
+    // then waits for the next view change (film_seq_, host pan/zoom/scrub re-report)
+    // or a fill_active toggle. Decoupled from window_seq_ so scrubbing never aborts
+    // or starves it.
+    void film_fill_loop() {
+        std::unique_lock<std::mutex> lk(window_mu_);
+        while (!fill_stop) {
+            window_cv_.wait(lk, [this] {
+                return fill_stop ||
+                       (fill_active_ && film_view_valid_ && !clips.empty());
+            });
+            if (fill_stop) break;
+            const uint64_t entered_film_seq = film_seq_;
+            lk.unlock();
+            run_filmstrip_sweep(/*entered_film_seq=*/entered_film_seq);
+            lk.lock();
+            window_cv_.wait(lk, [this, entered_film_seq] {
+                return fill_stop || !fill_active_ || film_seq_ != entered_film_seq;
+            });
+        }
+        AVF_INFO(TAG, "[%s] film fill: loop exit", name.c_str());
     }
 
     // ADR-0015: run one forward sweep starting at the clip the user is
@@ -500,6 +597,121 @@ struct VideoTrack::Impl {
                  enq_dense, enq_coarse, reseeds,
                  scrub ? scrub->count() : 0,
                  scrub ? scrub->resident_bytes() / (1024 * 1024) : 0);
+    }
+
+    // ADR-0044: fill the Filmstrip Cache across the host's visible timeline range
+    // at the Thumbnail Ladder rung. Runs on its OWN thread (film_fill_loop) with
+    // its OWN decode source, concurrent with the scrub sweep, so scrubbing never
+    // starves it. Reuses the exact scrub decode → GPU-downscale path
+    // (open_fill_source + get_frame_at + enqueue_proxy_texture). Coarse→fine so a
+    // few anchors appear immediately, then refine. Yields only when the VIEW
+    // changes (film_seq_ — host pan/zoom/scrub re-report) or fill stops/pauses;
+    // scrub movement (window_seq_) no longer aborts it. Ladder reuse: samples
+    // already resident within half a rung are skipped, so pan/zoom only fills the
+    // newly exposed gaps.
+    void run_filmstrip_sweep(uint64_t entered_film_seq) {
+        if (!filmstrip) return;
+        int64_t lo, hi, rung;
+        bool valid, active;
+        {
+            std::lock_guard<std::mutex> lk(window_mu_);
+            valid  = film_view_valid_;
+            active = fill_active_;
+            lo     = film_view_lo_ns_;
+            hi     = film_view_hi_ns_;
+            rung   = film_rung_ns_;
+        }
+        if (!valid || !active || rung <= 0 || hi <= lo) return;
+
+        // Only a new view (film_seq_) or stop/pause aborts the pass. Scrub movement
+        // runs on a separate decoder now, so it must NOT preempt the strip.
+        auto preempted = [&]() -> bool {
+            std::lock_guard<std::mutex> lk(window_mu_);
+            return fill_stop || !fill_active_ ||
+                   film_seq_ != entered_film_seq;
+        };
+
+        std::unique_ptr<VideoTrackSource> src;
+        int    src_ci = -1;
+        size_t enq    = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        // Coarse-to-fine passes (ADR-0044): lay a few anchors across the WHOLE
+        // visible range first so thumbnails appear near-instantly (the render
+        // repeats the nearest at/before thumbnail into still-empty cells), then
+        // refine by halving the step down to the target rung. The per-position
+        // reuse-skip below dedups, so each finer pass only fills the new gaps.
+        const int64_t span = hi - lo;
+        int64_t coarse = rung;
+        while (coarse * 2 <= span / 4 && coarse < rung * 32) coarse *= 2;
+
+        bool abort = false;
+        for (int64_t step = coarse; !abort; step = std::max(rung, step / 2)) {
+            for (int64_t tl = lo; tl <= hi; tl += step) {
+                if (preempted()) { abort = true; break; }
+
+                // Map this timeline sample to its covering clip.
+                int ci = -1;
+                for (size_t i = 0; i < clips.size(); ++i) {
+                    if (clips[i].placed.contains(ClockTime{tl})) { ci = (int)i; break; }
+                }
+                if (ci < 0) continue;                       // gap: no thumbnail
+                if (clips[ci].injected_still()) continue;   // Text Clip: no source
+
+                const ClipRt& c      = clips[ci];
+                const int64_t in_ns  = c.source_in.nanoseconds();
+                const int64_t out_ns = c.source_out.is_valid()
+                                           ? c.source_out.nanoseconds()
+                                           : INT64_MAX;
+                const int64_t src_pts_target =
+                    c.placed.source_at_timeline(ClockTime{tl}).nanoseconds();
+
+                // Ladder reuse: skip if a thumbnail within half a rung (in source-
+                // time; rung is timeline-time so scale by the clip's Speed) is
+                // already resident. This is what makes stretch/pan (and finer
+                // passes) only fill new gaps.
+                int64_t src_tol = static_cast<int64_t>(rung * c.speed * 0.5);
+                if (src_tol < 1) src_tol = 1;
+                CachedFrame hit;
+                if (filmstrip->lookup_at_or_before(ci, src_pts_target, hit)) {
+                    int64_t d = hit.pts.nanoseconds() - src_pts_target;
+                    if (d < 0) d = -d;
+                    if (d <= src_tol) continue;
+                }
+
+                // Open (or switch to) this clip's decode source. One at a time.
+                if (src_ci != ci) {
+                    if (src) { filmstrip->flush(); src->close(); src.reset(); }
+                    src    = open_fill_source(ci);
+                    src_ci = ci;
+                    if (!src) { src_ci = -1; continue; }   // e.g. image uri: skip
+                }
+
+                CachedFrame f;
+                if (auto rc = src->get_frame_at(ClockTime{src_pts_target}, f);
+                    rc && f.texture_lease) {
+                    const int64_t pts = f.pts.nanoseconds();
+                    if (pts >= in_ns && pts < out_ns) {
+                        filmstrip->enqueue_proxy_texture(ci, pts, f.texture_lease,
+                                                         f.width, f.height,
+                                                         kFilmstripProxyMaxDim);
+                        ++enq;
+                    }
+                }
+            }
+            if (step <= rung) break;   // finest pass done
+        }
+
+        if (src) { filmstrip->flush(); src->close(); src.reset(); }
+        if (enq) {
+            const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            AVF_INFO(TAG,
+                     "[%s] filmstrip: filled %zu thumbs in %lldms "
+                     "(total=%zu, %zu MB resident)",
+                     name.c_str(), enq, (long long)dt, filmstrip->count(),
+                     filmstrip->resident_bytes() / (1024 * 1024));
+        }
     }
 
     // Bounded activation: the streaming clip (active) + a prefetched neighbour.
@@ -910,7 +1122,11 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
     // Commit the new clip set, keeping the live active source bound to its new
     // index. active_ci is left to the post-reconcile seek (the pump issues a
     // get_frame_at immediately), which re-derives it from the landing time.
-    I.clips          = std::move(next);
+    {
+        // Serialise with the Filmstrip render thread's filmstrip_sample read.
+        std::lock_guard<std::mutex> lk(I.clips_mu_);
+        I.clips = std::move(next);
+    }
     I.active_src_ci_ = new_active_ci;     // -1 when there was no active source
     I.active_ci      = -1;                // re-derived by the upcoming seek
     I.gap_next_ci    = -1;
@@ -989,12 +1205,29 @@ Result<void> VideoTrack::open() {
                      impl_->name.c_str());
             impl_->scrub.reset();
         } else {
-            // Push the layout + initial window state to the cache so eviction
+            // Bring up the Filmstrip Cache alongside scrub (ADR-0044): a second
+            // Texture Cache Core instance in the same shared-EGL group, filled by
+            // the same sweep. Optional like scrub — on failure the strip degrades
+            // to the host CPU-bitmap fallback, so log and continue with scrub only.
+            impl_->filmstrip = std::make_unique<FilmstripCache>();
+            if (!impl_->filmstrip->start(impl_->egl_display, impl_->egl_share,
+                                         impl_->egl_config)) {
+                AVF_WARN(TAG, "[%s] filmstrip cache unavailable (context init failed)",
+                         impl_->name.c_str());
+                impl_->filmstrip.reset();
+            }
+            // Push the layout + initial window state to the cache(s) so eviction
             // (ADR-0015) is correctly distance-from-center from frame one.
             impl_->push_clip_layout_to_cache();
             impl_->scrub->set_byte_budget(impl_->scrub_byte_budget_);
             impl_->scrub->set_eviction_center(impl_->scrub_center_tl_ns_);
-            // Kick off the background GPU fill sweep (ADR-0014/0015).
+            if (impl_->filmstrip) {
+                impl_->filmstrip->set_byte_budget(impl_->film_byte_budget_);
+                impl_->filmstrip->set_eviction_center(impl_->scrub_center_tl_ns_);
+            }
+            // Kick off the background GPU fill sweep (ADR-0014/0015). It fills
+            // both caches: scrub at its window density, filmstrip at the Ladder
+            // rung over the host's visible range (ADR-0044, added in 2b).
             impl_->start_fill();
         }
     }
@@ -1006,9 +1239,10 @@ void VideoTrack::close() {
     // Stop the background fill sweep first: it drives its own decode sources and
     // feeds the scrub cache, so it must be quiesced before either is torn down.
     impl_->stop_fill();
-    // Stop the cache (joins its upload thread + tears down its context),
+    // Stop the cache(s) (joins the upload thread + tears down the context),
     // independent of the decode sources.
     impl_->scrub.reset();
+    impl_->filmstrip.reset();
     impl_->wait_prefetch_();   // join any in-flight pre-decode worker
     if (impl_->active_src) impl_->active_src->close();
     if (impl_->next_src)   impl_->next_src->close();
@@ -1220,6 +1454,36 @@ std::size_t VideoTrack::scrub_proxy_count() const {
     return impl_->scrub ? impl_->scrub->count() : 0;
 }
 
+bool VideoTrack::filmstrip_sample(ClockTime timeline_time, CachedFrame& out,
+                                  int64_t* clip_start_ns,
+                                  int64_t* clip_end_ns) const {
+    // Twin of scrub_sample against the Filmstrip Cache (ADR-0044): same
+    // timeline→clip→source mapping, but reads the thumbnail cache and takes the
+    // nearest thumbnail at/before (falling back to after) — so once a clip has
+    // ANY resident thumbnail every cell shows something, refining as the sweep
+    // fills. Gap (no clip) → false, so the caller leaves the cell as background.
+    // Thread-safe like scrub_sample (cache lookup is): called from the Filmstrip
+    // render thread while the pump/fill threads run.
+    auto& I = *impl_;
+    if (!I.filmstrip) return false;
+    // Hold clips_mu_ across the whole clip-map read (find_clip_at + source_time_for
+    // + fill_from all index `clips`) so a concurrent reconcile commit can't swap
+    // the vector out from under us. The cache lookup itself is independently
+    // thread-safe.
+    std::lock_guard<std::mutex> lk(I.clips_mu_);
+    const int ci = I.find_clip_at(timeline_time);
+    if (ci < 0) return false;
+    if (clip_start_ns)
+        *clip_start_ns = I.clips[ci].placed.timeline_start().nanoseconds();
+    if (clip_end_ns)
+        *clip_end_ns = I.clips[ci].placed.timeline_end().nanoseconds();
+    const ClockTime src = I.source_time_for(ci, timeline_time);
+    CachedFrame f;
+    if (!I.filmstrip->lookup_at_or_before(ci, src.nanoseconds(), f)) return false;
+    I.fill_from(out, f, ci);
+    return true;
+}
+
 // --- Scrub Window setters (ADR-0015) ---------------------------------------
 // All cheap and thread-safe. They mutate state under window_mu_, bump the
 // generation counter, and notify the fill thread which then re-evaluates
@@ -1292,6 +1556,27 @@ void VideoTrack::set_scrub_fill_active(bool active) {
     AVF_INFO(TAG, "[%s] set_scrub_fill_active: %d (seq=%llu center=%.3fs)",
              impl_->name.c_str(), active ? 1 : 0,
              (unsigned long long)seq, center_ns / 1e9);
+}
+
+void VideoTrack::set_filmstrip_view(ClockTime lo, ClockTime hi,
+                                    int64_t rung_interval_ns) {
+    const int64_t lo_ns = lo.nanoseconds();
+    const int64_t hi_ns = hi.nanoseconds();
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        const bool valid = hi_ns > lo_ns && rung_interval_ns > 0;
+        if (valid != impl_->film_view_valid_) { impl_->film_view_valid_ = valid; changed = true; }
+        if (impl_->film_view_lo_ns_ != lo_ns) { impl_->film_view_lo_ns_ = lo_ns; changed = true; }
+        if (impl_->film_view_hi_ns_ != hi_ns) { impl_->film_view_hi_ns_ = hi_ns; changed = true; }
+        if (rung_interval_ns > 0 && impl_->film_rung_ns_ != rung_interval_ns) {
+            impl_->film_rung_ns_ = rung_interval_ns; changed = true;
+        }
+        // Bump film_seq_ (NOT window_seq_): re-target the strip without forcing a
+        // redundant scrub re-sweep. The fill thread's park wakes on either.
+        if (changed) impl_->film_seq_++;
+    }
+    if (changed) impl_->window_cv_.notify_all();
 }
 
 }  // namespace android

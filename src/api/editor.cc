@@ -304,6 +304,19 @@ struct Editor::Impl {
     int                                   proj_w_ = 0;
     int                                   proj_h_ = 0;
 
+    // Filmstrip view (ADR-0044): the host-reported VISIBLE timeline range + zoom
+    // driving Filmstrip Cache fill. Stored so a call before prepare() is replayed
+    // to the Compositor in setup_compositor(). film_px_per_sec_ <= 0 or an empty
+    // range means "no view yet" (Filmstrip fill idle).
+    int64_t                               film_view_lo_ns_ = 0;
+    int64_t                               film_view_hi_ns_ = 0;
+    double                                film_px_per_sec_ = 0.0;
+
+    // Filmstrip Surface (ADR-0044): the host's second output window, stashed like
+    // preview_surface so a call before prepare() is replayed in setup_compositor.
+    // nullptr = detached.
+    void*                                 film_surface_ = nullptr;
+
     // Default font bytes for Text Clip rasterization (ADR-0036). Set via
     // set_default_font(); handed to the Compositor's Text Pass at prepare.
     std::vector<unsigned char>            default_font_bytes_;
@@ -912,6 +925,12 @@ void Editor::Impl::timeline_loop() {
         if (do_seek) {
             // 将目标时间量化到绝对合成网格。
             const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
+            // Filmstrip render center is driven DIRECTLY by the host (Editor::
+            // set_filmstrip_center, un-debounced on every playhead change) so the
+            // strip pixel-locks to the ruler with zero latency. Driving it from
+            // HERE would hop backwards: the worker coalesces rapid seeks and lands
+            // on an OLDER target than the ruler already shows, producing the
+            // start-of-slide "shake". See ADR-0044.
             tl_comp->seek(ClockTime(g), seek_interactive);
             // 如果 seek 是交互式的，则不等待泵准备好。
             if (!seek_interactive) {
@@ -1580,6 +1599,14 @@ void Editor::Impl::setup_compositor(
     tl_comp->set_project_resolution(proj_w_, proj_h_);  // ADR-0016
     tl_comp->set_frame_duration(ClockTime(                // ADR-0016: frame-align
         project_frame_dur_ns.load(std::memory_order_relaxed)));  // clip activation
+    // Replay any Filmstrip view set before prepare() (ADR-0044).
+    if (film_px_per_sec_ > 0.0 && film_view_hi_ns_ > film_view_lo_ns_) {
+        tl_comp->set_filmstrip_view(ClockTime{film_view_lo_ns_},
+                                    ClockTime{film_view_hi_ns_}, film_px_per_sec_);
+    }
+    // Replay any Filmstrip Surface set before prepare() (ADR-0044). The renderer
+    // starts once EGL is shared (start_pumps) and adopts this window then.
+    if (film_surface_) tl_comp->set_filmstrip_surface(film_surface_);
     if (!default_font_bytes_.empty()) {                 // ADR-0036
         tl_comp->set_default_font_bytes(default_font_bytes_);
     }
@@ -2246,6 +2273,46 @@ Result<void> Editor::set_project_resolution(int width, int height) {
     return ok();
 }
 
+Result<void> Editor::set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
+                                        double px_per_sec) {
+    impl_->film_view_lo_ns_ = visible_lo.is_valid() ? visible_lo.nanoseconds() : 0;
+    impl_->film_view_hi_ns_ = visible_hi.is_valid() ? visible_hi.nanoseconds() : 0;
+    impl_->film_px_per_sec_ = px_per_sec;
+    // Forward live; a pre-prepare call is replayed in setup_compositor().
+    if (impl_->tl_comp) {
+        impl_->tl_comp->set_filmstrip_view(visible_lo, visible_hi, px_per_sec);
+    }
+    return ok();
+}
+
+Result<void> Editor::set_filmstrip_center(ClockTime center) {
+    // Direct, un-debounced render-position push from the host (ADR-0044). Bypasses
+    // the seek worker so the strip locks to the ruler with zero latency during a
+    // scrub. Cheap: Compositor stores it under a mutex and invalidates the strip.
+    if (impl_->tl_comp)
+        impl_->tl_comp->set_filmstrip_center(center.is_valid() ? center.nanoseconds()
+                                                               : 0);
+    return ok();
+}
+
+Result<void> Editor::set_filmstrip_surface(void* native_surface) {
+    impl_->film_surface_ = native_surface;
+    // Forward live; a pre-prepare call is replayed in setup_compositor(). The
+    // Compositor stashes it until EGL is shared (start_pumps) and adopts it then.
+    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(native_surface);
+    AVF_INFO(TAG, "set_filmstrip_surface: %p", native_surface);
+    return ok();
+}
+
+Result<void> Editor::rebind_filmstrip_surface(void* native_surface) {
+    // Same live path — the FilmstripRenderer swaps/detaches its EGL window on its
+    // own render thread; a null handle detaches until the next rebind.
+    impl_->film_surface_ = native_surface;
+    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(native_surface);
+    AVF_INFO(TAG, "rebind_filmstrip_surface: %p", native_surface);
+    return ok();
+}
+
 Result<void> Editor::set_default_font(std::vector<unsigned char> bytes) {
     if (bytes.empty()) {
         return fail(ErrorCode::InvalidArgument, "set_default_font: empty bytes");
@@ -2507,6 +2574,18 @@ Result<void> Editor::set_clip_text_style(const std::string&, const TextSpec&,
 Result<Editor::TextMeasure> Editor::measure_text(const TextSpec&, int, int) const {
     return fail_as<Editor::TextMeasure>(
         ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_filmstrip_view(ClockTime, ClockTime, double) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_filmstrip_center(ClockTime) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_filmstrip_surface(void*) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::rebind_filmstrip_surface(void*) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }
 ClockTime Editor::position() const { return ClockTime{kClockTimeNone}; }

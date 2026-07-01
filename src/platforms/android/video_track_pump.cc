@@ -817,6 +817,14 @@ bool VideoTrackPump::scrub_sample(ClockTime t, bool prefer_after,
     return impl_->track ? impl_->track->scrub_sample(t, prefer_after, out) : false;
 }
 
+bool VideoTrackPump::filmstrip_sample(ClockTime t, CachedFrame& out,
+                                      int64_t* clip_start_ns,
+                                      int64_t* clip_end_ns) const {
+    return impl_->track
+               ? impl_->track->filmstrip_sample(t, out, clip_start_ns, clip_end_ns)
+               : false;
+}
+
 void VideoTrackPump::set_frame_ready_callback(std::function<void()> cb) {
     impl_->frame_ready_cb = std::move(cb);
 }
@@ -843,6 +851,11 @@ void VideoTrackPump::set_scrub_byte_budget(std::size_t bytes) {
 
 void VideoTrackPump::set_scrub_fill_active(bool active) {
     if (impl_->track) impl_->track->set_scrub_fill_active(active);
+}
+
+void VideoTrackPump::set_filmstrip_view(ClockTime lo, ClockTime hi,
+                                        int64_t rung_interval_ns) {
+    if (impl_->track) impl_->track->set_filmstrip_view(lo, hi, rung_interval_ns);
 }
 
 bool VideoTrackPump::open_ok() const noexcept { return impl_->open_ok_; }

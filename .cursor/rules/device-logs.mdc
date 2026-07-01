@@ -11,3 +11,11 @@ alwaysApply: true
 - 设备日志：`/sdcard/AVF/avf-demo.log`
 - 取法：`~/Library/Android/sdk/platform-tools/adb pull /sdcard/AVF/avf-demo.log <临时文件>` 后用 Read 读；或 `adb shell cat` 直接看尾部。
 - 设备走的是无线 adb（`adb devices` 能看到 `_adb-tls-connect`）。若 `adb devices` 为空，先提示用户连一下，不要凭空编日志内容。
+
+# 看截图：从手机截图目录拉
+
+用户说「看截图 / 看一下截图 / 最新截图」时，**直接从设备截图目录拉取**，不要反问路径。
+
+- 截图目录：`/sdcard/Pictures/Screenshots/`（文件名形如 `Screenshot_20260701_194112.jpg`）
+- 取最新一张：`~/Library/Android/sdk/platform-tools/adb shell ls -t /sdcard/Pictures/Screenshots/ | head -1` 拿到文件名，再 `adb pull` 到临时文件后用 Read 读。
+- 也可直接 `adb pull /sdcard/Pictures/Screenshots/<文件名> <临时文件>` 拉指定截图。

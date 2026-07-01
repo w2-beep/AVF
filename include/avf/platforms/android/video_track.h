@@ -138,6 +138,30 @@ public:
     // false, so playback runs with zero fill codecs. Wakes the fill thread.
     void set_scrub_fill_active(bool active);
 
+    // --- Timeline Filmstrip (ADR-0044) -------------------------------------
+    // The track owns a SECOND Texture Cache Core instance (the Filmstrip Cache)
+    // that holds tiny thumbnail textures, filled by the SAME background sweep as
+    // the Scrub Cache (no second decoder). The host pushes the currently visible
+    // timeline range + the chosen Thumbnail Ladder rung interval; when the sweep
+    // is idle and not preempted by a fresh seek (scrub keeps priority), it
+    // point-fetches this range into the Filmstrip Cache at the rung cadence.
+    // Pass an empty range (hi <= lo) or rung <= 0 to disable Filmstrip fill.
+    // Cheap and thread-safe; wakes the fill thread.
+    void set_filmstrip_view(ClockTime lo, ClockTime hi, int64_t rung_interval_ns);
+
+    // Sample the Filmstrip Cache at a TIMELINE time (ADR-0044): map T→clip→
+    // source-time (as scrub_sample) and return the nearest resident thumbnail
+    // at/before (fallback after) as a GL 2D texture in `out` (with a lease that
+    // keeps it alive while held). Returns false in a gap or when the covering
+    // clip has no resident thumbnail yet. Thread-safe; the Filmstrip render
+    // thread calls this while pump/fill threads run.
+    // If non-null, `clip_start_ns`/`clip_end_ns` receive the covering clip's
+    // timeline span [start, end) so the caller can clamp a display cell to the
+    // clip edge (no thumbnail overhang past the clip).
+    bool filmstrip_sample(ClockTime timeline_time, CachedFrame& out,
+                          int64_t* clip_start_ns = nullptr,
+                          int64_t* clip_end_ns = nullptr) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

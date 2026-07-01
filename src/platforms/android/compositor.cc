@@ -9,9 +9,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "avf/core/logger.h"
 #include "avf/core/clip_transform.h"                       // ADR-0034 per-clip model matrix
@@ -23,6 +25,7 @@
 #include "avf/core/project_resolution.h"                  // ADR-0016 Project Resolution
 #include "avf/core/render_plan_synth.h"                   // ADR-0016 plan synthesis policy
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
+#include "avf/platforms/android/filmstrip_renderer.h"      // ADR-0044 Filmstrip Surface
 #include "avf/platforms/android/gl_util.h"                // shared GL primitives
 #include "avf/platforms/android/render_plan.h"            // ADR-0016 IR
 #include "avf/platforms/android/text_pass.h"               // ADR-0036 Text Pass
@@ -702,6 +705,24 @@ struct Compositor::Impl {
     void*                   egl_share   = nullptr;
     void*                   egl_config  = nullptr;
 
+    // Timeline Filmstrip GPU renderer (ADR-0044): a second engine-owned output
+    // window (the Filmstrip Surface) in the same shared-EGL group, tiling
+    // Filmstrip Cache thumbnails. Started once EGL handles are known; the host's
+    // window is stashed and (re)applied through it. v1 clears a debug colour.
+    FilmstripRenderer       filmstrip_renderer;
+    void*                   filmstrip_window = nullptr;   // host ANativeWindow*
+    void ensure_filmstrip_renderer() {
+        if (!(egl_display && egl_share)) return;
+        filmstrip_renderer.start(egl_display, egl_share);
+        if (!film_builder_set) {
+            filmstrip_renderer.set_frame_builder(
+                [this](int w, int h, std::vector<FilmstripQuad>& out) {
+                    build_filmstrip_quads(w, h, out);
+                });
+            film_builder_set = true;
+        }
+    }
+
     // Project Resolution (ADR-0016): the composition canvas size. 0 = unset, so
     // the fixed default applies (resolve_project_resolution). Set by the Editor
     // before/at prepare and by the export path; the FBO is rebuilt if it changes.
@@ -898,6 +919,154 @@ struct Compositor::Impl {
     // (run the sweep), false = playing (close fill source). Pumps start
     // PAUSED, so default true matches the post-start_pumps state.
     bool     scrub_fill_active        = true;
+
+    // Filmstrip view state (ADR-0044). Like the Scrub Window state, the
+    // Compositor owns it and fans it out to each VideoTrack. The host pushes the
+    // currently VISIBLE timeline range; the Ladder rung is derived from px/sec.
+    // Zero range (hi<=lo) disables Filmstrip fill (the default until the host
+    // reports a view).
+    int64_t  film_view_lo_ns  = 0;
+    int64_t  film_view_hi_ns  = 0;
+    int64_t  film_rung_ns     = 1'000'000'000LL;   // 1s until the host reports px/sec
+    // Guards the render-position inputs for the Filmstrip render thread's build
+    // (its only cross-thread reader): the zoom (px/sec) and the live center. The
+    // build derives the visible window from the LIVE playhead + px/sec (the
+    // timeline is fixed-center), NOT from the debounced film_view_lo/hi — those
+    // drive the (expensive) fill and are debounced by the host, which would make
+    // the tiling stutter behind the finger during a scrub. Rendering follows the
+    // playhead every seek tick (set_playhead/seek invalidate the renderer), so it
+    // tracks the finger 1:1 while fill stays coarse.
+    std::mutex film_view_mu_;
+    double     film_px_per_sec = 0.0;   // host timeline zoom (px per second)
+    // Timeline-ns the Filmstrip Surface centre maps to. This is the RENDER centre
+    // and must equal the host's on-screen playhead exactly so the strip pixel-locks
+    // to the ruler: during a scrub it is the RAW (un-snapped) seek target — NOT the
+    // grid-snapped seek the compositor decodes at, which would hop in frame steps
+    // while the ruler glides (visible left/right jitter). During playback it tracks
+    // the presented tick. Fed by set_filmstrip_center (scrub) + set_playhead (play).
+    int64_t    film_center_ns  = 0;
+    bool       film_builder_set = false;
+
+    // Filmstrip render-thread frame builder (ADR-0044): tile the MAIN video track
+    // (tracks.front(), z0) across the surface width. The Filmstrip Surface spans
+    // the full timeline width over the video band, so the visible range [lo,hi]
+    // maps linearly onto [0,surf_w]; each pixel column → timeline → the track's
+    // nearest thumbnail (filmstrip_sample). Cells step at the sampled frame's
+    // aspect so they tile naturally (剪映); a gap or not-yet-filled clip yields no
+    // quad and the neutral background shows. Runs on the render thread with the GL
+    // context current; tracks.front() is stable post start_pumps (close() stops
+    // the renderer BEFORE clearing tracks), so no extra lock is needed on it.
+    // Ask the Filmstrip renderer to re-tile because the playhead moved. No-op
+    // until a zoom (px/sec) has been reported, so playback/seek before the host
+    // opens the filmstrip view stays free. Called from every seek tick.
+    void invalidate_filmstrip_for_playhead() {
+        bool have_view;
+        {
+            std::lock_guard<std::mutex> lk(film_view_mu_);
+            have_view = film_px_per_sec > 0.0;
+        }
+        if (have_view) filmstrip_renderer.invalidate();
+    }
+
+    void build_filmstrip_quads(int surf_w, int surf_h,
+                               std::vector<FilmstripQuad>& out) {
+        if (tracks.empty() || surf_w <= 0 || surf_h <= 0) return;
+        // Derive the visible window from the LIVE playhead + zoom, fixed-center:
+        // the surface centre (surf_w/2) always maps to the playhead, exactly like
+        // the host Canvas (usToX = centreX + (t-playhead)*pxPerUs). Reading the
+        // live playhead here (updated every seek tick) is what makes the tiling
+        // follow the finger 1:1 during a scrub — the debounced film_view_lo/hi is
+        // only for the (coarse) fill sweep.
+        double  pps;
+        int64_t center;
+        {
+            std::lock_guard<std::mutex> lk(film_view_mu_);
+            pps    = film_px_per_sec;
+            center = film_center_ns;
+        }
+        if (pps <= 0.0) return;
+        auto& pt = tracks.front();
+        if (!pt.pump) return;
+
+        const double  ns_per_px = 1'000'000'000.0 / pps;
+        const int64_t half_ns   = static_cast<int64_t>(surf_w * 0.5 * ns_per_px);
+        const int64_t lo        = center - half_ns;
+        const int64_t hi        = center + half_ns;
+        const float   band_h    = static_cast<float>(surf_h);
+
+        // DISPLAY cell width is fixed (~剪映), DECOUPLED from the decode ladder
+        // (`rung`). The ladder only controls how many DISTINCT thumbnails get
+        // decoded; here we tile fixed-width cells so a portrait clip shows a few
+        // wide frames instead of a dense ribbon, and the width no longer jumps
+        // with the ladder's power-of-two rung buckets. Adjacent cells may resolve
+        // to the same cached thumbnail (coarser rung) — fine, they just repeat.
+        constexpr float kDisplayCellPx = 120.0f;
+        const int64_t   cell_ns = static_cast<int64_t>(kDisplayCellPx * ns_per_px);
+        if (cell_ns <= 0) return;
+        const float     cell_px = kDisplayCellPx;
+
+        // Anchor cells to fixed TIMELINE-time slots (multiples of cell_ns) and draw
+        // at playhead-relative x — so as the playhead moves each cell slides 1:1
+        // while its (time-locked) image stays put (CapCut). pps is constant within
+        // a scroll, so the slot grid is stable until a zoom.
+        int64_t t0 = (lo / cell_ns) * cell_ns;
+        if (lo < 0 && lo % cell_ns != 0) t0 -= cell_ns;  // floor toward -inf
+        if (t0 < 0) t0 = 0;                               // no thumbnails before t=0
+
+        int guard = 0;
+        for (int64_t tk = t0; tk < hi && guard++ < 8192; tk += cell_ns) {
+            CachedFrame f;
+            int64_t clip_lo = INT64_MIN, clip_hi = INT64_MAX;
+            // Sample the cell's mid-time so we stay inside its slot.
+            if (!pt.pump->filmstrip_sample(ClockTime{tk + cell_ns / 2}, f,
+                                           &clip_lo, &clip_hi) ||
+                !f.texture || f.height <= 0 || f.width <= 0) {
+                continue;  // gap / unfilled → neutral background shows through
+            }
+            // Clamp the cell's timeline span to the covering clip so the last cell
+            // never overhangs the clip's right (or first cell its left) edge — a
+            // fixed-width cell straddling the boundary would otherwise paint a
+            // thumbnail past the clip ("右边多出一部分").
+            int64_t seg_lo = tk;
+            int64_t seg_hi = tk + cell_ns;
+            if (seg_lo < clip_lo) seg_lo = clip_lo;
+            if (seg_hi > clip_hi) seg_hi = clip_hi;
+            if (seg_hi <= seg_lo) continue;
+
+            const float x0 = static_cast<float>((seg_lo - lo) / ns_per_px);
+            const float x1 = static_cast<float>((seg_hi - lo) / ns_per_px);
+            FilmstripQuad q;
+            q.texture = f.texture;
+            q.lease   = f.texture_lease;
+            q.dst_x   = x0;
+            q.dst_y   = 0.0f;
+            q.dst_w   = x1 - x0;
+            q.dst_h   = band_h;
+            // Centre-crop the frame to fill the FULL (unclamped) cell, then keep the
+            // sub-range that survived the edge clamp — so a clamped edge cell shows
+            // the correct slice of the frame instead of re-stretching it.
+            const float src_aspect  = static_cast<float>(f.width) /
+                                      static_cast<float>(f.height);
+            const float cell_aspect = cell_px / band_h;
+            float cu0 = 0.0f, cu1 = 1.0f, cv0 = 0.0f, cv1 = 1.0f;
+            if (src_aspect > cell_aspect) {           // source wider → crop sides
+                const float m = (1.0f - cell_aspect / src_aspect) * 0.5f;
+                cu0 = m;  cu1 = 1.0f - m;
+            } else {                                  // source taller → crop top/bottom
+                const float m = (1.0f - src_aspect / cell_aspect) * 0.5f;
+                cv0 = m;  cv1 = 1.0f - m;
+            }
+            // Map the surviving [seg_lo,seg_hi] fraction of the full cell into the
+            // horizontal crop window so the image stays time-locked.
+            const float fx0 = static_cast<float>(seg_lo - tk) / cell_ns;
+            const float fx1 = static_cast<float>(seg_hi - tk) / cell_ns;
+            q.u0 = cu0 + (cu1 - cu0) * fx0;
+            q.u1 = cu0 + (cu1 - cu0) * fx1;
+            q.v0 = cv0;
+            q.v1 = cv1;
+            out.push_back(std::move(q));
+        }
+    }
     // Latest playhead reported by set_playhead, in timeline-ns. Tracked here
     // (and not just forwarded to the pumps) so pause() can snap the Scrub
     // Window center onto the live playhead — otherwise a play 0s → 60s →
@@ -1025,6 +1194,8 @@ struct Compositor::Impl {
                                     scrub_coarse_interval_ns);
         pt.pump->set_scrub_center(ClockTime{scrub_center_tl_ns});
         pt.pump->set_scrub_fill_active(scrub_fill_active);
+        pt.pump->set_filmstrip_view(ClockTime{film_view_lo_ns},
+                                    ClockTime{film_view_hi_ns}, film_rung_ns);
         return ok();
     }
 
@@ -1728,6 +1899,9 @@ Result<void> Compositor::open() {
 }
 
 void Compositor::close() {
+    // Stop the Filmstrip renderer first (its own thread + EGL window surface),
+    // before the shared context / tracks it samples from are torn down.
+    impl_->filmstrip_renderer.stop();
     for (auto& t : impl_->tracks) {
         if (t.pump)  t.pump->stop();   // joins the decode thread, closes the VideoTrack
         if (t.track) t.track->close();
@@ -2008,7 +2182,15 @@ Result<void> Compositor::start_pumps() {
                                     impl_->scrub_coarse_interval_ns);
         pt.pump->set_scrub_center(ClockTime{impl_->scrub_center_tl_ns});
         pt.pump->set_scrub_fill_active(impl_->scrub_fill_active);
+        pt.pump->set_filmstrip_view(ClockTime{impl_->film_view_lo_ns},
+                                    ClockTime{impl_->film_view_hi_ns},
+                                    impl_->film_rung_ns);
     }
+    // Bring up the Filmstrip renderer now that EGL handles are known; (re)apply
+    // any window the host set before start_pumps (ADR-0044).
+    impl_->ensure_filmstrip_renderer();
+    if (impl_->filmstrip_window)
+        impl_->filmstrip_renderer.set_surface(impl_->filmstrip_window);
     AVF_INFO(TAG, "[%s] pumps started: %zu", impl_->name.c_str(),
              impl_->tracks.size());
     return ok();
@@ -2213,6 +2395,10 @@ void Compositor::seek(ClockTime t, bool interactive) {
     // Move the Scrub Window center alongside the playhead (ADR-0015): the
     // fill priority and eviction direction follow the user's gesture.
     impl_->scrub_center_tl_ns = tn;
+    // The playhead moves to the sought time too — keep the tracked value fresh so
+    // the Filmstrip render window (centred on the live playhead) follows the
+    // finger during an interactive scrub, not just during playback.
+    impl_->playhead_tl_ns = tn;
     for (auto& pt : impl_->tracks) {
         if (!pt.pump) continue;
         pt.pump->set_playhead(t);
@@ -2227,6 +2413,10 @@ void Compositor::seek(ClockTime t, bool interactive) {
         // "scrub back → black → image" flash.
         if (!interactive) pt.has_last = false;
     }
+    // Re-tile the filmstrip at the new centre so thumbnails scroll 1:1 with the
+    // finger (the render window is derived from the live playhead, not the
+    // debounced fill view). Cheap: cache lookups + a handful of textured quads.
+    impl_->invalidate_filmstrip_for_playhead();
 }
 
 // --- Scrub Window setters (ADR-0015): cache + fan out to every pump --------
@@ -2265,6 +2455,62 @@ void Compositor::set_scrub_fill_active(bool active) noexcept {
     }
 }
 
+namespace {
+// ADR-0044 Thumbnail Ladder: pick the coarsest rung (fewest thumbnails) whose
+// source-time interval still avoids visible per-cell repeats at this zoom, i.e.
+// interval ≤ seconds-per-cell (cell ≈ 64px). Rungs are fixed so stretching only
+// selects a rung; cached thumbnails are reused and only new gaps are filled.
+// (A candidate to migrate into a host-testable core/filmstrip_policy later.)
+int64_t filmstrip_rung_ns(double px_per_sec) noexcept {
+    if (px_per_sec <= 0.0) return 1'000'000'000LL;
+    // Wider cells → fewer thumbnails (剪映-like): each covers more time, so a
+    // portrait clip no longer spawns a dense ribbon of narrow frames (fewer
+    // decodes, faster coverage, less GPU). ~120px reads as roughly square on the
+    // ~150px-tall video band and centre-crops the frame to fill.
+    constexpr double kCellPx      = 120.0;
+    const double     sec_per_cell = kCellPx / px_per_sec;
+    static const int64_t kRungsNs[] = {4'000'000'000LL, 2'000'000'000LL,
+                                       1'000'000'000LL, 500'000'000LL,
+                                       250'000'000LL};
+    for (int64_t r : kRungsNs) {
+        if (static_cast<double>(r) <= sec_per_cell * 1e9) return r;
+    }
+    return kRungsNs[sizeof(kRungsNs) / sizeof(kRungsNs[0]) - 1];  // finest
+}
+}  // namespace
+
+void Compositor::set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
+                                    double px_per_sec) noexcept {
+    const int64_t lo  = visible_lo.is_valid() ? visible_lo.nanoseconds() : 0;
+    const int64_t hi  = visible_hi.is_valid() ? visible_hi.nanoseconds() : 0;
+    const int64_t rung = filmstrip_rung_ns(px_per_sec);
+    {
+        std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
+        impl_->film_view_lo_ns  = lo;
+        impl_->film_view_hi_ns  = hi;
+        impl_->film_px_per_sec  = px_per_sec;
+        impl_->film_rung_ns     = rung;
+    }
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_filmstrip_view(ClockTime{lo}, ClockTime{hi}, rung);
+    }
+    // Drive the Filmstrip renderer (ADR-0044): a valid range enables the
+    // low-cadence redraw (so thumbnails appear as the sweep fills them) and a
+    // repaint now; an empty range parks it.
+    const bool have_view = hi > lo;
+    impl_->filmstrip_renderer.set_continuous(have_view);
+    if (have_view) impl_->filmstrip_renderer.invalidate();
+}
+
+void Compositor::set_filmstrip_surface(void* window) noexcept {
+    impl_->filmstrip_window = window;
+    // Start the renderer if EGL is ready (host may set the surface before
+    // start_pumps; start_pumps re-applies the stashed window too). Attach/detach
+    // is idempotent and thread-safe inside the renderer.
+    impl_->ensure_filmstrip_renderer();
+    impl_->filmstrip_renderer.set_surface(window);
+}
+
 bool Compositor::wait_pumps_ready(int timeout_ms) {
     bool all = true;
     const auto deadline = std::chrono::steady_clock::now() +
@@ -2283,8 +2529,23 @@ bool Compositor::wait_pumps_ready(int timeout_ms) {
 }
 
 void Compositor::set_playhead(ClockTime t) {
-    if (t.is_valid()) impl_->playhead_tl_ns = t.nanoseconds();
+    if (t.is_valid()) {
+        impl_->playhead_tl_ns = t.nanoseconds();
+        // Playback: the presented tick IS the on-screen playhead, so the filmstrip
+        // scrolls with it. (Scrub uses set_filmstrip_center with the raw target.)
+        std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
+        impl_->film_center_ns = t.nanoseconds();
+    }
     for (auto& pt : impl_->tracks) if (pt.pump) pt.pump->set_playhead(t);
+    impl_->invalidate_filmstrip_for_playhead();
+}
+
+void Compositor::set_filmstrip_center(int64_t timeline_ns) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
+        impl_->film_center_ns = timeline_ns;
+    }
+    impl_->invalidate_filmstrip_for_playhead();
 }
 
 Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,

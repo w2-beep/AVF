@@ -305,6 +305,28 @@ public:
     // pause; can be flipped manually for tests.
     void set_scrub_fill_active(bool active) noexcept;
 
+    // ADR-0044: report the currently VISIBLE timeline range + zoom (px/sec) so
+    // each track fills its Filmstrip Cache at the matching Thumbnail Ladder rung
+    // (derived here from px/sec). Owned + fanned out like the Scrub Window state.
+    // A zero range (hi<=lo) disables Filmstrip fill.
+    void set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
+                            double px_per_sec) noexcept;
+
+    // ADR-0044: the timeline-ns the Filmstrip Surface centre maps to (the render
+    // origin). Must equal the host's on-screen playhead so the strip pixel-locks
+    // to the ruler; during a scrub the worker passes the RAW (un-snapped) seek
+    // target here, avoiding the frame-grid hop that the decoded seek would impose.
+    // Cheap: updates the render centre + repaints. (Playback feeds it via
+    // set_playhead.)
+    void set_filmstrip_center(int64_t timeline_ns) noexcept;
+
+    // ADR-0044: attach / swap / detach the host's Filmstrip Surface (an
+    // ANativeWindow*, nullptr detaches). The engine's FilmstripRenderer owns a
+    // second output window in the shared-EGL group and presents tiled Filmstrip
+    // Cache thumbnails there. Stashed until EGL handles are known (start_pumps
+    // re-applies it). Thread-safe; the render thread services the change.
+    void set_filmstrip_surface(void* window) noexcept;
+
     [[nodiscard]] ClockTime duration() const noexcept;
 
 private:

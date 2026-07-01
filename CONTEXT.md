@@ -498,6 +498,27 @@ window are dropped first). It moves with the user's seek/playhead; its span and
 interval are budget knobs (e.g. tighter span + denser interval when the timeline
 is zoomed in). _Avoid_: fill range, ROI, viewport (overloaded with rendering).
 
+**Filmstrip Cache**:
+The GPU thumbnail-texture store behind a clip's timeline Filmstrip: whole-clip
+coverage at a Thumbnail Ladder rung, denser than the Scrub Cache's sparse layer
+and kept resident for the visible time range rather than centred on the playhead.
+Shares its downscale + upload + texture-LRU machinery with the Scrub Cache (the
+Texture Cache Core) but carries its own fill/eviction policy. _Avoid_: Scrub Cache
+(different policy), thumbnail cache on the host side (that is a CPU-bitmap fallback).
+
+**Texture Cache Core**:
+The policy-free GPU machinery both the Scrub Cache and the Filmstrip Cache are
+built on: FBO downscale on a shared-EGL upload thread (no GPU→CPU readback),
+`TextureLease`-tracked lifetimes, and byte-budget LRU eviction. The caller
+supplies the fill and eviction policy; the core owns only the pixels and the GL.
+
+**Filmstrip Surface**:
+The second Android window (besides the Preview Surface) the engine presents a
+Timeline's Filmstrip layer into. The host owns the window and hands the engine
+the visible time range, zoom, and per-clip destination rects; the engine tiles
+Filmstrip Cache textures into it. GL stays a single owner in native, mirroring the
+Preview Surface's rebind model. _Avoid_: thumbnail view (host draws no GL here).
+
 **Composition Rate**:
 The timeline's own fixed output frame rate (project fps), independent of any
 source's frame rate. Preview produces exactly one composite per composition tick
