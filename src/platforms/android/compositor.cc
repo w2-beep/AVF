@@ -938,12 +938,14 @@ struct Compositor::Impl {
     // tracks the finger 1:1 while fill stays coarse.
     std::mutex film_view_mu_;
     double     film_px_per_sec = 0.0;   // host timeline zoom (px per second)
-    // Timeline-ns the Filmstrip Surface centre maps to. This is the RENDER centre
-    // and must equal the host's on-screen playhead exactly so the strip pixel-locks
-    // to the ruler: during a scrub it is the RAW (un-snapped) seek target — NOT the
-    // grid-snapped seek the compositor decodes at, which would hop in frame steps
-    // while the ruler glides (visible left/right jitter). During playback it tracks
-    // the presented tick. Fed by set_filmstrip_center (scrub) + set_playhead (play).
+    // Timeline-ns the Filmstrip Surface CENTRE maps to — a low-frequency ANCHOR,
+    // NOT the live playhead. The strip is rendered once per anchor spanning a band
+    // WIDER than the viewport (the host makes the Surface ~3× the visible width);
+    // the host then scrolls it under the ruler with a Compose translation keyed on
+    // the LIVE playhead, so thumbnails + ruler share one position source and one
+    // window frame (no cross-path drift/jitter — AVF-Demo ADR-0007). The host
+    // re-anchors (set_filmstrip_center) only when the playhead nears the edge of the
+    // rendered span or the zoom changes; set_playhead/seek no longer touch this.
     int64_t    film_center_ns  = 0;
     bool       film_builder_set = false;
 
@@ -971,12 +973,14 @@ struct Compositor::Impl {
     void build_filmstrip_quads(int surf_w, int surf_h,
                                std::vector<FilmstripQuad>& out) {
         if (tracks.empty() || surf_w <= 0 || surf_h <= 0) return;
-        // Derive the visible window from the LIVE playhead + zoom, fixed-center:
-        // the surface centre (surf_w/2) always maps to the playhead, exactly like
-        // the host Canvas (usToX = centreX + (t-playhead)*pxPerUs). Reading the
-        // live playhead here (updated every seek tick) is what makes the tiling
-        // follow the finger 1:1 during a scrub — the debounced film_view_lo/hi is
-        // only for the (coarse) fill sweep.
+        // Tile centred on the low-frequency ANCHOR (film_center_ns), NOT the live
+        // playhead: the surface centre (surf_w/2) maps to the anchor. The surface is
+        // FILM_SPAN× wider than the viewport, and the HOST scrolls it under the ruler
+        // with a Compose translation keyed on the live playhead — so the strip stays
+        // frame-locked to the ruler without this thread re-tiling per seek tick
+        // (that per-tick move was the old jitter). Re-tiling happens only on re-anchor
+        // (set_filmstrip_center, when the playhead nears the pre-rendered edge) or a
+        // zoom/fill change (set_filmstrip_view). See AVF-Demo ADR-0007.
         double  pps;
         int64_t center;
         {
@@ -1014,14 +1018,29 @@ struct Compositor::Impl {
         if (t0 < 0) t0 = 0;                               // no thumbnails before t=0
 
         int guard = 0;
+        auto sample_at = [&](int64_t t, CachedFrame& f,
+                             int64_t& clip_lo, int64_t& clip_hi) -> bool {
+            clip_lo = INT64_MIN;
+            clip_hi = INT64_MAX;
+            return pt.pump->filmstrip_sample(ClockTime{t}, f, &clip_lo, &clip_hi) &&
+                   f.texture && f.height > 0 && f.width > 0;
+        };
         for (int64_t tk = t0; tk < hi && guard++ < 8192; tk += cell_ns) {
             CachedFrame f;
             int64_t clip_lo = INT64_MIN, clip_hi = INT64_MAX;
-            // Sample the cell's mid-time so we stay inside its slot.
-            if (!pt.pump->filmstrip_sample(ClockTime{tk + cell_ns / 2}, f,
-                                           &clip_lo, &clip_hi) ||
-                !f.texture || f.height <= 0 || f.width <= 0) {
-                continue;  // gap / unfilled → neutral background shows through
+            // Sample the cell's mid-time first (stays inside the slot for
+            // interior cells). But a FIXED-width cell straddling a clip edge can
+            // have its midpoint fall PAST that edge when the clip covers only
+            // part of the cell — filmstrip_sample then misses and the in-clip
+            // slice would be dropped, leaving a gap at the clip's head/tail
+            // ("尾部缺一节"). Retry at the cell's LEADING edge (catches a clip
+            // ENDING inside this cell), then its TRAILING edge (catches a clip
+            // STARTING inside it); the clip_lo/clip_hi clamp below still paints
+            // only the surviving in-clip strip.
+            if (!sample_at(tk + cell_ns / 2, f, clip_lo, clip_hi) &&
+                !sample_at(tk, f, clip_lo, clip_hi) &&
+                !sample_at(tk + cell_ns - 1, f, clip_lo, clip_hi)) {
+                continue;  // genuine gap / unfilled → neutral background shows through
             }
             // Clamp the cell's timeline span to the covering clip so the last cell
             // never overhangs the clip's right (or first cell its left) edge — a
@@ -2413,10 +2432,11 @@ void Compositor::seek(ClockTime t, bool interactive) {
         // "scrub back → black → image" flash.
         if (!interactive) pt.has_last = false;
     }
-    // Re-tile the filmstrip at the new centre so thumbnails scroll 1:1 with the
-    // finger (the render window is derived from the live playhead, not the
-    // debounced fill view). Cheap: cache lookups + a handful of textured quads.
-    impl_->invalidate_filmstrip_for_playhead();
+    // Do NOT re-tile the filmstrip per seek tick. The strip's on-screen scroll is
+    // a HOST Compose translation keyed on the live playhead (AVF-Demo ADR-0007), so
+    // it tracks the finger 1:1 in the SAME window frame as the ruler — no drift. The
+    // engine only re-tiles on a low-frequency re-anchor (set_filmstrip_center, when
+    // the playhead nears the edge of the pre-rendered span) or a view/fill change.
 }
 
 // --- Scrub Window setters (ADR-0015): cache + fan out to every pump --------
@@ -2529,15 +2549,15 @@ bool Compositor::wait_pumps_ready(int timeout_ms) {
 }
 
 void Compositor::set_playhead(ClockTime t) {
-    if (t.is_valid()) {
-        impl_->playhead_tl_ns = t.nanoseconds();
-        // Playback: the presented tick IS the on-screen playhead, so the filmstrip
-        // scrolls with it. (Scrub uses set_filmstrip_center with the raw target.)
-        std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
-        impl_->film_center_ns = t.nanoseconds();
-    }
+    if (t.is_valid()) impl_->playhead_tl_ns = t.nanoseconds();
     for (auto& pt : impl_->tracks) if (pt.pump) pt.pump->set_playhead(t);
-    impl_->invalidate_filmstrip_for_playhead();
+    // Deliberately do NOT move the Filmstrip anchor or re-tile here. The strip's
+    // on-screen scroll is driven by the HOST (a Compose translation keyed on the
+    // live playhead, AVF-Demo ADR-0007), so the thumbnails and the ruler share ONE
+    // position source and one frame and cannot drift/jitter. The engine only
+    // re-tiles on a re-anchor (set_filmstrip_center) or a view/fill change
+    // (set_filmstrip_view) — both low-frequency. Moving film_center_ns per tick
+    // here is exactly what made the strip jitter against the ruler during playback.
 }
 
 void Compositor::set_filmstrip_center(int64_t timeline_ns) noexcept {

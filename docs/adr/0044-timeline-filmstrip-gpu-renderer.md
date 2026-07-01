@@ -138,12 +138,24 @@ Tuning knobs, not load-bearing decisions — expected to be adjusted by measurem
   second GL window + Compose surface + lifecycle before any tiling.
 - **Phase 2b (next)**: tiling — per-clip rects from the host drive
   FilmstripCache lookups + textured quads.
-- **Host Z-order / touch decoupling**: the host embeds the Filmstrip Surface as a
-  `SurfaceView` with `setZOrderOnTop(true)` so it composites *above* the Compose
-  timeline Canvas (engine pixels visible over the clip band), while the gesture
-  Canvas — added *after* it in the Box and the only interactive node — keeps all
-  pointer input (the SurfaceView is non-clickable/non-focusable). This gives the
-  dual-layer split (AVF-Demo ADR-0007) without reworking the Canvas hit-testing.
+- **Host surface type — Embedded, NOT a z-ordered SurfaceView**: the host embeds
+  the Filmstrip Surface as an `AndroidEmbeddedExternalSurface` (TextureView-level,
+  IN-APP composited), per AVF-Demo ADR-0007 §1 — **not** a `SurfaceView` with
+  `setZOrderOnTop(true)`. Rationale (learned in bring-up): a SurfaceView is an
+  independent SurfaceFlinger layer with its own buffer stream, so the engine's
+  thumbnails and the Compose overlay (ruler / selection / playhead) are paired per
+  frame by the system on differing, wobbling latencies and visibly **jitter**
+  against each other during scrub/playback. An Embedded surface composites into the
+  SAME window buffer as the Compose overlay, so their relative position is welded
+  and presents atomically (the TextureView's ~1-frame lag is a stable offset, not
+  jitter). Engine `eglCreateWindowSurface` works identically on either surface, so
+  this is a host-only choice. Draw order / touch: the Embedded surface sits BEFORE
+  the gesture Canvas in the Box, so it draws underneath (selection border + playhead
+  line stay on top) and the Canvas — last, on top — keeps all pointer input.
+  (Bring-up Phase 2a used a bare SurfaceView to de-risk the second GL window fast;
+  Phase 2b tiling landed on it, but it was then switched to Embedded to kill the
+  cross-layer jitter — the deviation from ADR-0007 that the SurfaceView note above
+  had introduced.)
 
 ## Considered options
 
