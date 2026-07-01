@@ -247,3 +247,48 @@ TEST(ReconcilePlanReparamOrDelete, EmptyToEmptyOk) {
     auto p = compute_reconcile_plan({}, {});
     EXPECT_TRUE(reconcile_plan_is_reparam_or_delete(p));
 }
+
+// --- reconcile_lane_reconciles_in_place (the whole-lane gate, ADR-0041) ------
+// The named union used by both the editor and Compositor reconcile gates:
+// additive OR reparam/delete is in-place; a lane that both opens and closes is
+// out. Kept identical to `keeps_all_current || is_reparam_or_delete` so the two
+// call sites can never drift.
+
+TEST(ReconcileLaneInPlace, AdditiveSplitIsInPlace) {
+    // Split appends a new clip; every current source is kept.
+    auto p = compute_reconcile_plan(
+        {cid("a", "u1")}, {cid("a", "u1"), cid("b", "u1")});
+    EXPECT_TRUE(reconcile_lane_reconciles_in_place(p, 1));
+}
+
+TEST(ReconcileLaneInPlace, TrimReparamIsInPlace) {
+    auto p = compute_reconcile_plan({cid("a", "u1")}, {cid("a", "u1")});
+    EXPECT_TRUE(reconcile_lane_reconciles_in_place(p, 1));
+}
+
+TEST(ReconcileLaneInPlace, DeleteIsInPlace) {
+    auto p = compute_reconcile_plan(
+        {cid("a", "u1"), cid("b", "u2")}, {cid("a", "u1")});
+    EXPECT_TRUE(reconcile_lane_reconciles_in_place(p, 2));
+}
+
+TEST(ReconcileLaneInPlace, SourceReplaceForcesRebuild) {
+    // Closes u1 AND opens u2 on the same id → neither gate holds.
+    auto p = compute_reconcile_plan({cid("a", "u1")}, {cid("a", "u2")});
+    EXPECT_FALSE(reconcile_lane_reconciles_in_place(p, 1));
+}
+
+TEST(ReconcileLaneInPlace, DeletePlusAddForcesRebuild) {
+    // Drop b (close), add c (open) in one commit → both directions → rebuild.
+    auto p = compute_reconcile_plan(
+        {cid("a", "u1"), cid("b", "u2")}, {cid("a", "u1"), cid("c", "u3")});
+    EXPECT_FALSE(reconcile_lane_reconciles_in_place(p, 2));
+}
+
+TEST(ReconcileLaneInPlace, MatchesUnionOfTheTwoGates) {
+    auto p = compute_reconcile_plan(
+        {cid("a", "u1"), cid("b", "u2")}, {cid("a", "u1"), cid("c", "u3")});
+    EXPECT_EQ(reconcile_lane_reconciles_in_place(p, 2),
+              reconcile_plan_keeps_all_current(p, 2) ||
+                  reconcile_plan_is_reparam_or_delete(p));
+}

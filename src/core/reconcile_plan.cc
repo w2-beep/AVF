@@ -79,4 +79,10 @@ bool reconcile_plan_is_reparam_or_delete(const ReconcilePlan& plan) noexcept {
     return true;  // closes (deletions) allowed
 }
 
+bool reconcile_lane_reconciles_in_place(const ReconcilePlan& plan,
+                                        std::size_t current_size) noexcept {
+    return reconcile_plan_keeps_all_current(plan, current_size) ||
+           reconcile_plan_is_reparam_or_delete(plan);
+}
+
 }  // namespace avf

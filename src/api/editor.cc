@@ -23,6 +23,7 @@
 #include "avf/core/placed_clip_map.h"
 #include "avf/core/reconcile_plan.h"
 #include "avf/core/reverse_trim_mirror.h"
+#include "avf/core/ring_write_session.h"
 #include "avf/core/text_layout.h"
 #include "avf/core/text_shape.h"
 #include "avf/core/timeline_validate.h"
@@ -372,7 +373,14 @@ struct Editor::Impl {
                                   const std::vector<android::TrackClip>& desired);
     // The clip set currently LIVE in tl_comp/tl_mixer (what reconcile() diffs the
     // desired set against). Set on every successful prepare()/reconcile().
+    // Touched only by host-thread edit methods (never the timeline worker), but a
+    // live-drag mutator (set_clip_transform / set_clip_text_style) can race a
+    // commit's reconcile() if the host runs gestures and commits on different
+    // threads. `live_clips_mu_` guards the concurrent touch points (the drag
+    // mutation loops + reconcile's read-in / assign) — NOT held across
+    // stop/start_workers, so it never nests with tl_mu.
     std::vector<android::TrackClip> live_clips_;
+    std::mutex                      live_clips_mu_;
 
     // Current audio master playback position in source-ns, or -1 if the audio
     // device has not produced a timestamp anchor yet. Lock-free / any thread.
@@ -1093,37 +1101,35 @@ void Editor::Impl::audio_loop() {
         return s16.size() * sizeof(int16_t);
     };
 
-    // Bytes of the current `blk` already written to the ring. Persists across a
+    // Resume bookkeeping for the current `blk`'s ring write. Persists across a
     // pause/seek interruption so the RE-attempt resumes from the unwritten tail
-    // instead of re-sending the whole block. Re-sending duplicated the already-
-    // written prefix in the byte ring — both an audible repeated fragment AND a
-    // half-frame byte shift that desynced L/R for the rest of the stream — heard
-    // as an intermittent "呲" pop right after resume. Reset to 0 whenever a fresh
-    // block replaces `blk` (see the get_block_at + advance_next sites below).
-    size_t blk_written = 0;
+    // instead of re-sending the whole block (a duplicated prefix was the "呲" pop
+    // + L/R desync right after resume). Pure/host-tested (core RingWriteCursor).
+    RingWriteCursor blk_cursor;
 
     // Convert one canonical block to S16 and write it to the ring, blocking on a
-    // full ring. Resumes from blk_written so a pause/seek-interrupted block is
+    // full ring. Resumes from blk_cursor so a pause/seek-interrupted block is
     // completed (not duplicated) on the next attempt. Returns false if
-    // pause/seek/stop interrupted the write (blk_written keeps the progress).
+    // pause/seek/stop interrupted the write (blk_cursor keeps the progress).
     auto write_block = [&](android::AudioBlock& b) -> bool {
         const size_t total = to_s16(b);
-        if (total == 0) { blk_written = 0; return true; }
-        if (blk_written > total) blk_written = 0;  // guard: block changed unexpectedly
+        if (total == 0) { blk_cursor.reset(); return true; }
+        blk_cursor.begin(total);  // applies the shrink guard
         const auto* base = reinterpret_cast<const uint8_t*>(s16.data());
-        while (blk_written < total) {
+        while (!blk_cursor.done(total)) {
             {
                 std::lock_guard<std::mutex> lk(audio_mu);
                 if (audio_stop || !audio_running || audio_dirty) return false;
             }
-            const size_t n = sink->write_external(base + blk_written, total - blk_written);
+            const size_t n = sink->write_external(base + blk_cursor.written(),
+                                                  total - blk_cursor.written());
             if (n == 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            blk_written += n;
+            blk_cursor.advance(n);
         }
-        blk_written = 0;  // whole block flushed; the next block starts fresh
+        blk_cursor.reset();  // whole block flushed; the next block starts fresh
         return true;
     };
 
@@ -1175,7 +1181,7 @@ void Editor::Impl::audio_loop() {
             }
             primed      = true;
             pending     = true;  // the freshly-seeked block still needs writing
-            blk_written = 0;     // fresh block + flushed ring: write from the start
+            blk_cursor.reset();  // fresh block + flushed ring: write from the start
         }
 
         if (prime) {
@@ -1230,7 +1236,7 @@ void Editor::Impl::audio_loop() {
                 if (!audio_running || audio_dirty) break;
             }
             // Re-attempt the last (pause-interrupted) block first. write_block
-            // resumes from blk_written, so any bytes already in the ring are NOT
+            // resumes from blk_cursor, so any bytes already in the ring are NOT
             // re-sent — a clean continuation, never a duplicate.
             if (pending) {
                 if (!write_block(blk)) break;  // interrupted again → stay pending
@@ -1514,10 +1520,21 @@ Result<void> Editor::Impl::build_timeline_inputs(
         std::vector<TimelineClipSpec> specs;
         specs.reserve(out_clips.size());
         for (const auto& tc : out_clips) {
-            specs.push_back({tc.track_id, tc.source_in, tc.source_out, tc.speed,
-                             tc.timeline_start, tc.still_duration});
+            TimelineClipSpec s{tc.track_id,      tc.source_in, tc.source_out,
+                               tc.speed,         tc.timeline_start,
+                               tc.still_duration};
+            // No decodable source: Text (ADR-0036) or Image (ADR-0040). A Freeze
+            // re-decodes a real source, so it is NOT injected.
+            s.injected_still =
+                !tc.text.content.empty() || !tc.image.uri.empty();
+            specs.push_back(std::move(s));
         }
         if (auto v = validate_timeline_clips(specs); !v.ok) {
+            return fail(ErrorCode::InvalidArgument, v.error.c_str());
+        }
+        // Text/Image clips (no source) must carry a positive still_duration, or
+        // the VideoTrack would deref a decoder it never opened (ADR-0036/0040).
+        if (auto v = validate_still_clip_invariants(specs); !v.ok) {
             return fail(ErrorCode::InvalidArgument, v.error.c_str());
         }
         // Transitions (ADR-0029): adjacency / abut / fits-each-half / no
@@ -1584,14 +1601,10 @@ void Editor::Impl::setup_compositor(
 
 Result<void> Editor::Impl::start_workers(
     std::vector<android::TrackClip> track_clips) {
-    // [txt timing] split the synchronous cost: Mixer::open (audio avformat) vs
-    // the blocking wait for tl_comp->open() (every VIDEO track's avformat +
-    // codec + first decode) — that wait is the bulk of a text-track add.
-    using clk = std::chrono::steady_clock;
-    auto ms = [](clk::duration d) {
-        return std::chrono::duration<double, std::milli>(d).count();
-    };
-    const auto tw0 = clk::now();
+    // The synchronous cost here is Mixer::open (audio avformat) plus the blocking
+    // wait on tl_comp->open() (every VIDEO track's avformat + codec + first
+    // decode); the latter dominates a warm rebuild, which is why the additive
+    // reconcile (ADR-0041) avoids reopening kept tracks.
     // Reuse a kept Mixer across an in-place reconcile (its audio decoders stay
     // open — Mixer::reconcile already re-parameterised it). Otherwise build one.
     if (!tl_mixer) {
@@ -1599,7 +1612,6 @@ Result<void> Editor::Impl::start_workers(
         tl_mixer->set_clips(std::move(track_clips));
         if (auto rc = tl_mixer->open(); !rc) return rc;
     }
-    const auto tw1 = clk::now();
 
     {
         std::lock_guard<std::mutex> lk(audio_mu);
@@ -1632,9 +1644,6 @@ Result<void> Editor::Impl::start_workers(
     tl_open_cv.wait(lk, [&] { return tl_open_done; });
     const bool ok_open = tl_open_ok;
     lk.unlock();
-    const auto tw2 = clk::now();
-    AVF_INFO(TAG, "[txt] start_workers: mixer_open=%.1fms comp_open(all video "
-                  "tracks decode)=%.1fms", ms(tw1 - tw0), ms(tw2 - tw1));
     if (!ok_open) return fail(ErrorCode::IoFailed, "timeline source open failed");
     return ok();
 }
@@ -1642,21 +1651,8 @@ Result<void> Editor::Impl::start_workers(
 Result<void> Editor::Impl::start_timeline(
     std::vector<android::TrackClip> track_clips,
     std::vector<std::string>        z_order) {
-    // [txt timing] Warm-rebuild phases (a track add forces this whole path; the
-    // text track itself is free, but the rebuild re-opens every OTHER track).
-    using clk = std::chrono::steady_clock;
-    auto ms = [](clk::duration d) {
-        return std::chrono::duration<double, std::milli>(d).count();
-    };
-    const auto t0 = clk::now();
     setup_compositor(track_clips, z_order);
-    const auto t1 = clk::now();
-    auto rc = start_workers(std::move(track_clips));
-    const auto t2 = clk::now();
-    AVF_INFO(TAG, "[txt] start_timeline: setup_compositor=%.1fms "
-                  "start_workers=%.1fms total=%.1fms",
-             ms(t1 - t0), ms(t2 - t1), ms(t2 - t0));
-    return rc;
+    return start_workers(std::move(track_clips));
 }
 
 void Editor::Impl::stop_workers_keep_compositor() {
@@ -1681,6 +1677,14 @@ void Editor::Impl::stop_workers_keep_compositor() {
             std::lock_guard<std::mutex> lk(tl_mu);
             tl_stop    = true;
             tl_playing = false;
+            // Drop any un-drained live-drag writes (Layout transform / text
+            // style). The imminent reconcile re-parameterises live_clips_ + the
+            // Compositor from the fresh project and already carries the latest
+            // synced style/dst; a stale PendingClip* left in the queue would
+            // otherwise drain on the NEXT worker start and clobber the
+            // reconciled state (or target a clip the edit just removed).
+            tl_pending_xf.clear();
+            tl_pending_text_style.clear();
         }
         tl_cv.notify_all();
         if (tl_thread.joinable()) tl_thread.join();
@@ -1703,7 +1707,7 @@ bool Editor::Impl::inplace_eligible(
     };
     auto cur = bucket(current);
     auto des = bucket(desired);
-    // ADR-0005: the track SET may now differ. An ADDED track (in `des`, not in
+    // ADR-0041: the track SET may now differ. An ADDED track (in `des`, not in
     // `cur`) is all-opens and a REMOVED track (in `cur`, not in `des`) is
     // all-closes — both are absorbed in place by Compositor/Mixer::reconcile
     // (build/start a new pump, or stop/drop an emptied one). Only a KEPT track
@@ -1722,8 +1726,7 @@ bool Editor::Impl::inplace_eligible(
         // clip may open — duplicate / split) and DELETE/reparam (open nothing,
         // a clip may close — trim / move / delete). An edit that both opens and
         // closes (source-replace, or delete+add at once) degrades to rebuild.
-        if (!reconcile_plan_keeps_all_current(plan, c.size()) &&
-            !reconcile_plan_is_reparam_or_delete(plan)) {
+        if (!reconcile_lane_reconciles_in_place(plan, c.size())) {
             return false;
         }
     }
@@ -2036,8 +2039,13 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
     // its open decoders (seamless), audio re-stages (re-anchored; seamless audio
     // is a later slice, ADR-0002 v1). Any failure degrades to the warm rebuild.
     bool did_inplace = false;
+    std::vector<android::TrackClip> live_snapshot;
+    {
+        std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
+        live_snapshot = impl_->live_clips_;  // stable read vs a concurrent drag
+    }
     if (impl_->tl_comp && impl_->tl_active && impl_->tl_comp->pumps_active() &&
-        Impl::inplace_eligible(impl_->live_clips_, track_clips)) {
+        Impl::inplace_eligible(live_snapshot, track_clips)) {
         // Quiesce the consumer + audio worker but KEEP the Compositor + its
         // decode pumps alive, then re-parameterise each pump in place. The keep
         // flag tells the timeline worker NOT to close tl_comp when it exits.
@@ -2089,7 +2097,10 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
         }
     }
     impl_->tl_uri      = impl_->clips.front().source_uri;
-    impl_->live_clips_ = track_clips;   // the new live set (both paths)
+    {
+        std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
+        impl_->live_clips_ = track_clips;   // the new live set (both paths)
+    }
 
     // Land paused on the clamped prior playhead (F1). Committed seek so it primes
     // the audio ring at the playhead, matching prepare()'s first-frame landing.
@@ -2119,13 +2130,16 @@ Result<void> Editor::set_clip_transform(const std::string& id, float scale,
     // Keep the live set (used by the rebuild/reconcile path) in sync so a later
     // structural edit doesn't snap the transform back to its pre-drag value.
     bool known = false;
-    for (auto& c : impl_->live_clips_) {
-        if (c.id != id) continue;
-        c.scale = scale; c.translate_x = translate_x;
-        c.translate_y = translate_y; c.rotation_deg = rotation_deg;
-        c.scale_curve = PropertyCurve{}; c.translate_x_curve = PropertyCurve{};
-        c.translate_y_curve = PropertyCurve{}; c.rotation_curve = PropertyCurve{};
-        known = true;
+    {
+        std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
+        for (auto& c : impl_->live_clips_) {
+            if (c.id != id) continue;
+            c.scale = scale; c.translate_x = translate_x;
+            c.translate_y = translate_y; c.rotation_deg = rotation_deg;
+            c.scale_curve = PropertyCurve{}; c.translate_x_curve = PropertyCurve{};
+            c.translate_y_curve = PropertyCurve{}; c.rotation_curve = PropertyCurve{};
+            known = true;
+        }
     }
     if (!known) {
         return fail(ErrorCode::NotFound, "set_clip_transform: no live clip id");
@@ -2139,6 +2153,19 @@ Result<void> Editor::set_clip_transform(const std::string& id, float scale,
     }
     impl_->tl_cv.notify_one();
     return ok();
+}
+
+void apply_text_style_fields(TextSpec& dst, const TextSpec& src) noexcept {
+    dst.fill_rgba      = src.fill_rgba;
+    dst.gradient       = src.gradient;
+    dst.outline        = src.outline;
+    dst.shadow         = src.shadow;
+    dst.background     = src.background;
+    dst.glow           = src.glow;
+    dst.align          = src.align;
+    dst.letter_spacing = src.letter_spacing;
+    dst.line_spacing   = src.line_spacing;
+    dst.wrap_width     = src.wrap_width;
 }
 
 Result<void> Editor::set_clip_text_style(const std::string& id,
@@ -2155,30 +2182,37 @@ Result<void> Editor::set_clip_text_style(const std::string& id,
     // structural edit doesn't snap the style/dst back to its pre-drag value. Copy
     // STYLE only; keep content / size / font.
     bool known = false;
-    for (auto& c : impl_->live_clips_) {
-        if (c.id != id) continue;
-        if (c.text.content.empty()) continue;  // only Text Clips carry style
-        c.text.fill_rgba      = style.fill_rgba;
-        c.text.gradient       = style.gradient;
-        c.text.outline        = style.outline;
-        c.text.shadow         = style.shadow;
-        c.text.background     = style.background;
-        c.text.glow           = style.glow;
-        c.text.align          = style.align;
-        c.text.letter_spacing = style.letter_spacing;
-        c.text.line_spacing   = style.line_spacing;
-        c.text.wrap_width     = style.wrap_width;
-        c.dst_x = dst_x; c.dst_y = dst_y; c.dst_w = dst_w; c.dst_h = dst_h;
-        known = true;
+    {
+        std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
+        for (auto& c : impl_->live_clips_) {
+            if (c.id != id) continue;
+            if (c.text.content.empty()) continue;  // only Text Clips carry style
+            apply_text_style_fields(c.text, style);  // STYLE only; keep content/size/font
+            c.dst_x = dst_x; c.dst_y = dst_y; c.dst_w = dst_w; c.dst_h = dst_h;
+            known = true;
+        }
     }
     if (!known) {
         return fail(ErrorCode::NotFound, "set_clip_text_style: no live text clip id");
     }
     // Enqueue for the worker to apply to the running Compositor + re-composite.
+    // Coalesce by id: a fast slider drag fires many times between composites, but
+    // each carries a FULL style snapshot (last wins), so collapse to one pending
+    // entry per clip instead of letting the queue — and redundant Text Pass
+    // re-rasters — grow unbounded during the drag.
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
-        impl_->tl_pending_text_style.push_back(
-            Impl::PendingClipTextStyle{id, style, dst_x, dst_y, dst_w, dst_h});
+        Impl::PendingClipTextStyle pend{id, style, dst_x, dst_y, dst_w, dst_h};
+        auto& q  = impl_->tl_pending_text_style;
+        auto  it = std::find_if(q.begin(), q.end(),
+                                [&id](const Impl::PendingClipTextStyle& p) {
+                                    return p.id == id;
+                                });
+        if (it != q.end()) {
+            *it = std::move(pend);  // supersede the un-drained entry for this clip
+        } else {
+            q.push_back(std::move(pend));
+        }
         impl_->tl_repaint_request = true;  // wake + redraw when paused
     }
     impl_->tl_cv.notify_one();

@@ -230,6 +230,14 @@ struct TextSpec {
     float wrap_width = 0.0f;
 };
 
+// Copy the STYLE fields of `src` onto `dst` — everything a live restyle changes
+// (fill / gradient / outline / shadow / background / glow / align / spacing /
+// wrap) but NOT the identity of the text (content / font_id / size). Shared by
+// the host restyle path (Editor::set_clip_text_style, which mirrors it into the
+// reconcile set) and the live hot path (Compositor::set_clip_text_style) so the
+// two can never drift to copying a different field set.
+void apply_text_style_fields(TextSpec& dst, const TextSpec& src) noexcept;
+
 // Image Clip source (CONTEXT "Image Clip"). The other kind of still clip whose
 // picture comes from outside the timeline's decoded media: a non-empty `uri`
 // makes the owning clip an Image Clip — no `source_uri` (so the demux never

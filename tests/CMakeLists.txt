@@ -31,6 +31,9 @@ add_executable(avf_unit_tests
     test_track_source.cc
     test_timeline_validate.cc
     test_reconcile_plan.cc
+    test_ring_write_session.cc
+    test_image_rgba_ops.cc
+    test_still_clip.cc
     test_layout_rect.cc
     test_mux_interleave.cc
     test_playback_clock.cc

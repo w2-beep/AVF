@@ -90,4 +90,16 @@ struct ReconcilePlan {
 [[nodiscard]] bool reconcile_plan_is_reparam_or_delete(
     const ReconcilePlan& plan) noexcept;
 
+// The whole-lane in-place gate (ADR-0041): a KEPT track (present in both the
+// current and desired sets) reconciles in place iff its plan is EITHER purely
+// additive (keeps every current source, may open new ones) OR reparam/delete
+// (opens nothing, may close). A lane that BOTH opens and closes a source —
+// source-replace, or a delete + add in one commit — satisfies neither and forces
+// the warm Rebuild. ADDED / REMOVED lanes are absorbed by the pump machinery and
+// need not call this (an added lane is trivially additive, a removed one all
+// closes). Named once here so the video (editor / Compositor) and audio (Mixer)
+// reconcile gates can't drift apart.
+[[nodiscard]] bool reconcile_lane_reconciles_in_place(
+    const ReconcilePlan& plan, std::size_t current_size) noexcept;
+
 }  // namespace avf

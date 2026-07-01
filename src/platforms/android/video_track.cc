@@ -950,7 +950,12 @@ Result<void> VideoTrack::open() {
     // source_out for the single-clip case from the source duration). A Freeze
     // (ADR-0032) ignores source_out, so leave it unresolved for that case.
     if (auto rc = impl_->activate(0); !rc) return rc;
-    if (!impl_->clips[0].is_still() && !impl_->clips[0].source_out.is_valid()) {
+    // Resolve the sole clip's open-ended out from its source duration. Guard on a
+    // live source: an injected still (Text/Image) opens none, and if it slipped
+    // through without a still_duration (invariant bypassed) `active_src` is null —
+    // fall through to the placement loop, which fails cleanly instead of deref'ing.
+    if (!impl_->clips[0].is_still() && impl_->active_src &&
+        !impl_->clips[0].source_out.is_valid()) {
         impl_->clips[0].source_out = impl_->active_src->duration();
     }
     // Resolve timeline extents. A Freeze uses the constant freeze map (its extent

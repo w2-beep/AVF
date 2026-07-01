@@ -1,4 +1,4 @@
-// Image Pass GL half (CONTEXT.md "Image Clip", ADR demo). Decodes an Image
+// Image Pass GL half (CONTEXT.md "Image Clip", ADR-0040). Decodes an Image
 // Clip's file (stb_image) into ONE premultiplied-alpha RGBA texture and hands
 // it back as a CachedFrame, so it flows through the ordinary Compositor
 // Layout/opacity/composite path exactly like a decoded video frame or a Text
@@ -19,6 +19,8 @@
 
 #include <GLES3/gl3.h>
 
+#include <cstddef>
+#include <list>
 #include <string>
 #include <unordered_map>
 
@@ -54,12 +56,20 @@ private:
         GLuint tex = 0;
         int    w   = 0;
         int    h   = 0;
+        // Position of this uri in lru_ (front = most-recently used); lets a cache
+        // hit splice to front in O(1) and bounds the texture pool below.
+        std::list<std::string>::iterator lru_it{};
     };
 
     CachedFrame as_frame(const Entry& e) const;
 
-    // uri -> decoded+uploaded texture (each image decodes once).
+    // uri -> decoded+uploaded texture (each image decodes once), bounded by an
+    // LRU so a project cycling through many photos can't leak textures to OOM.
+    // Decoded stills are large (up to GL_MAX_TEXTURE_SIZE² RGBA), so the cap is
+    // small; it only needs to exceed the number of images visible at once.
     std::unordered_map<std::string, Entry> cache_;
+    std::list<std::string>                 lru_;  // front = MRU, back = evict next
+    static constexpr std::size_t           kMaxCacheEntries = 8;
 };
 
 }  // namespace android

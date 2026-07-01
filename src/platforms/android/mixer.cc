@@ -214,7 +214,7 @@ Result<void> Mixer::reconcile(std::vector<TrackClip> clips, ClockTime landing) {
     std::map<std::string, std::vector<TrackClip>> by_track;
     for (auto& c : clips) by_track[c.track_id].push_back(c);
 
-    // ADR-0005: the track SET may differ by ADDED tracks (a new lane — e.g. a
+    // ADR-0041: the track SET may differ by ADDED tracks (a new lane — e.g. a
     // text overlay, which opens a silent AudioTrack mirroring Compositor's add)
     // and/or REMOVED tracks (a lane moved/deleted empty). Kept tracks reuse their
     // open decoders in place; AudioTrack::reconcile still fails if a kept track's

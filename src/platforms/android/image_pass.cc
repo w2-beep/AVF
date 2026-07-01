@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "avf/core/image_rgba_ops.h"
 #include "avf/core/logger.h"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -22,50 +23,6 @@ namespace android {
 
 namespace {
 constexpr const char* TAG = "ImagePass";
-
-// Premultiply straight RGBA8 in place (alpha-weight RGB). Opaque images (a==255)
-// are unchanged; PNGs with transparency become premultiplied so the Compositor's
-// "over" blend composes them correctly against lower tracks, matching the Text
-// Pass output contract.
-void premultiply_rgba(unsigned char* px, int w, int h) {
-    const int64_t n = static_cast<int64_t>(w) * h;
-    for (int64_t i = 0; i < n; ++i) {
-        unsigned char* p = px + i * 4;
-        const unsigned a = p[3];
-        if (a == 255) continue;
-        p[0] = static_cast<unsigned char>((p[0] * a + 127) / 255);
-        p[1] = static_cast<unsigned char>((p[1] * a + 127) / 255);
-        p[2] = static_cast<unsigned char>((p[2] * a + 127) / 255);
-    }
-}
-
-// Halve an RGBA8 image with a 2x2 box average. Used to bring oversized photos
-// (a 4032x3024 phone capture) under GL_MAX_TEXTURE_SIZE before upload; a couple
-// of halvings is plenty and cheap, and the Compositor's Layout fit hides the
-// minor resolution loss (preview-quality stills).
-std::vector<unsigned char> halve_rgba(const unsigned char* src, int w, int h,
-                                      int& out_w, int& out_h) {
-    out_w = w > 1 ? w / 2 : 1;
-    out_h = h > 1 ? h / 2 : 1;
-    std::vector<unsigned char> dst(static_cast<size_t>(out_w) * out_h * 4);
-    for (int y = 0; y < out_h; ++y) {
-        const int sy0 = y * 2;
-        const int sy1 = (sy0 + 1 < h) ? sy0 + 1 : sy0;
-        for (int x = 0; x < out_w; ++x) {
-            const int sx0 = x * 2;
-            const int sx1 = (sx0 + 1 < w) ? sx0 + 1 : sx0;
-            const unsigned char* a = src + (static_cast<size_t>(sy0) * w + sx0) * 4;
-            const unsigned char* b = src + (static_cast<size_t>(sy0) * w + sx1) * 4;
-            const unsigned char* c = src + (static_cast<size_t>(sy1) * w + sx0) * 4;
-            const unsigned char* d = src + (static_cast<size_t>(sy1) * w + sx1) * 4;
-            unsigned char* o = dst.data() + (static_cast<size_t>(y) * out_w + x) * 4;
-            for (int k = 0; k < 4; ++k) {
-                o[k] = static_cast<unsigned char>((a[k] + b[k] + c[k] + d[k] + 2) / 4);
-            }
-        }
-    }
-    return dst;
-}
 }  // namespace
 
 ImagePass::~ImagePass() {
@@ -96,6 +53,8 @@ CachedFrame ImagePass::render(const ImageSpec& spec) {
     if (spec.uri.empty()) return empty;
 
     if (auto it = cache_.find(spec.uri); it != cache_.end()) {
+        // Touch: move to MRU front so the LRU cap evicts truly cold images.
+        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
         return as_frame(it->second);
     }
 
@@ -113,7 +72,7 @@ CachedFrame ImagePass::render(const ImageSpec& spec) {
         return empty;
     }
 
-    premultiply_rgba(pixels, w, h);
+    premultiply_rgba8_inplace(pixels, w, h);
 
     // Downscale until both dimensions fit GL_MAX_TEXTURE_SIZE (some devices cap
     // at 4096; a modern phone photo can exceed that on the long edge).
@@ -124,7 +83,7 @@ CachedFrame ImagePass::render(const ImageSpec& spec) {
     const unsigned char* upload = pixels;
     while (w > max_tex || h > max_tex) {
         int nw = 0, nh = 0;
-        scaled = halve_rgba(upload, w, h, nw, nh);
+        scaled = halve_rgba8_box(upload, w, h, nw, nh);
         upload = scaled.data();
         w = nw;
         h = nh;
@@ -154,9 +113,21 @@ CachedFrame ImagePass::render(const ImageSpec& spec) {
         return empty;
     }
 
-    Entry e{tex, w, h};
-    cache_.emplace(spec.uri, e);
+    lru_.push_front(spec.uri);
+    Entry e{tex, w, h, lru_.begin()};
+    cache_[spec.uri] = e;
     AVF_INFO(TAG, "image \"%s\" -> tex %u (%dx%d)", spec.uri.c_str(), tex, w, h);
+    // Bound the texture pool (LRU): evict the coldest images beyond the cap. The
+    // just-inserted uri is at the front, so it (and any on-screen image, freshly
+    // touched above) is never the victim.
+    while (cache_.size() > kMaxCacheEntries && !lru_.empty()) {
+        const std::string victim = lru_.back();
+        lru_.pop_back();
+        if (auto vit = cache_.find(victim); vit != cache_.end()) {
+            if (vit->second.tex) glDeleteTextures(1, &vit->second.tex);
+            cache_.erase(vit);
+        }
+    }
     return as_frame(e);
 }
 
@@ -165,6 +136,7 @@ void ImagePass::teardown() noexcept {
         if (e.tex) glDeleteTextures(1, &e.tex);
     }
     cache_.clear();
+    lru_.clear();
 }
 
 }  // namespace android

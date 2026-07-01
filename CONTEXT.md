@@ -510,6 +510,19 @@ is the master clock; each composite samples every track for the frame covering
 the current timeline-time. Drops/repeats per-track frames to hold the rate;
 never stalls the master clock.
 
+**Preview Surface (预览窗口 / rebind)**:
+The Android window the video sink presents into. It is NOT set once for the
+session: a `SurfaceView`'s Surface is destroyed and recreated on rotate,
+background, media-picker return, or a UI relayout. `rebind_display_surface` swaps
+the EGL window surface **live** on the render thread while keeping the shared GL
+context and every texture (Compositor output, scrub texture, atlases) — so
+reattach re-presents the last frame with no redecode and no black flash, and no
+editor teardown. A null window detaches to **surfaceless** (swap sites skip); the
+picture freezes on the last frame until the next rebind. The host must
+`ANativeWindow_acquire` before handoff and detach (null) before destroying the
+Surface. See ADR-0042. _Avoid_: "recreate EGL" (that loses textures), rebuild
+(the Reconcile keeps decoders; a Surface swap keeps GL state).
+
 **Timeline Reconcile (时间线热更新)**:
 Applying an edit to an already-prepared Editor by updating its live clip set
 **in place** — diffing the host's desired Timeline against the running graph and
@@ -526,13 +539,17 @@ visible clip and never flashes. It likewise **removes** a clip in place (delete)
 the dropped clip's source closes and the rest keep their decoders. Both video
 (Compositor + VideoTrack) and audio (Mixer + AudioTrack) reconcile by Clip
 Identity in lock-step, so audio decoders are kept too — no avformat re-open, no
-audible gap. The reconcile is applied on the one timeline worker that owns the
+audible gap. A Reconcile also **adds and removes whole tracks (lanes) in place**
+(ADR-0041): an added lane is all-opens and a removed/emptied lane is all-closes,
+each absorbed by Compositor/Mixer::reconcile (build+start a new pump, or stop+drop
+an emptied one) — only a KEPT lane must stay purely additive OR purely
+reparam/delete. The reconcile is applied on the one timeline worker that owns the
 pumps (never concurrently with sampling), at a single committed point per edit
 (discrete action or gesture release), so the picture never flashes black. A
 Rebuild stays the fallback for changes a Reconcile can't yet absorb: deleting the
 on-screen clip (the active source vanishes), a source replace (Reverse toggle),
-an edit that both adds and removes at once, or a track added / removed. See
-ADR-0002 (demo).
+or an edit that both adds and removes a source on the SAME kept lane at once. See
+ADR-0002 (demo) and ADR-0041 (additive/subtractive track-add).
 _Avoid_: 热创建 alone (the口语 term — say Timeline Reconcile), rebuild (reserve
 for the cold teardown path), refresh, hot reload.
 

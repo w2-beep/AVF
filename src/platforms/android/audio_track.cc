@@ -12,6 +12,7 @@
 #include "avf/core/audio_time.h"
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
+#include "avf/core/still_clip.h"
 #include "avf/platforms/android/audio_stretch.h"
 
 namespace avf {
@@ -48,16 +49,11 @@ struct AudioTrack::Impl {
         // Single source of truth for timeline_end and the absolute remap (ADR-0017).
         PlacedClipMap placed;
 
-        bool is_still() const noexcept {
-            return still_duration.is_valid() && still_duration.nanoseconds() > 0;
-        }
-        // Silent on the audio track: a Freeze/Text still, OR a visual-only clip
-        // (e.g. an Image Pass clip) whose audio source_uri is empty. Such clips
-        // keep a normal PlacedClipMap (sized from source_in/out) for gap timing
-        // but never open an AudioTrackSource — the track emits silence across
-        // their span instead of failing to fopen a non-existent audio source.
+        // Thin wrappers over the shared core predicates (still_clip.h) so the
+        // still/silent rule stays identical to the VideoTrack and the validator.
+        bool is_still() const noexcept { return still_span_is_valid(still_duration); }
         bool is_silent() const noexcept {
-            return is_still() || source_uri.empty();
+            return audio_clip_is_silent(still_duration, !source_uri.empty());
         }
     };
 

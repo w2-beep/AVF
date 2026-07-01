@@ -1136,16 +1136,32 @@ void AndroidGLVideoSink::apply_rebind_() {
         return;
     }
 
-    egl_surface_ = eglCreateWindowSurface(egl_display_, egl_config_,
-                                          static_cast<ANativeWindow*>(win), nullptr);
-    if (egl_surface_ == EGL_NO_SURFACE) {
-        AVF_ERROR(TAG, "rebind: eglCreateWindowSurface failed: 0x%x", eglGetError());
-        return;
+    // Attach with a few short retries: right after a Surface (re)appears the
+    // BufferQueue can momentarily reject eglCreateWindowSurface / eglMakeCurrent.
+    // A permanent bail would leave the sink detached forever (black preview until
+    // the host happens to re-send a Surface). Bounded (≤ ~32ms on this rare path)
+    // so a genuinely dead window can never spin the render thread; if all tries
+    // fail we stay surfaceless and recover on the next rebind_display_surface.
+    constexpr int kRebindTries = 3;
+    for (int attempt = 0; attempt < kRebindTries; ++attempt) {
+        egl_surface_ = eglCreateWindowSurface(
+            egl_display_, egl_config_, static_cast<ANativeWindow*>(win), nullptr);
+        if (egl_surface_ != EGL_NO_SURFACE &&
+            eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_)) {
+            break;  // attached
+        }
+        AVF_ERROR(TAG, "rebind: attach attempt %d/%d failed: 0x%x", attempt + 1,
+                  kRebindTries, eglGetError());
+        if (egl_surface_ != EGL_NO_SURFACE) {
+            eglDestroySurface(egl_display_, egl_surface_);
+            egl_surface_ = EGL_NO_SURFACE;
+        }
+        if (attempt + 1 < kRebindTries)
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
-    if (!eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_)) {
-        AVF_ERROR(TAG, "rebind: eglMakeCurrent failed: 0x%x", eglGetError());
-        eglDestroySurface(egl_display_, egl_surface_);
-        egl_surface_ = EGL_NO_SURFACE;
+    if (egl_surface_ == EGL_NO_SURFACE) {
+        AVF_ERROR(TAG, "rebind: attach failed after %d tries; staying detached "
+                       "until next rebind", kRebindTries);
         return;
     }
     eglQuerySurface(egl_display_, egl_surface_, EGL_WIDTH,  &surface_w_);

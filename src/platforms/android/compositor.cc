@@ -976,7 +976,7 @@ struct Compositor::Impl {
 
     // Build ONE track: stash its clips (sorted) + the index-aligned PlacedClipMap,
     // create + open its VideoTrack on the shared GL context. Shared by open() and
-    // reconcile()'s additive track-add (ADR-0005). `index` only names the track
+    // reconcile()'s additive track-add (ADR-0041). `index` only names the track
     // for logs. The pump is NOT attached here — start_pumps (cold) or
     // start_pump_for (reconcile add) does that once the track is open.
     Result<void> build_track(PerTrack& pt, const std::string& id,
@@ -1006,7 +1006,7 @@ struct Compositor::Impl {
     }
 
     // Attach + start ONE pump over an already-built (open) track — the reconcile
-    // additive-add path (ADR-0005), mirroring start_pumps' per-track body so a
+    // additive-add path (ADR-0041), mirroring start_pumps' per-track body so a
     // freshly added track behaves exactly like one brought up at open() time.
     Result<void> start_pump_for(PerTrack& pt, size_t index) {
         if (!pt.track) {
@@ -1627,17 +1627,9 @@ bool Compositor::set_clip_text_style(const std::string& id, const TextSpec& styl
             if (c.text.content.empty()) continue;  // only Text Clips carry style
             // Overwrite STYLE only; keep content / size / font so the Text Pass
             // re-rasterises the same string with the new look (cache miss on the
-            // content+style key).
-            c.text.fill_rgba      = style.fill_rgba;
-            c.text.gradient       = style.gradient;
-            c.text.outline        = style.outline;
-            c.text.shadow         = style.shadow;
-            c.text.background     = style.background;
-            c.text.glow           = style.glow;
-            c.text.align          = style.align;
-            c.text.letter_spacing = style.letter_spacing;
-            c.text.line_spacing   = style.line_spacing;
-            c.text.wrap_width     = style.wrap_width;
+            // content+style key). Shared with the host path so the field set can't
+            // drift (avf::apply_text_style_fields).
+            apply_text_style_fields(c.text, style);
             // dst rescaled by the host so the 字号 holds when a band inset grew the
             // texture (read per-composite at make_item, like the transform scalars).
             c.dst_x = dst_x;
@@ -2054,7 +2046,7 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
                   });
     }
 
-    // ADR-0005: the track SET may now differ by ADDED tracks (a new lane — all
+    // ADR-0041: the track SET may now differ by ADDED tracks (a new lane — all
     // additive, opens only) and/or REMOVED tracks (a lane moved/deleted empty —
     // absent from `buckets`, all closes). A KEPT track still follows ADR-0002's
     // per-track shape (additive OR reparam/delete). A track that BOTH opens and
@@ -2076,8 +2068,7 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
         const ReconcilePlan plan = compute_reconcile_plan(cur, want);
         // Additive (keep all, open new) OR delete/reparam (open none, may close).
         // An edit that both opens and closes (source-replace / delete+add) is out.
-        if (!reconcile_plan_keeps_all_current(plan, cur.size()) &&
-            !reconcile_plan_is_reparam_or_delete(plan)) {
+        if (!reconcile_lane_reconciles_in_place(plan, cur.size())) {
             return fail(ErrorCode::NotSupported,
                         "Compositor::reconcile: track '" + pt.id +
                             "' both opens and closes a source");

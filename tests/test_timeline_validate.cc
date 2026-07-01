@@ -80,6 +80,46 @@ TEST(TimelineValidate, FreezeExtentUsesFreezeDurationForOverlap) {
     EXPECT_NE(r.error.find("overlap"), std::string::npos);
 }
 
+// --- validate_still_clip_invariants (Text/Image need still_duration) --------
+
+TEST(StillClipInvariants, InjectedStillWithDurationOk) {
+    // A Text/Image clip carrying a positive still_duration is valid.
+    auto c = freeze_clip("t", 0, 2000, 0);  // still_duration = 2000
+    c.injected_still = true;
+    EXPECT_TRUE(validate_still_clip_invariants({c}).ok);
+}
+
+TEST(StillClipInvariants, InjectedStillWithoutDurationRejected) {
+    // A Text/Image clip (no decodable source) with no still_duration would deref
+    // a decoder it never opened — must be rejected up front.
+    auto c = clip("t", 0, -1, 1.0, 0);  // no still_duration
+    c.injected_still = true;
+    auto r = validate_still_clip_invariants({c});
+    EXPECT_FALSE(r.ok);
+    EXPECT_NE(r.error.find("still_duration"), std::string::npos);
+}
+
+TEST(StillClipInvariants, InjectedStillWithZeroDurationRejected) {
+    auto c = freeze_clip("t", 0, 0, 0);  // still_duration == 0 (not > 0)
+    c.injected_still = true;
+    EXPECT_FALSE(validate_still_clip_invariants({c}).ok);
+}
+
+TEST(StillClipInvariants, FreezeIsNotInjectedAndNeedsNoDuration) {
+    // A Freeze re-decodes a real source; it is NOT injected, so the invariant
+    // does not apply even though it carries a still_duration anyway.
+    EXPECT_TRUE(validate_still_clip_invariants({freeze_clip("t", 0, 2000, 0)}).ok);
+}
+
+TEST(StillClipInvariants, PlainDecodedClipIsExempt) {
+    // An ordinary decoded clip (injected_still == false) is never subject to it.
+    EXPECT_TRUE(validate_still_clip_invariants({clip("t", 0, 1000, 1.0, 0)}).ok);
+}
+
+TEST(StillClipInvariants, EmptyIsOk) {
+    EXPECT_TRUE(validate_still_clip_invariants({}).ok);
+}
+
 TEST(TimelineValidate, NonOverlappingClipsOk) {
     EXPECT_TRUE(validate_timeline_clips({
         clip("t", 0, 1000, 1.0, 0),

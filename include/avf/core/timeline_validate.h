@@ -33,6 +33,11 @@ struct TimelineClipSpec {
     // derived); source_out/speed are ignored and an absent source_out is allowed
     // even on a multi-clip track.
     ClockTime   still_duration;
+    // This clip has NO decodable source — a Text Clip (ADR-0036) or an Image
+    // Clip (ADR-0040), whose picture is injected by the Compositor rather than
+    // decoded. (A Freeze is NOT injected: it re-decodes a real source.) Such a
+    // clip must carry a positive still_duration; see validate_still_clip_invariants.
+    bool        injected_still = false;
 };
 
 struct TimelineValidation {
@@ -48,6 +53,16 @@ struct TimelineValidation {
 // Returns the first violation found.
 [[nodiscard]] TimelineValidation validate_timeline_clips(
     std::vector<TimelineClipSpec> clips);
+
+// Validate the still-clip invariant: every clip with NO decodable source (a Text
+// or Image Clip — `injected_still`) MUST carry a positive still_duration. Such a
+// clip rides the freeze / black-placeholder path (the Compositor injects its
+// picture) and never opens or seeks a source; without a stored duration the
+// VideoTrack would fall through to resolve source_out from a source that was
+// never opened — a null-decoder dereference. A Freeze (injected_still == false)
+// re-decodes a real source and is exempt. Returns the first violation.
+[[nodiscard]] TimelineValidation validate_still_clip_invariants(
+    const std::vector<TimelineClipSpec>& clips);
 
 // One authored Transition, as far as integrity validation is concerned
 // (ADR-0029). A transition straddles the boundary between two adjacent clips on

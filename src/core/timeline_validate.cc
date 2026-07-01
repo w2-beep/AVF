@@ -30,6 +30,22 @@ PlacedClipMap placed_of(const TimelineClipSpec& c) {
 
 }  // namespace
 
+TimelineValidation validate_still_clip_invariants(
+    const std::vector<TimelineClipSpec>& clips) {
+    for (const auto& c : clips) {
+        // Text / Image clips have no decodable source; their picture is injected
+        // by the Compositor. They MUST carry a positive still_duration so the
+        // VideoTrack rides the freeze/black path instead of trying to resolve a
+        // source_out from a decoder that was never opened (a null deref).
+        if (c.injected_still && !is_still(c)) {
+            return {false,
+                    "text/image clip (no decodable source) requires a positive "
+                    "still_duration"};
+        }
+    }
+    return {true, {}};
+}
+
 TimelineValidation validate_timeline_clips(std::vector<TimelineClipSpec> clips) {
     std::sort(clips.begin(), clips.end(),
               [](const TimelineClipSpec& a, const TimelineClipSpec& b) {
