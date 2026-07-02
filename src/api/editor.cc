@@ -109,6 +109,9 @@ struct Editor::Impl {
     Editor::ErrorCallback              error_cb;
     Editor::EosCallback                eos_cb;
     Editor::FirstFrameRenderedCallback first_frame_cb;
+    // ADR-0044 (double-buffer anchor): Anchor Presented sink → host listener. Kept
+    // unguarded (the installer is platform-agnostic); only wired on Android.
+    Editor::FilmstripAnchorPresentedCallback film_anchor_presented_cb;
 
     std::unique_ptr<Pipeline> pipeline;
 
@@ -312,10 +315,10 @@ struct Editor::Impl {
     int64_t                               film_view_hi_ns_ = 0;
     double                                film_px_per_sec_ = 0.0;
 
-    // Filmstrip Surface (ADR-0044): the host's second output window, stashed like
-    // preview_surface so a call before prepare() is replayed in setup_compositor.
-    // nullptr = detached.
-    void*                                 film_surface_ = nullptr;
+    // Filmstrip Surfaces (ADR-0044 double-buffer): the host's TWO second output
+    // windows, stashed like preview_surface so a call before prepare() is replayed
+    // in setup_compositor. nullptr = detached.
+    void*                                 film_surface_[2] = {nullptr, nullptr};
 
     // Default font bytes for Text Clip rasterization (ADR-0036). Set via
     // set_default_font(); handed to the Compositor's Text Pass at prepare.
@@ -925,12 +928,12 @@ void Editor::Impl::timeline_loop() {
         if (do_seek) {
             // 将目标时间量化到绝对合成网格。
             const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
-            // Filmstrip render center is driven DIRECTLY by the host (Editor::
-            // set_filmstrip_center, un-debounced on every playhead change) so the
-            // strip pixel-locks to the ruler with zero latency. Driving it from
-            // HERE would hop backwards: the worker coalesces rapid seeks and lands
-            // on an OLDER target than the ruler already shows, producing the
-            // start-of-slide "shake". See ADR-0044.
+            // Filmstrip anchors are driven DIRECTLY by the host (Editor::
+            // set_filmstrip_anchor per double-buffer target) so the strip pixel-locks
+            // to the ruler with zero latency. Driving it from HERE would hop
+            // backwards: the worker coalesces rapid seeks and lands on an OLDER
+            // target than the ruler already shows, producing the start-of-slide
+            // "shake". See ADR-0044.
             tl_comp->seek(ClockTime(g), seek_interactive);
             // 如果 seek 是交互式的，则不等待泵准备好。
             if (!seek_interactive) {
@@ -1604,9 +1607,16 @@ void Editor::Impl::setup_compositor(
         tl_comp->set_filmstrip_view(ClockTime{film_view_lo_ns_},
                                     ClockTime{film_view_hi_ns_}, film_px_per_sec_);
     }
-    // Replay any Filmstrip Surface set before prepare() (ADR-0044). The renderer
-    // starts once EGL is shared (start_pumps) and adopts this window then.
-    if (film_surface_) tl_comp->set_filmstrip_surface(film_surface_);
+    // Replay any Filmstrip Surfaces set before prepare() (ADR-0044 double-buffer).
+    // The renderers start once EGL is shared (start_pumps) and adopt these windows.
+    for (int k = 0; k < 2; ++k) {
+        if (film_surface_[k]) tl_comp->set_filmstrip_surface(k, film_surface_[k]);
+    }
+    // Route Anchor Presented up to the host listener (double-buffer swap).
+    tl_comp->set_filmstrip_present_callback([this](int64_t anchor_ns) {
+        auto cb = film_anchor_presented_cb;
+        if (cb) cb(ClockTime{anchor_ns});
+    });
     if (!default_font_bytes_.empty()) {                 // ADR-0036
         tl_comp->set_default_font_bytes(default_font_bytes_);
     }
@@ -2285,31 +2295,34 @@ Result<void> Editor::set_filmstrip_view(ClockTime visible_lo, ClockTime visible_
     return ok();
 }
 
-Result<void> Editor::set_filmstrip_center(ClockTime center) {
-    // Direct, un-debounced render-position push from the host (ADR-0044). Bypasses
-    // the seek worker so the strip locks to the ruler with zero latency during a
-    // scrub. Cheap: Compositor stores it under a mutex and invalidates the strip.
+Result<void> Editor::set_filmstrip_anchor(int k, ClockTime center) {
+    // Direct, un-debounced anchor push from the host for double-buffer target `k`
+    // (ADR-0044). Cheap: Compositor stores it under a mutex and invalidates that
+    // renderer, which re-tiles its band and reports Anchor Presented after swap.
+    if (k < 0 || k >= 2) return fail(ErrorCode::InvalidArgument, "filmstrip target");
     if (impl_->tl_comp)
-        impl_->tl_comp->set_filmstrip_center(center.is_valid() ? center.nanoseconds()
-                                                               : 0);
+        impl_->tl_comp->set_filmstrip_anchor(
+            k, center.is_valid() ? center.nanoseconds() : 0);
     return ok();
 }
 
-Result<void> Editor::set_filmstrip_surface(void* native_surface) {
-    impl_->film_surface_ = native_surface;
+Result<void> Editor::set_filmstrip_surface(int k, void* native_surface) {
+    if (k < 0 || k >= 2) return fail(ErrorCode::InvalidArgument, "filmstrip target");
+    impl_->film_surface_[k] = native_surface;
     // Forward live; a pre-prepare call is replayed in setup_compositor(). The
     // Compositor stashes it until EGL is shared (start_pumps) and adopts it then.
-    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(native_surface);
-    AVF_INFO(TAG, "set_filmstrip_surface: %p", native_surface);
+    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(k, native_surface);
+    AVF_INFO(TAG, "set_filmstrip_surface[%d]: %p", k, native_surface);
     return ok();
 }
 
-Result<void> Editor::rebind_filmstrip_surface(void* native_surface) {
+Result<void> Editor::rebind_filmstrip_surface(int k, void* native_surface) {
     // Same live path — the FilmstripRenderer swaps/detaches its EGL window on its
     // own render thread; a null handle detaches until the next rebind.
-    impl_->film_surface_ = native_surface;
-    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(native_surface);
-    AVF_INFO(TAG, "rebind_filmstrip_surface: %p", native_surface);
+    if (k < 0 || k >= 2) return fail(ErrorCode::InvalidArgument, "filmstrip target");
+    impl_->film_surface_[k] = native_surface;
+    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(k, native_surface);
+    AVF_INFO(TAG, "rebind_filmstrip_surface[%d]: %p", k, native_surface);
     return ok();
 }
 
@@ -2578,13 +2591,13 @@ Result<Editor::TextMeasure> Editor::measure_text(const TextSpec&, int, int) cons
 Result<void> Editor::set_filmstrip_view(ClockTime, ClockTime, double) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
-Result<void> Editor::set_filmstrip_center(ClockTime) {
+Result<void> Editor::set_filmstrip_anchor(int, ClockTime) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
-Result<void> Editor::set_filmstrip_surface(void*) {
+Result<void> Editor::set_filmstrip_surface(int, void*) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
-Result<void> Editor::rebind_filmstrip_surface(void*) {
+Result<void> Editor::rebind_filmstrip_surface(int, void*) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 ClockTime Editor::duration() const { return ClockTime{kClockTimeNone}; }
@@ -2609,6 +2622,9 @@ void Editor::on_error(ErrorCallback cb)            { impl_->error_cb       = std
 void Editor::on_eos(EosCallback cb)                { impl_->eos_cb         = std::move(cb); }
 void Editor::on_first_frame_rendered(FirstFrameRenderedCallback cb) {
     impl_->first_frame_cb = std::move(cb);
+}
+void Editor::on_filmstrip_anchor_presented(FilmstripAnchorPresentedCallback cb) {
+    impl_->film_anchor_presented_cb = std::move(cb);
 }
 
 }  // namespace avf

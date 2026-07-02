@@ -709,16 +709,37 @@ struct Compositor::Impl {
     // window (the Filmstrip Surface) in the same shared-EGL group, tiling
     // Filmstrip Cache thumbnails. Started once EGL handles are known; the host's
     // window is stashed and (re)applied through it. v1 clears a debug colour.
-    FilmstripRenderer       filmstrip_renderer;
-    void*                   filmstrip_window = nullptr;   // host ANativeWindow*
+    // Double-buffer (AVF-Demo ADR-0007): two renderers/windows, one DISPLAYED and
+    // one SPARE. The host pre-renders the next Filmstrip Anchor into the spare and
+    // swaps flash-free. Each renderer tiles around its own film_center_ns[k].
+    static constexpr int    kFilmBuffers = 2;
+    FilmstripRenderer       filmstrip_renderer[kFilmBuffers];
+    void*                   filmstrip_window[kFilmBuffers] = {nullptr, nullptr};
+    std::function<void(int64_t)> filmstrip_present_cb;   // Anchor Presented sink
     void ensure_filmstrip_renderer() {
         if (!(egl_display && egl_share)) return;
-        filmstrip_renderer.start(egl_display, egl_share);
+        for (int k = 0; k < kFilmBuffers; ++k) {
+            filmstrip_renderer[k].start(egl_display, egl_share);
+        }
         if (!film_builder_set) {
-            filmstrip_renderer.set_frame_builder(
-                [this](int w, int h, std::vector<FilmstripQuad>& out) {
-                    build_filmstrip_quads(w, h, out);
+            for (int k = 0; k < kFilmBuffers; ++k) {
+                filmstrip_renderer[k].set_frame_builder(
+                    [this, k](int w, int h, std::vector<FilmstripQuad>& out,
+                              int64_t& anchor_out) {
+                        build_filmstrip_quads(k, w, h, out, anchor_out);
+                    });
+                filmstrip_renderer[k].set_present_callback([this, k](int64_t anchor) {
+                    AVF_INFO(TAG, "[%s] filmstrip presented[%d] anchor=%lldms",
+                             name.c_str(), k,
+                             static_cast<long long>(anchor / 1'000'000));
+                    std::function<void(int64_t)> cb;
+                    {
+                        std::lock_guard<std::mutex> lk(film_view_mu_);
+                        cb = filmstrip_present_cb;
+                    }
+                    if (cb) cb(anchor);
                 });
+            }
             film_builder_set = true;
         }
     }
@@ -944,9 +965,10 @@ struct Compositor::Impl {
     // the host then scrolls it under the ruler with a Compose translation keyed on
     // the LIVE playhead, so thumbnails + ruler share one position source and one
     // window frame (no cross-path drift/jitter — AVF-Demo ADR-0007). The host
-    // re-anchors (set_filmstrip_center) only when the playhead nears the edge of the
+    // re-anchors (set_filmstrip_anchor) only when the playhead nears the edge of the
     // rendered span or the zoom changes; set_playhead/seek no longer touch this.
-    int64_t    film_center_ns  = 0;
+    // One per double-buffer target (index matches filmstrip_renderer[k]).
+    int64_t    film_center_ns[2] = {0, 0};
     bool       film_builder_set = false;
 
     // Filmstrip render-thread frame builder (ADR-0044): tile the MAIN video track
@@ -961,17 +983,19 @@ struct Compositor::Impl {
     // Ask the Filmstrip renderer to re-tile because the playhead moved. No-op
     // until a zoom (px/sec) has been reported, so playback/seek before the host
     // opens the filmstrip view stays free. Called from every seek tick.
-    void invalidate_filmstrip_for_playhead() {
+    void invalidate_filmstrip(int k) {
         bool have_view;
         {
             std::lock_guard<std::mutex> lk(film_view_mu_);
             have_view = film_px_per_sec > 0.0;
         }
-        if (have_view) filmstrip_renderer.invalidate();
+        if (have_view && k >= 0 && k < kFilmBuffers)
+            filmstrip_renderer[k].invalidate();
     }
 
-    void build_filmstrip_quads(int surf_w, int surf_h,
-                               std::vector<FilmstripQuad>& out) {
+    void build_filmstrip_quads(int k, int surf_w, int surf_h,
+                               std::vector<FilmstripQuad>& out,
+                               int64_t& anchor_out) {
         if (tracks.empty() || surf_w <= 0 || surf_h <= 0) return;
         // Tile centred on the low-frequency ANCHOR (film_center_ns), NOT the live
         // playhead: the surface centre (surf_w/2) maps to the anchor. The surface is
@@ -979,16 +1003,19 @@ struct Compositor::Impl {
         // with a Compose translation keyed on the live playhead — so the strip stays
         // frame-locked to the ruler without this thread re-tiling per seek tick
         // (that per-tick move was the old jitter). Re-tiling happens only on re-anchor
-        // (set_filmstrip_center, when the playhead nears the pre-rendered edge) or a
+        // (set_filmstrip_anchor, when the playhead nears the pre-rendered edge) or a
         // zoom/fill change (set_filmstrip_view). See AVF-Demo ADR-0007.
         double  pps;
         int64_t center;
         {
             std::lock_guard<std::mutex> lk(film_view_mu_);
             pps    = film_px_per_sec;
-            center = film_center_ns;
+            center = film_center_ns[k];
         }
         if (pps <= 0.0) return;
+        // Report the Filmstrip Anchor this band is tiled around so the renderer can
+        // signal Anchor Presented after the swap (host double-buffer, ADR-0007).
+        anchor_out = center;
         auto& pt = tracks.front();
         if (!pt.pump) return;
 
@@ -1918,9 +1945,9 @@ Result<void> Compositor::open() {
 }
 
 void Compositor::close() {
-    // Stop the Filmstrip renderer first (its own thread + EGL window surface),
+    // Stop the Filmstrip renderers first (own thread + EGL window surface each),
     // before the shared context / tracks it samples from are torn down.
-    impl_->filmstrip_renderer.stop();
+    for (auto& r : impl_->filmstrip_renderer) r.stop();
     for (auto& t : impl_->tracks) {
         if (t.pump)  t.pump->stop();   // joins the decode thread, closes the VideoTrack
         if (t.track) t.track->close();
@@ -2208,8 +2235,10 @@ Result<void> Compositor::start_pumps() {
     // Bring up the Filmstrip renderer now that EGL handles are known; (re)apply
     // any window the host set before start_pumps (ADR-0044).
     impl_->ensure_filmstrip_renderer();
-    if (impl_->filmstrip_window)
-        impl_->filmstrip_renderer.set_surface(impl_->filmstrip_window);
+    for (int k = 0; k < Impl::kFilmBuffers; ++k) {
+        if (impl_->filmstrip_window[k])
+            impl_->filmstrip_renderer[k].set_surface(impl_->filmstrip_window[k]);
+    }
     AVF_INFO(TAG, "[%s] pumps started: %zu", impl_->name.c_str(),
              impl_->tracks.size());
     return ok();
@@ -2435,7 +2464,7 @@ void Compositor::seek(ClockTime t, bool interactive) {
     // Do NOT re-tile the filmstrip per seek tick. The strip's on-screen scroll is
     // a HOST Compose translation keyed on the live playhead (AVF-Demo ADR-0007), so
     // it tracks the finger 1:1 in the SAME window frame as the ruler — no drift. The
-    // engine only re-tiles on a low-frequency re-anchor (set_filmstrip_center, when
+    // engine only re-tiles on a low-frequency re-anchor (set_filmstrip_anchor, when
     // the playhead nears the edge of the pre-rendered span) or a view/fill change.
 }
 
@@ -2514,21 +2543,30 @@ void Compositor::set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
     for (auto& t : impl_->tracks) {
         if (t.pump) t.pump->set_filmstrip_view(ClockTime{lo}, ClockTime{hi}, rung);
     }
-    // Drive the Filmstrip renderer (ADR-0044): a valid range enables the
+    // Drive BOTH Filmstrip renderers (ADR-0044): a valid range enables the
     // low-cadence redraw (so thumbnails appear as the sweep fills them) and a
-    // repaint now; an empty range parks it.
+    // repaint now; an empty range parks them.
     const bool have_view = hi > lo;
-    impl_->filmstrip_renderer.set_continuous(have_view);
-    if (have_view) impl_->filmstrip_renderer.invalidate();
+    for (auto& r : impl_->filmstrip_renderer) {
+        r.set_continuous(have_view);
+        if (have_view) r.invalidate();
+    }
 }
 
-void Compositor::set_filmstrip_surface(void* window) noexcept {
-    impl_->filmstrip_window = window;
-    // Start the renderer if EGL is ready (host may set the surface before
+void Compositor::set_filmstrip_surface(int k, void* window) noexcept {
+    if (k < 0 || k >= Impl::kFilmBuffers) return;
+    impl_->filmstrip_window[k] = window;
+    // Start the renderers if EGL is ready (host may set the surface before
     // start_pumps; start_pumps re-applies the stashed window too). Attach/detach
     // is idempotent and thread-safe inside the renderer.
     impl_->ensure_filmstrip_renderer();
-    impl_->filmstrip_renderer.set_surface(window);
+    impl_->filmstrip_renderer[k].set_surface(window);
+}
+
+void Compositor::set_filmstrip_present_callback(
+    std::function<void(int64_t)> cb) noexcept {
+    std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
+    impl_->filmstrip_present_cb = std::move(cb);
 }
 
 bool Compositor::wait_pumps_ready(int timeout_ms) {
@@ -2555,17 +2593,20 @@ void Compositor::set_playhead(ClockTime t) {
     // on-screen scroll is driven by the HOST (a Compose translation keyed on the
     // live playhead, AVF-Demo ADR-0007), so the thumbnails and the ruler share ONE
     // position source and one frame and cannot drift/jitter. The engine only
-    // re-tiles on a re-anchor (set_filmstrip_center) or a view/fill change
+    // re-tiles on a re-anchor (set_filmstrip_anchor) or a view/fill change
     // (set_filmstrip_view) — both low-frequency. Moving film_center_ns per tick
     // here is exactly what made the strip jitter against the ruler during playback.
 }
 
-void Compositor::set_filmstrip_center(int64_t timeline_ns) noexcept {
+void Compositor::set_filmstrip_anchor(int k, int64_t timeline_ns) noexcept {
+    if (k < 0 || k >= Impl::kFilmBuffers) return;
+    AVF_INFO(TAG, "[%s] filmstrip anchor[%d] <- %lldms", impl_->name.c_str(), k,
+             static_cast<long long>(timeline_ns / 1'000'000));
     {
         std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
-        impl_->film_center_ns = timeline_ns;
+        impl_->film_center_ns[k] = timeline_ns;
     }
-    impl_->invalidate_filmstrip_for_playhead();
+    impl_->invalidate_filmstrip(k);
 }
 
 Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,

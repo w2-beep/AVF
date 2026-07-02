@@ -74,10 +74,19 @@ public:
 
     // Install the frame builder (the Compositor). Called on the render thread with
     // the GL context current: it maps the visible timeline range onto the surface
-    // and fills `out` with the thumbnail quads to tile. Thread-safe to set.
-    using FrameBuilder =
-        std::function<void(int surf_w, int surf_h, std::vector<FilmstripQuad>& out)>;
+    // and fills `out` with the thumbnail quads to tile, and sets `anchor_out` to the
+    // Filmstrip Anchor (timeline ns) it tiled around — the renderer reports that
+    // through the present callback after the swap. Thread-safe to set.
+    using FrameBuilder = std::function<void(
+        int surf_w, int surf_h, std::vector<FilmstripQuad>& out, int64_t& anchor_out)>;
     void set_frame_builder(FrameBuilder builder);
+
+    // Install the Anchor Presented callback: invoked on the render thread (no GL /
+    // internal lock held) right after eglSwapBuffers, but only when the presented
+    // Filmstrip Anchor CHANGES — so a re-anchor fires it once, not every continuous
+    // redraw. Lets the host double-buffer bands flash-free (AVF-Demo ADR-0007).
+    using PresentCallback = std::function<void(int64_t anchor_ns)>;
+    void set_present_callback(PresentCallback cb);
 
     // While true the render thread redraws at a low cadence (so thumbnails that
     // the background sweep fills in while idle appear without a host nudge); while

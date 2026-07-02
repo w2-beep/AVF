@@ -157,6 +157,51 @@ Tuning knobs, not load-bearing decisions — expected to be adjusted by measurem
   cross-layer jitter — the deviation from ADR-0007 that the SurfaceView note above
   had introduced.)
 
+## Addendum — Double-buffer anchor (re-anchor without flash)
+
+The band model above renders one Filmstrip Band per Filmstrip Anchor and lets the
+host translate it under the playhead (AVF-Demo ADR-0007). That is jitter-free
+*within* a band, but a **re-anchor flashes**: the host's translation flips to the
+new anchor instantly (one Compose frame) while the engine re-tiles the band a beat
+later, so for the gap between them the on-screen Thumbnails are shifted by
+`(newAnchor−oldAnchor)·px_per_sec`. This is fundamentally a lockstep problem — the
+engine's `eglSwapBuffers` and the host's Compose frame are two independent
+producers to one display, so on a single surface the mismatch can be shrunk (to
+~1 frame with a completion signal) but never proven to zero.
+
+**Decision: true double-buffer across two Filmstrip Surfaces, host-owned.**
+
+- **Two renderers, two surfaces.** The Compositor owns `FilmstripRenderer[2]`, each
+  bound to its own host `AndroidEmbeddedExternalSurface` and its own render
+  thread/window ES3 context (both still *share* the sink context, so the one
+  Filmstrip Cache's textures are visible to both with no copy). One is *displayed*,
+  the other is the *spare* the next anchor is pre-rendered into.
+- **Per-target anchor.** `film_center_ns` becomes `film_center_ns[2]`; each
+  renderer's frame builder reads its own index. Surface/anchor setters carry the
+  index: `set_filmstrip_surface(k, window)`, `set_filmstrip_anchor(k, centerUs)`
+  (the latter replaces the single global `set_filmstrip_center`, which fanned out
+  to one renderer). `set_filmstrip_view(lo, hi, pps)` stays single — there is one
+  Filmstrip Cache, and the host passes the **union** of both bands' ranges so the
+  spare's leading margin is decoded before the swap and the displayed band is never
+  evicted out from under itself.
+- **Anchor Presented callback.** After `eglSwapBuffers`, when the presented anchor
+  *changes*, the renderer up-calls `onFilmstripAnchorPresented(anchorUs)` on its GL
+  thread (via `AttachCurrentThread`, mirroring `onFirstFrameRendered`). The builder
+  returns the anchor it actually tiled so the renderer knows what it presented.
+- **Engine stays dumb; the host owns the state machine and the atomic swap.** The
+  swap must flip *both* which surface is visible *and* its translation basis in one
+  Compose recomposition, which can only happen host-side (ADR-0007). The engine
+  only renders "anchor X into surface k" and reports "presented X".
+
+Why two surfaces and not the ~1-frame single-surface variant: the visible time
+range is identical for both bands at the swap instant (same clip, same cache), so
+if the new band is already presented into the spare, the host can reveal it +
+retarget its translation in the *same* frame it hides the old one — the visible
+pixels are byte-identical across the swap, so it is provably flash-free. The single
+surface cannot pre-hold the new band, so its texture-swap and the host's
+translation-swap always land on different frames. Cost paid: a second Filmstrip
+Surface buffer (~2× that surface's memory) and the indexed API.
+
 ## Considered options
 
 - **Host-only CPU filmstrip (`MediaMetadataRetriever`/`MediaCodec` → CPU bitmap →

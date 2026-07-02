@@ -519,6 +519,26 @@ the visible time range, zoom, and per-clip destination rects; the engine tiles
 Filmstrip Cache textures into it. GL stays a single owner in native, mirroring the
 Preview Surface's rebind model. _Avoid_: thumbnail view (host draws no GL here).
 
+**Filmstrip Anchor**:
+The single timeline-time a Filmstrip Band is tiled *around*. The engine renders the
+band once per anchor (a wide span centred on it); the host then slides that
+pre-rendered band under the playhead by a pure translation, so scroll/playback need
+no re-tile. An anchor is re-chosen (a re-anchor) only when the playhead nears the
+band's edge or the zoom changes. _Avoid_: playhead (the anchor is a low-cadence
+render origin, not the live playhead), center (overloaded with the Scrub Window).
+
+**Filmstrip Band**:
+The one pre-rendered strip of tiled Thumbnails the engine draws for a given Filmstrip
+Anchor — several viewports wide so the host can translate it a long way before a
+re-anchor is needed. _Avoid_: filmstrip (the whole feature; a Band is one rendering).
+
+**Anchor Presented**:
+The engine's signal that a Filmstrip Band for a specific Filmstrip Anchor has been
+drawn and swapped onto its surface. It lets the host know a background-prepared band
+is on-screen, so a re-anchor can switch to it without a flash (see AVF-Demo ADR-0007
+double-buffer anchor). _Avoid_: frame rendered (that is the Preview's first-frame
+signal, a different surface).
+
 **Composition Rate**:
 The timeline's own fixed output frame rate (project fps), independent of any
 source's frame rate. Preview produces exactly one composite per composition tick

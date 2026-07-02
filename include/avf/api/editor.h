@@ -590,23 +590,22 @@ class Editor {
     Result<void> set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
                                     double px_per_sec);
 
-    // ADR-0044: push the Filmstrip RENDER center (the timeline-time under the
-    // playhead) directly, bypassing the seek worker. Un-debounced and cheap, this
-    // lets the strip pixel-lock to the host ruler with zero latency during a
-    // scrub; the worker's coalesced (older) seek target would otherwise hop the
-    // strip backwards at the start of a slide. Android-only; host returns
-    // NotSupported.
-    Result<void> set_filmstrip_center(ClockTime center);
+    // ADR-0044 (double-buffer anchor): set the Filmstrip Anchor for double-buffer
+    // target `k` (0/1) — the timeline-time renderer `k` tiles its band around. The
+    // host renders the next anchor into the SPARE surface and swaps it in flash-free
+    // once Anchor Presented fires (AVF-Demo ADR-0007). Un-debounced and cheap.
+    // Android-only; host returns NotSupported.
+    Result<void> set_filmstrip_anchor(int k, ClockTime center);
 
-    // ADR-0044: attach the host's Filmstrip Surface — a SECOND output window
+    // ADR-0044: attach host Filmstrip Surface `k` (0/1) — one of TWO output windows
     // (an ANativeWindow*, nullptr detaches) beside the Preview Surface, where the
-    // engine's FilmstripRenderer presents tiled Filmstrip Cache thumbnails.
-    // set_filmstrip_surface stashes the window (safe before prepare; adopted when
-    // the timeline is built); rebind_filmstrip_surface swaps/detaches a live
-    // surface on the render thread (Compose surface destroyed/recreated), like
+    // engine's two FilmstripRenderers (double-buffer) present tiled Filmstrip Cache
+    // thumbnails. set_filmstrip_surface stashes the window (safe before prepare;
+    // adopted when the timeline is built); rebind_filmstrip_surface swaps/detaches a
+    // live surface on the render thread (Compose surface destroyed/recreated), like
     // rebind_preview_surface. Android-only; host build returns NotSupported.
-    Result<void> set_filmstrip_surface(void* native_surface);
-    Result<void> rebind_filmstrip_surface(void* native_surface);
+    Result<void> set_filmstrip_surface(int k, void* native_surface);
+    Result<void> rebind_filmstrip_surface(int k, void* native_surface);
 
     // --- Timeline preview (ADR-0004 go-forward API) ------------------------
     // prepare() opens the (first) clip for random access WITHOUT starting
@@ -774,10 +773,15 @@ class Editor {
     using ErrorCallback              = std::function<void(int code, const std::string& message)>;
     using EosCallback                = std::function<void()>;
     using FirstFrameRenderedCallback = std::function<void()>;
+    // ADR-0044 (double-buffer anchor): a Filmstrip Band for `anchor` has been
+    // presented onto its surface. The host uses it to swap a background-prepared
+    // band in flash-free (AVF-Demo ADR-0007). Fires on a render thread.
+    using FilmstripAnchorPresentedCallback = std::function<void(ClockTime anchor)>;
 
     void on_error(ErrorCallback cb);
     void on_eos(EosCallback cb);
     void on_first_frame_rendered(FirstFrameRenderedCallback cb);
+    void on_filmstrip_anchor_presented(FilmstripAnchorPresentedCallback cb);
 
  private:
     struct Impl;

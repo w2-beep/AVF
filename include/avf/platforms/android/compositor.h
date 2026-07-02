@@ -312,20 +312,27 @@ public:
     void set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
                             double px_per_sec) noexcept;
 
-    // ADR-0044: the timeline-ns the Filmstrip Surface centre maps to (the render
-    // origin). Must equal the host's on-screen playhead so the strip pixel-locks
-    // to the ruler; during a scrub the worker passes the RAW (un-snapped) seek
-    // target here, avoiding the frame-grid hop that the decoded seek would impose.
-    // Cheap: updates the render centre + repaints. (Playback feeds it via
-    // set_playhead.)
-    void set_filmstrip_center(int64_t timeline_ns) noexcept;
+    // ADR-0044 (double-buffer anchor): the timeline-ns Filmstrip Surface `k`'s
+    // centre maps to — the Filmstrip Anchor renderer `k` tiles its band around.
+    // `k` selects the double-buffer target (0/1): the host renders the next anchor
+    // into the SPARE surface while the DISPLAYED one stays on-screen, then swaps
+    // flash-free (AVF-Demo ADR-0007). Cheap: updates the target's anchor + repaints
+    // that renderer.
+    void set_filmstrip_anchor(int k, int64_t timeline_ns) noexcept;
 
-    // ADR-0044: attach / swap / detach the host's Filmstrip Surface (an
-    // ANativeWindow*, nullptr detaches). The engine's FilmstripRenderer owns a
-    // second output window in the shared-EGL group and presents tiled Filmstrip
-    // Cache thumbnails there. Stashed until EGL handles are known (start_pumps
-    // re-applies it). Thread-safe; the render thread services the change.
-    void set_filmstrip_surface(void* window) noexcept;
+    // ADR-0044: attach / swap / detach host Filmstrip Surface `k` (an
+    // ANativeWindow*, nullptr detaches). The engine owns two FilmstripRenderers
+    // (double-buffer) in the shared-EGL group, each presenting tiled Filmstrip
+    // Cache thumbnails into its surface. Stashed until EGL handles are known
+    // (start_pumps re-applies it). Thread-safe; the render thread services it.
+    void set_filmstrip_surface(int k, void* window) noexcept;
+
+    // ADR-0044 (double-buffer anchor): install the Anchor Presented sink. Invoked
+    // (on a render thread) with the Filmstrip Anchor a renderer just presented,
+    // whenever it changes — the host uses it to swap a background-prepared band in
+    // without a flash. Fanned out to both renderers.
+    void set_filmstrip_present_callback(
+        std::function<void(int64_t anchor_ns)> cb) noexcept;
 
     [[nodiscard]] ClockTime duration() const noexcept;
 

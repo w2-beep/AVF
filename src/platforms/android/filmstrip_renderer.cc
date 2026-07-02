@@ -80,6 +80,12 @@ struct FilmstripRenderer::Impl {
     std::vector<FilmstripQuad>      quads;
     bool                            continuous = false;
 
+    // Anchor Presented reporting: `present_cb` is invoked after a swap only when the
+    // tiled Filmstrip Anchor changes vs `last_presented_anchor`, so a re-anchor
+    // fires once. INT64_MIN = nothing presented yet.
+    FilmstripRenderer::PresentCallback present_cb;
+    int64_t                            last_presented_anchor = INT64_MIN;
+
     // Pending window rebind: `pending_window` is the next window (nullptr =
     // detach); `window_dirty` marks a change to apply on the render thread. We
     // hold a reference on the pending window until it is adopted/dropped.
@@ -172,7 +178,8 @@ struct FilmstripRenderer::Impl {
             b = builder;
         }
         quads.clear();
-        if (b && ensure_program()) b(surface_w, surface_h, quads);
+        int64_t anchor = INT64_MIN;
+        if (b && ensure_program()) b(surface_w, surface_h, quads, anchor);
 
         if (!quads.empty()) {
             glUseProgram(tile_prog);
@@ -209,6 +216,19 @@ struct FilmstripRenderer::Impl {
         }
         eglSwapBuffers(display, surface);
         quads.clear();  // release texture leases after present
+
+        // Anchor Presented: report once per anchor change, outside `mu` (the callback
+        // hops into the host across JNI). Only when the builder actually tiled an
+        // anchor (INT64_MIN = builder produced nothing this frame).
+        if (anchor != INT64_MIN && anchor != last_presented_anchor) {
+            last_presented_anchor = anchor;
+            FilmstripRenderer::PresentCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cb = present_cb;
+            }
+            if (cb) cb(anchor);
+        }
     }
 
     bool init_egl() {
@@ -350,6 +370,11 @@ void FilmstripRenderer::invalidate() {
 void FilmstripRenderer::set_frame_builder(FrameBuilder builder) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->builder = std::move(builder);
+}
+
+void FilmstripRenderer::set_present_callback(PresentCallback cb) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->present_cb = std::move(cb);
 }
 
 void FilmstripRenderer::set_continuous(bool on) {
