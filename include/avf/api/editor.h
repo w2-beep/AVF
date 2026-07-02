@@ -590,12 +590,44 @@ class Editor {
     Result<void> set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
                                     double px_per_sec);
 
+    // ADR-0044 addendum (剪映 跟手): push a live, uncommitted trim PREVIEW for the
+    // clip `clip_id` while the host drags a trim handle so the Filmstrip band
+    // FOLLOWS the finger — shrinking hides trimmed thumbnails, extending reveals
+    // the newly-exposed source (served from the source-keyed cache, refined by the
+    // sweep). It overrides ONLY the filmstrip's view of the clip; the preview /
+    // playback path is untouched. Pass the clip's live placement: `timeline_start`,
+    // `source_in`, `source_out`, and (for a Freeze / Image) `still_duration` valid
+    // (> 0) to select the constant-hold map, else a normal [in,out]×`speed` map.
+    // `active=false` clears the preview; the commit that ends the drag reconciles
+    // and clears it automatically, so there is no flash. High-frequency; the host
+    // should throttle to ~display cadence. Android-only; host returns NotSupported.
+    Result<void> set_filmstrip_trim(const std::string& clip_id, bool active,
+                                    ClockTime timeline_start, ClockTime source_in,
+                                    ClockTime source_out, ClockTime still_duration,
+                                    double speed);
+
     // ADR-0044 (double-buffer anchor): set the Filmstrip Anchor for double-buffer
-    // target `k` (0/1) — the timeline-time renderer `k` tiles its band around. The
-    // host renders the next anchor into the SPARE surface and swaps it in flash-free
-    // once Anchor Presented fires (AVF-Demo ADR-0007). Un-debounced and cheap.
+    // target `k` — the timeline-time renderer `k` tiles its band around. `k`∈{0,1}
+    // is the Main band A/B, {2,3} the Overlay band A/B (ADR-0044 addendum). The host
+    // renders the next anchor into the SPARE surface and swaps it in flash-free once
+    // Anchor Presented fires (AVF-Demo ADR-0007). Un-debounced and cheap.
     // Android-only; host returns NotSupported.
     Result<void> set_filmstrip_anchor(int k, ClockTime center);
+
+    // ADR-0044 addendum (Overlay Filmstrip Band): declare the overlay-lane rows the
+    // single Overlay band (k=2,3) tiles into. Each lane binds an overlay track_id to
+    // its row rect [y, y+h) in Overlay-Surface pixels; the engine tiles that track's
+    // thumbnails there, sharing the Main band's horizontal (time) transform. ONE
+    // band covers all lanes (per-region, not per-lane) so the surface count stays 4.
+    // The host owns vertical scroll (surface translationY) and re-pushes the layout
+    // when lane rows change. Android-only; host returns NotSupported.
+    struct FilmstripOverlayLane {
+        std::string track_id;
+        float       y = 0.0f;   // row top, px, in the Overlay Surface
+        float       h = 0.0f;   // row height, px
+    };
+    Result<void> set_filmstrip_overlay_layout(
+        const std::vector<FilmstripOverlayLane>& lanes);
 
     // ADR-0044: attach host Filmstrip Surface `k` (0/1) — one of TWO output windows
     // (an ANativeWindow*, nullptr detaches) beside the Preview Surface, where the

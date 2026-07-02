@@ -312,13 +312,39 @@ public:
     void set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
                             double px_per_sec) noexcept;
 
+    // ADR-0044 addendum: push a live trim PREVIEW (剪映 跟手) for the dragged clip
+    // so the Filmstrip band follows the handle (shrink hides, extend reveals). The
+    // preview overrides ONLY the filmstrip's view of the clip; broadcast to every
+    // track (only the owner acts). `active=false` clears; set_clips/reconcile also
+    // clear it when the drag's commit lands. `still_duration` valid (> 0) selects
+    // the Freeze/Image constant-hold placement, else a normal [in,out]×speed map.
+    void set_filmstrip_trim(const std::string& clip_id, bool active,
+                            ClockTime timeline_start, ClockTime source_in,
+                            ClockTime source_out, ClockTime still_duration,
+                            double speed) noexcept;
+
     // ADR-0044 (double-buffer anchor): the timeline-ns Filmstrip Surface `k`'s
     // centre maps to — the Filmstrip Anchor renderer `k` tiles its band around.
-    // `k` selects the double-buffer target (0/1): the host renders the next anchor
-    // into the SPARE surface while the DISPLAYED one stays on-screen, then swaps
-    // flash-free (AVF-Demo ADR-0007). Cheap: updates the target's anchor + repaints
-    // that renderer.
+    // `k` selects the double-buffer target: {0,1} = Main band A/B, {2,3} = Overlay
+    // band A/B (ADR-0044 addendum). The host renders the next anchor into the SPARE
+    // surface while the DISPLAYED one stays on-screen, then swaps flash-free
+    // (AVF-Demo ADR-0007). Cheap: updates the target's anchor + repaints it.
     void set_filmstrip_anchor(int k, int64_t timeline_ns) noexcept;
+
+    // ADR-0044 addendum (Overlay Filmstrip Band): declare the overlay-lane rows the
+    // Overlay band (k=2,3) tiles into. Each lane maps an overlay track_id to its
+    // row rect [y, y+h) (px) inside the Overlay Surface; the engine tiles that
+    // track's thumbnails there, sharing the Main band's horizontal (time)
+    // transform. One band covers ALL lanes, so the surface count stays 4 total
+    // regardless of lane count. Vertical scroll is host-owned (surface
+    // translationY); the host re-pushes layout when lane rows change. Re-tiles both
+    // overlay buffers.
+    struct OverlayLane {
+        std::string track_id;
+        float       y = 0.0f;
+        float       h = 0.0f;
+    };
+    void set_filmstrip_overlay_layout(const std::vector<OverlayLane>& lanes) noexcept;
 
     // ADR-0044: attach / swap / detach host Filmstrip Surface `k` (an
     // ANativeWindow*, nullptr detaches). The engine owns two FilmstripRenderers

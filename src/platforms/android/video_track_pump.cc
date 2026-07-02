@@ -858,6 +858,15 @@ void VideoTrackPump::set_filmstrip_view(ClockTime lo, ClockTime hi,
     if (impl_->track) impl_->track->set_filmstrip_view(lo, hi, rung_interval_ns);
 }
 
+void VideoTrackPump::set_filmstrip_trim(const std::string& clip_id, bool active,
+                                        ClockTime timeline_start,
+                                        ClockTime source_in, ClockTime source_out,
+                                        ClockTime still_duration, double speed) {
+    if (impl_->track)
+        impl_->track->set_filmstrip_trim(clip_id, active, timeline_start, source_in,
+                                         source_out, still_duration, speed);
+}
+
 bool VideoTrackPump::open_ok() const noexcept { return impl_->open_ok_; }
 
 ClockTime VideoTrackPump::duration() const noexcept {

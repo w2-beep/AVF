@@ -9,13 +9,17 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "avf/core/logger.h"
 #include "avf/core/placed_clip_map.h"
 #include "avf/core/playback_clock.h"
 #include "avf/core/scrub_fill_plan.h"
+#include "avf/platforms/android/gl_util.h"       // GlHeadlessContext (Image Clip fill)
+#include "avf/platforms/android/image_pass.h"    // ImagePass (Image Clip filmstrip)
 #include "avf/platforms/android/scrub_cache.h"
 
 namespace avf {
@@ -90,10 +94,26 @@ struct VideoTrack::Impl {
         // path. injected_still() folds the two so every "no source to decode"
         // gate stays one predicate.
         bool        is_image = false;
+        // Image Clip source (CONTEXT "Image Clip"): the file the fill sweep decodes
+        // ONCE into the Filmstrip Cache via a fill-thread ImagePass (ADR-0044
+        // addendum). Empty unless is_image. The main preview path never reads this
+        // (the Compositor's own ImagePass draws the live picture); it exists purely
+        // so the Filmstrip band shows every image, on-playhead or not.
+        ImageSpec   image;
         // Placement + Speed remap for this clip; built in open() once source_out
         // is resolved. Single source of truth for the derived timeline_end and
         // for both directions of the absolute timeline<->source remap (ADR-0017).
         PlacedClipMap placed;
+
+        // Filmstrip Cache key (ADR-0044 addendum, 剪映 texture reuse): a STABLE
+        // per-SOURCE id, NOT the volatile clip index. Every clip sharing a
+        // source_uri (or image uri) shares one thumbnail set keyed by source-time,
+        // so a trim / split / Freeze (which shifts clip indices or mints a new clip
+        // over the SAME source) reuses the already-decoded thumbnails instead of
+        // re-decoding — and a Freeze frame is served straight from its neighbour's
+        // cached frame at that source-time. Assigned once when the clip set is
+        // (re)built (source_key_for), read lock-free by the sweep + filmstrip_sample.
+        int film_key = 0;
 
         bool is_still() const noexcept {
             return still_duration.is_valid() && still_duration.nanoseconds() > 0;
@@ -128,6 +148,114 @@ struct VideoTrack::Impl {
     // Thumbnail Ladder rung across the host's visible range — see film view state
     // below and the sweep's idle point-fetch. Started alongside `scrub` in open().
     std::unique_ptr<FilmstripCache> filmstrip;
+
+    // Filmstrip Cache source-key interning (ADR-0044 addendum, 剪映 texture reuse).
+    // Maps a source_uri (or image uri) to a STABLE small int used as the Filmstrip
+    // Cache key, so thumbnails are keyed by SOURCE CONTENT rather than the volatile
+    // clip index — surviving trims/splits/Freeze. The map persists for the track's
+    // life so the SAME uri keeps the SAME key across reconciles (a fresh key would
+    // miss the cache). Mutated ONLY while (re)building the clip set (set_clips /
+    // reconcile, with the fill thread stopped); the sweep + filmstrip_sample only
+    // read the per-clip `film_key` snapshot, so no runtime map race.
+    std::unordered_map<std::string, int> film_source_key_;
+    int                                  film_next_source_key_ = 0;
+    int source_key_for(const std::string& uri) {
+        auto it = film_source_key_.find(uri);
+        if (it != film_source_key_.end()) return it->second;
+        const int k = film_next_source_key_++;
+        film_source_key_.emplace(uri, k);
+        return k;
+    }
+
+    // Filmstrip trim PREVIEW (剪映 跟手, ADR-0044 addendum). While the host drags a
+    // trim handle it streams the live (uncommitted) placement for ONE clip so the
+    // Filmstrip band re-tiles to FOLLOW the finger — shrinking hides trimmed
+    // thumbnails, extending reveals the newly-exposed source (served from the
+    // source-keyed cache, refined by the sweep). It deliberately overrides ONLY
+    // the filmstrip's view of that clip: `filmstrip_sample` + `run_filmstrip_sweep`
+    // consult it, and NOTHING else does — so the pump the preview plays from is
+    // untouched (mutating the real ClipRt live would need a worker quiesce like
+    // reconcile). Guarded by clips_mu_ (filmstrip_sample already holds it; the
+    // sweep snapshots it once per pass). Cleared by set_clips/reconcile — the
+    // commit that ends the drag makes the same geometry real, so no explicit clear
+    // is needed and there is no flash.
+    struct FilmTrim {
+        bool          active = false;
+        int           ci     = -1;             // clip index the override applies to
+        PlacedClipMap placed;                  // overrides clips[ci].placed
+        int64_t       in_ns  = 0;              // overrides source_in  (sweep guard)
+        int64_t       out_ns = INT64_MAX;      // overrides source_out (sweep guard)
+    };
+    FilmTrim film_trim_;   // guarded by clips_mu_
+
+    // Resolve the clip covering `tl` for the FILMSTRIP, honouring an active trim
+    // preview: the override clip is "present" ONLY across its overridden span
+    // (a shrink shows background outside it instead of the stale wider strip; an
+    // extend reveals it in the new span). Must be called under clips_mu_. Returns
+    // the clip index and the placement map to map through, or -1 in a gap.
+    int film_resolve(ClockTime tl, const PlacedClipMap*& placed_out) const {
+        if (film_trim_.active && film_trim_.ci >= 0 &&
+            film_trim_.ci < (int)clips.size()) {
+            if (film_trim_.placed.contains(tl)) {
+                placed_out = &film_trim_.placed;
+                return film_trim_.ci;
+            }
+            // Outside the overridden span the override clip is treated as absent
+            // (skip its real, wider placed) so a shrink reads as background.
+            for (int i = 0; i < (int)clips.size(); ++i) {
+                if (i == film_trim_.ci) continue;
+                if (clips[i].placed.contains(tl)) {
+                    placed_out = &clips[i].placed;
+                    return i;
+                }
+            }
+            return -1;
+        }
+        const int i = find_clip_at(tl);
+        if (i < 0) return -1;
+        placed_out = &clips[i].placed;
+        return i;
+    }
+
+    // Image Clip filmstrip decode (ADR-0044 addendum). The film_fill thread owns
+    // its OWN GL context + ImagePass so it can decode an Image Clip's file once
+    // (stb + GPU upload, reusing ImagePass) into a texture in the shared group,
+    // then hand it to the Filmstrip Cache exactly like a decoded video frame. NOT
+    // the Compositor's image_pass_ (that decodes only the on-playhead image and
+    // lives on another thread/context). Created lazily on first image sample,
+    // torn down when the film_fill thread exits. Touched ONLY from that thread.
+    std::unique_ptr<GlHeadlessContext> film_img_ctx_;
+    std::unique_ptr<ImagePass>         film_image_pass_;
+
+    // Make the film_fill thread's own GL context current and ensure the ImagePass
+    // exists. Returns false if the context could not be created. Call on the
+    // film_fill thread only, right before ImagePass::render.
+    bool ensure_film_image_pass() {
+        if (!film_image_pass_) {
+            film_img_ctx_ = std::make_unique<GlHeadlessContext>();
+            if (!film_img_ctx_->init(egl_display, egl_share)) {
+                film_img_ctx_.reset();
+                return false;
+            }
+            film_image_pass_ = std::make_unique<ImagePass>();
+        }
+        return film_img_ctx_ && film_img_ctx_->make_current();
+    }
+
+    // Free the ImagePass textures + context with the context current. film_fill
+    // thread only, at loop exit (the context is thread-owned; it must die before
+    // the thread joins).
+    void teardown_film_image_pass() {
+        if (film_image_pass_) {
+            if (film_img_ctx_) film_img_ctx_->make_current();
+            film_image_pass_->teardown();
+            film_image_pass_.reset();
+        }
+        if (film_img_ctx_) {
+            film_img_ctx_->release();
+            film_img_ctx_.reset();
+        }
+    }
 
     // Background GPU fill (ADR-0014/0015): a dedicated decode source streams
     // forward through the timeline-sorted clips and registers downscaled proxies
@@ -214,11 +342,14 @@ struct VideoTrack::Impl {
         }
         scrub->set_clip_layout(starts.data(), ins.data(), speeds.data(),
                                static_cast<int32_t>(clips.size()));
-        // Same (clip_index, src_pts) → timeline mapping for the Filmstrip Cache
-        // so its distance-from-center eviction ranks by timeline distance too.
+        // The Filmstrip Cache is keyed by SOURCE (film_key), not clip index (剪映
+        // texture reuse), so the clip-index→timeline eviction map no longer applies
+        // (one source spans many clips/timeline positions). Disable it → the
+        // Filmstrip Cache evicts by insert order. Its budget is sized for the
+        // bounded visible range, so eviction rarely fires; correctness of reuse
+        // across trims/splits matters more than distance-ranked eviction here.
         if (filmstrip)
-            filmstrip->set_clip_layout(starts.data(), ins.data(), speeds.data(),
-                                       static_cast<int32_t>(clips.size()));
+            filmstrip->set_clip_layout(nullptr, nullptr, nullptr, 0);
     }
 
     // ADR-0015: snapshot of the live Scrub Window state, taken under
@@ -361,6 +492,11 @@ struct VideoTrack::Impl {
                 return fill_stop || !fill_active_ || film_seq_ != entered_film_seq;
             });
         }
+        // Image Clip GL objects live on THIS thread's context — free them here,
+        // before the thread joins (ADR-0044 addendum). Drop the lock first: the
+        // teardown does a make_current/glDelete, no shared state.
+        lk.unlock();
+        teardown_film_image_pass();
         AVF_INFO(TAG, "[%s] film fill: loop exit", name.c_str());
     }
 
@@ -636,6 +772,45 @@ struct VideoTrack::Impl {
         size_t enq    = 0;
         const auto t0 = std::chrono::steady_clock::now();
 
+        // An Image Clip AND a Freeze both resolve every cell to the SAME thumbnail
+        // (freeze-mapped), so each needs exactly one decode+enqueue per sweep. The
+        // async cache upload hasn't landed yet when the coarse/fine passes re-sample
+        // the same span, so the resident-lookup skip below can't dedupe it in time —
+        // track it locally to avoid flooding the (bounded) upload queue and evicting
+        // video thumbs. Indexed by clip; set for is_image and is_still (Freeze).
+        std::vector<char> img_enqueued(clips.size(), 0);
+
+        // Snapshot the trim PREVIEW once per pass (剪映 跟手): the dragged clip is
+        // filled through its live overridden placement so an EXTEND decodes the
+        // newly-exposed source range into the (source-keyed) cache. A fresh push
+        // bumps film_seq_ → this pass is preempted and re-entered with the new
+        // snapshot. `resolve` mirrors film_resolve against the snapshot.
+        FilmTrim ft;
+        { std::lock_guard<std::mutex> lk(clips_mu_); ft = film_trim_; }
+        auto resolve = [&](int64_t tl, const PlacedClipMap*& placed_out) -> int {
+            if (ft.active && ft.ci >= 0 && ft.ci < (int)clips.size()) {
+                if (ft.placed.contains(ClockTime{tl})) {
+                    placed_out = &ft.placed;
+                    return ft.ci;
+                }
+                for (int i = 0; i < (int)clips.size(); ++i) {
+                    if (i == ft.ci) continue;
+                    if (clips[i].placed.contains(ClockTime{tl})) {
+                        placed_out = &clips[i].placed;
+                        return i;
+                    }
+                }
+                return -1;
+            }
+            for (int i = 0; i < (int)clips.size(); ++i) {
+                if (clips[i].placed.contains(ClockTime{tl})) {
+                    placed_out = &clips[i].placed;
+                    return i;
+                }
+            }
+            return -1;
+        };
+
         // Coarse-to-fine passes (ADR-0044): lay a few anchors across the WHOLE
         // visible range first so thumbnails appear near-instantly (the render
         // repeats the nearest at/before thumbnail into still-empty cells), then
@@ -650,33 +825,77 @@ struct VideoTrack::Impl {
             for (int64_t tl = lo; tl <= hi; tl += step) {
                 if (preempted()) { abort = true; break; }
 
-                // Map this timeline sample to its covering clip.
-                int ci = -1;
-                for (size_t i = 0; i < clips.size(); ++i) {
-                    if (clips[i].placed.contains(ClockTime{tl})) { ci = (int)i; break; }
+                // Map this timeline sample to its covering clip, honouring the
+                // trim preview (the dragged clip maps through its overridden placed).
+                const PlacedClipMap* placed = nullptr;
+                const int ci = resolve(tl, placed);
+                if (ci < 0 || !placed) continue;            // gap: no thumbnail
+                if (clips[ci].is_text) continue;            // Text Clip: no picture
+                const bool overridden = ft.active && ci == ft.ci;
+
+                // Image Clip (ADR-0044 addendum): no video source — decode the file
+                // ONCE via the fill-thread ImagePass into the Filmstrip Cache. It is
+                // freeze-placed, so source_at_timeline is a constant source_in and
+                // this one thumbnail tiles the whole span (the Freeze shape), read
+                // back unchanged by filmstrip_sample.
+                if (clips[ci].is_image) {
+                    if (img_enqueued[ci]) continue;
+                    const ClipRt& c       = clips[ci];
+                    const int64_t src_pts =
+                        placed->source_at_timeline(ClockTime{tl}).nanoseconds();
+                    // Source-keyed reuse: if this image's thumbnail is already
+                    // resident (a prior sweep / a sibling clip of the SAME uri /
+                    // survived a reconcile), skip the decode entirely — the cache
+                    // is keyed by source, not clip index (剪映 texture reuse).
+                    CachedFrame ihit;
+                    if (filmstrip->lookup_at_or_before(c.film_key, src_pts, ihit)) {
+                        img_enqueued[ci] = 1;
+                        continue;
+                    }
+                    if (!ensure_film_image_pass()) { img_enqueued[ci] = 1; continue; }
+                    CachedFrame imf = film_image_pass_->render(c.image);
+                    if (imf.texture_lease && imf.width > 0 && imf.height > 0) {
+                        filmstrip->enqueue_proxy_texture(c.film_key, src_pts,
+                                                         imf.texture_lease,
+                                                         imf.width, imf.height,
+                                                         kFilmstripProxyMaxDim);
+                        ++enq;
+                    }
+                    img_enqueued[ci] = 1;
+                    continue;
                 }
-                if (ci < 0) continue;                       // gap: no thumbnail
-                if (clips[ci].injected_still()) continue;   // Text Clip: no source
 
                 const ClipRt& c      = clips[ci];
-                const int64_t in_ns  = c.source_in.nanoseconds();
-                const int64_t out_ns = c.source_out.is_valid()
-                                           ? c.source_out.nanoseconds()
-                                           : INT64_MAX;
+                const bool    still  = c.is_still();   // Freeze: one held frame
+                // Use the trim-preview in/out for the dragged clip so an EXTEND
+                // fills the newly-exposed source range (its guard widens with it).
+                const int64_t in_ns  = overridden ? ft.in_ns
+                                                  : c.source_in.nanoseconds();
+                const int64_t out_ns = overridden
+                                           ? ft.out_ns
+                                           : (c.source_out.is_valid()
+                                                  ? c.source_out.nanoseconds()
+                                                  : INT64_MAX);
                 const int64_t src_pts_target =
-                    c.placed.source_at_timeline(ClockTime{tl}).nanoseconds();
+                    placed->source_at_timeline(ClockTime{tl}).nanoseconds();
 
-                // Ladder reuse: skip if a thumbnail within half a rung (in source-
-                // time; rung is timeline-time so scale by the clip's Speed) is
-                // already resident. This is what makes stretch/pan (and finer
-                // passes) only fill new gaps.
+                // A Freeze holds ONE frame (source_at_timeline is constant), so like
+                // an Image it only needs a single decode+enqueue per sweep.
+                if (still && img_enqueued[ci]) continue;
+
+                // Ladder reuse, SOURCE-keyed (剪映 texture reuse): skip if a thumbnail
+                // within half a rung of the target source-time is already resident
+                // for THIS SOURCE. Keyed by film_key (source content) not clip index,
+                // so a trim/split/Freeze reuses sibling clips' thumbnails instead of
+                // re-decoding — a Freeze is served straight from its neighbour's
+                // cached frame at source_in.
                 int64_t src_tol = static_cast<int64_t>(rung * c.speed * 0.5);
                 if (src_tol < 1) src_tol = 1;
                 CachedFrame hit;
-                if (filmstrip->lookup_at_or_before(ci, src_pts_target, hit)) {
+                if (filmstrip->lookup_at_or_before(c.film_key, src_pts_target, hit)) {
                     int64_t d = hit.pts.nanoseconds() - src_pts_target;
                     if (d < 0) d = -d;
-                    if (d <= src_tol) continue;
+                    if (d <= src_tol) { if (still) img_enqueued[ci] = 1; continue; }
                 }
 
                 // Open (or switch to) this clip's decode source. One at a time.
@@ -691,10 +910,21 @@ struct VideoTrack::Impl {
                 if (auto rc = src->get_frame_at(ClockTime{src_pts_target}, f);
                     rc && f.texture_lease) {
                     const int64_t pts = f.pts.nanoseconds();
-                    if (pts >= in_ns && pts < out_ns) {
-                        filmstrip->enqueue_proxy_texture(ci, pts, f.texture_lease,
-                                                         f.width, f.height,
-                                                         kFilmstripProxyMaxDim);
+                    if (still) {
+                        // The covering frame's pts can sit just BEFORE source_in, so
+                        // skip the clip-range guard and enqueue at the TARGET
+                        // (source_in) — that makes filmstrip_sample's constant-
+                        // source_in lookup an exact hit. This is why a Freeze thumb
+                        // showed nothing before: the pts>=in_ns guard rejected it.
+                        filmstrip->enqueue_proxy_texture(c.film_key, src_pts_target,
+                                                         f.texture_lease, f.width,
+                                                         f.height, kFilmstripProxyMaxDim);
+                        ++enq;
+                        img_enqueued[ci] = 1;
+                    } else if (pts >= in_ns && pts < out_ns) {
+                        filmstrip->enqueue_proxy_texture(c.film_key, pts,
+                                                         f.texture_lease, f.width,
+                                                         f.height, kFilmstripProxyMaxDim);
                         ++enq;
                     }
                 }
@@ -988,6 +1218,7 @@ VideoTrack::VideoTrack(std::string name) : impl_(std::make_unique<Impl>(std::mov
 VideoTrack::~VideoTrack() { close(); }
 
 void VideoTrack::set_clips(std::vector<TrackClip> clips) {
+    impl_->film_trim_ = {};   // any live trim preview is superseded by the new set
     impl_->clips.clear();
     impl_->clips.reserve(clips.size());
     for (auto& c : clips) {
@@ -1001,6 +1232,11 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
         rt.still_duration = c.still_duration;   // Freeze frame (ADR-0032)
         rt.is_text        = !c.text.content.empty();  // Text Clip (ADR-0036)
         rt.is_image       = !c.image.uri.empty();     // Image Clip
+        rt.image          = c.image;                  // Filmstrip decode source
+        // Stable per-source Filmstrip key (剪映 texture reuse): key images by their
+        // file uri, everything else (video / Freeze) by the source_uri.
+        rt.film_key       = impl_->source_key_for(rt.is_image ? rt.image.uri
+                                                              : rt.source_uri);
         impl_->clips.push_back(std::move(rt));
     }
     std::sort(impl_->clips.begin(), impl_->clips.end(),
@@ -1057,6 +1293,9 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
         rt.still_duration = c.still_duration;
         rt.is_text        = !c.text.content.empty();
         rt.is_image       = !c.image.uri.empty();
+        rt.image          = c.image;
+        rt.film_key       = I.source_key_for(rt.is_image ? rt.image.uri
+                                                         : rt.source_uri);
         next.push_back(std::move(rt));
     }
     std::sort(next.begin(), next.end(),
@@ -1126,6 +1365,7 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
         // Serialise with the Filmstrip render thread's filmstrip_sample read.
         std::lock_guard<std::mutex> lk(I.clips_mu_);
         I.clips = std::move(next);
+        I.film_trim_ = {};   // this commit makes the dragged trim real (剪映 跟手)
     }
     I.active_src_ci_ = new_active_ci;     // -1 when there was no active source
     I.active_ci      = -1;                // re-derived by the upcoming seek
@@ -1471,15 +1711,21 @@ bool VideoTrack::filmstrip_sample(ClockTime timeline_time, CachedFrame& out,
     // the vector out from under us. The cache lookup itself is independently
     // thread-safe.
     std::lock_guard<std::mutex> lk(I.clips_mu_);
-    const int ci = I.find_clip_at(timeline_time);
-    if (ci < 0) return false;
+    // film_resolve honours an active trim PREVIEW (剪映 跟手): the dragged clip is
+    // mapped through its live overridden placement so the strip follows the handle.
+    const PlacedClipMap* placed = nullptr;
+    const int ci = I.film_resolve(timeline_time, placed);
+    if (ci < 0 || !placed) return false;
     if (clip_start_ns)
-        *clip_start_ns = I.clips[ci].placed.timeline_start().nanoseconds();
+        *clip_start_ns = placed->timeline_start().nanoseconds();
     if (clip_end_ns)
-        *clip_end_ns = I.clips[ci].placed.timeline_end().nanoseconds();
-    const ClockTime src = I.source_time_for(ci, timeline_time);
+        *clip_end_ns = placed->timeline_end().nanoseconds();
+    const ClockTime src = placed->source_at_timeline(timeline_time);
     CachedFrame f;
-    if (!I.filmstrip->lookup_at_or_before(ci, src.nanoseconds(), f)) return false;
+    // Source-keyed lookup (剪映 texture reuse): thumbnails are keyed by source
+    // content (film_key), not the clip index, so trims/splits/Freeze reuse them.
+    if (!I.filmstrip->lookup_at_or_before(I.clips[ci].film_key, src.nanoseconds(), f))
+        return false;
     I.fill_from(out, f, ci);
     return true;
 }
@@ -1577,6 +1823,63 @@ void VideoTrack::set_filmstrip_view(ClockTime lo, ClockTime hi,
         if (changed) impl_->film_seq_++;
     }
     if (changed) impl_->window_cv_.notify_all();
+}
+
+void VideoTrack::set_filmstrip_trim(const std::string& clip_id, bool active,
+                                    ClockTime timeline_start, ClockTime source_in,
+                                    ClockTime source_out, ClockTime still_duration,
+                                    double speed) {
+    // Trim PREVIEW (剪映 跟手, ADR-0044 addendum). The Compositor broadcasts this to
+    // every track; only the one OWNING clip_id acts. Overrides the FILMSTRIP's view
+    // of that clip (placement + in/out) so the strip follows the handle live, then
+    // bumps film_seq_ so the sweep re-runs with the new bounds (an EXTEND decodes
+    // the newly-exposed source range). set_clips/reconcile clear it when the drag's
+    // commit makes it real. Untouched: the pump the preview plays from.
+    auto& I = *impl_;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(I.clips_mu_);
+        if (!active) {
+            if (I.film_trim_.active) { I.film_trim_ = {}; changed = true; }
+        } else {
+            int ci = -1;
+            for (int i = 0; i < (int)I.clips.size(); ++i)
+                if (I.clips[i].id == clip_id) { ci = i; break; }
+            if (ci >= 0) {
+                const bool is_still = still_duration.is_valid() &&
+                                      still_duration.nanoseconds() > 0;
+                I.film_trim_.active = true;
+                I.film_trim_.ci     = ci;
+                if (is_still) {
+                    I.film_trim_.placed = PlacedClipMap::freeze(
+                        source_in, still_duration, timeline_start);
+                    I.film_trim_.in_ns  = source_in.nanoseconds();
+                    I.film_trim_.out_ns = INT64_MAX;   // a Freeze holds one frame
+                } else {
+                    I.film_trim_.placed = PlacedClipMap(
+                        source_in, source_out, speed, timeline_start);
+                    I.film_trim_.in_ns  = source_in.nanoseconds();
+                    I.film_trim_.out_ns = source_out.is_valid()
+                                              ? source_out.nanoseconds() : INT64_MAX;
+                }
+                changed = true;
+                AVF_INFO(TAG,
+                         "[%s] set_filmstrip_trim: ci=%d tl=[%.3f,%.3f]s "
+                         "in=%.3f out=%.3f still=%s speed=%.3f",
+                         I.name.c_str(), ci,
+                         I.film_trim_.placed.timeline_start().nanoseconds() / 1e9,
+                         I.film_trim_.placed.timeline_end().nanoseconds() / 1e9,
+                         I.film_trim_.in_ns / 1e9,
+                         (I.film_trim_.out_ns == INT64_MAX
+                              ? -1.0 : I.film_trim_.out_ns / 1e9),
+                         is_still ? "y" : "n", speed);
+            }
+        }
+    }
+    if (changed) {
+        { std::lock_guard<std::mutex> lk(I.window_mu_); impl_->film_seq_++; }
+        impl_->window_cv_.notify_all();
+    }
 }
 
 }  // namespace android

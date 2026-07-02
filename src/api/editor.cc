@@ -315,10 +315,16 @@ struct Editor::Impl {
     int64_t                               film_view_hi_ns_ = 0;
     double                                film_px_per_sec_ = 0.0;
 
-    // Filmstrip Surfaces (ADR-0044 double-buffer): the host's TWO second output
+    // Filmstrip Surfaces (ADR-0044 double-buffer): the host's second output
     // windows, stashed like preview_surface so a call before prepare() is replayed
-    // in setup_compositor. nullptr = detached.
-    void*                                 film_surface_[2] = {nullptr, nullptr};
+    // in setup_compositor. nullptr = detached. Index {0,1} = Main band A/B, {2,3} =
+    // Overlay band A/B (ADR-0044 addendum). FOUR total, per-region not per-lane.
+    void*                                 film_surface_[4] = {nullptr, nullptr,
+                                                              nullptr, nullptr};
+
+    // Overlay Filmstrip Band lane layout (ADR-0044 addendum), stashed for replay in
+    // setup_compositor so a pre-prepare push survives the timeline rebuild.
+    std::vector<android::Compositor::OverlayLane> film_overlay_lanes_;
 
     // Default font bytes for Text Clip rasterization (ADR-0036). Set via
     // set_default_font(); handed to the Compositor's Text Pass at prepare.
@@ -1609,8 +1615,13 @@ void Editor::Impl::setup_compositor(
     }
     // Replay any Filmstrip Surfaces set before prepare() (ADR-0044 double-buffer).
     // The renderers start once EGL is shared (start_pumps) and adopt these windows.
-    for (int k = 0; k < 2; ++k) {
+    // {0,1} Main band, {2,3} Overlay band (ADR-0044 addendum).
+    for (int k = 0; k < 4; ++k) {
         if (film_surface_[k]) tl_comp->set_filmstrip_surface(k, film_surface_[k]);
+    }
+    // Replay any Overlay Filmstrip Band lane layout set before prepare().
+    if (!film_overlay_lanes_.empty()) {
+        tl_comp->set_filmstrip_overlay_layout(film_overlay_lanes_);
     }
     // Route Anchor Presented up to the host listener (double-buffer swap).
     tl_comp->set_filmstrip_present_callback([this](int64_t anchor_ns) {
@@ -2295,19 +2306,50 @@ Result<void> Editor::set_filmstrip_view(ClockTime visible_lo, ClockTime visible_
     return ok();
 }
 
+Result<void> Editor::set_filmstrip_trim(const std::string& clip_id, bool active,
+                                        ClockTime timeline_start,
+                                        ClockTime source_in, ClockTime source_out,
+                                        ClockTime still_duration, double speed) {
+    // Live trim PREVIEW (剪映 跟手, ADR-0044 addendum): forward straight to the
+    // Compositor, which broadcasts to every track's pump (only the owner acts) and
+    // re-tiles the Filmstrip band. No stash/replay: a trim preview is only ever
+    // meaningful against a live (prepared) timeline, and the drag's commit
+    // (reconcile) clears it. No-op before prepare.
+    if (impl_->tl_comp)
+        impl_->tl_comp->set_filmstrip_trim(clip_id, active, timeline_start,
+                                           source_in, source_out, still_duration,
+                                           speed);
+    return ok();
+}
+
 Result<void> Editor::set_filmstrip_anchor(int k, ClockTime center) {
     // Direct, un-debounced anchor push from the host for double-buffer target `k`
     // (ADR-0044). Cheap: Compositor stores it under a mutex and invalidates that
     // renderer, which re-tiles its band and reports Anchor Presented after swap.
-    if (k < 0 || k >= 2) return fail(ErrorCode::InvalidArgument, "filmstrip target");
+    // k∈{0,1} Main band A/B, {2,3} Overlay band A/B (ADR-0044 addendum).
+    if (k < 0 || k >= 4) return fail(ErrorCode::InvalidArgument, "filmstrip target");
     if (impl_->tl_comp)
         impl_->tl_comp->set_filmstrip_anchor(
             k, center.is_valid() ? center.nanoseconds() : 0);
     return ok();
 }
 
+Result<void> Editor::set_filmstrip_overlay_layout(
+    const std::vector<Editor::FilmstripOverlayLane>& lanes) {
+    // Overlay Filmstrip Band lane rows (ADR-0044 addendum): translate the host's
+    // {track_id, y, h} rows into the Compositor's lane list. Stashed for replay so
+    // a pre-prepare push survives the timeline rebuild.
+    std::vector<android::Compositor::OverlayLane> out;
+    out.reserve(lanes.size());
+    for (const auto& ln : lanes)
+        out.push_back({ln.track_id, ln.y, ln.h});
+    impl_->film_overlay_lanes_ = out;
+    if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_overlay_layout(out);
+    return ok();
+}
+
 Result<void> Editor::set_filmstrip_surface(int k, void* native_surface) {
-    if (k < 0 || k >= 2) return fail(ErrorCode::InvalidArgument, "filmstrip target");
+    if (k < 0 || k >= 4) return fail(ErrorCode::InvalidArgument, "filmstrip target");
     impl_->film_surface_[k] = native_surface;
     // Forward live; a pre-prepare call is replayed in setup_compositor(). The
     // Compositor stashes it until EGL is shared (start_pumps) and adopts it then.
@@ -2319,7 +2361,7 @@ Result<void> Editor::set_filmstrip_surface(int k, void* native_surface) {
 Result<void> Editor::rebind_filmstrip_surface(int k, void* native_surface) {
     // Same live path — the FilmstripRenderer swaps/detaches its EGL window on its
     // own render thread; a null handle detaches until the next rebind.
-    if (k < 0 || k >= 2) return fail(ErrorCode::InvalidArgument, "filmstrip target");
+    if (k < 0 || k >= 4) return fail(ErrorCode::InvalidArgument, "filmstrip target");
     impl_->film_surface_[k] = native_surface;
     if (impl_->tl_comp) impl_->tl_comp->set_filmstrip_surface(k, native_surface);
     AVF_INFO(TAG, "rebind_filmstrip_surface[%d]: %p", k, native_surface);
@@ -2592,6 +2634,14 @@ Result<void> Editor::set_filmstrip_view(ClockTime, ClockTime, double) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<void> Editor::set_filmstrip_anchor(int, ClockTime) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_filmstrip_trim(const std::string&, bool, ClockTime,
+                                        ClockTime, ClockTime, ClockTime, double) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_filmstrip_overlay_layout(
+    const std::vector<Editor::FilmstripOverlayLane>&) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<void> Editor::set_filmstrip_surface(int, void*) {

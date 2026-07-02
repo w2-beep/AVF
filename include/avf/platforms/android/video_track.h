@@ -149,6 +149,20 @@ public:
     // Cheap and thread-safe; wakes the fill thread.
     void set_filmstrip_view(ClockTime lo, ClockTime hi, int64_t rung_interval_ns);
 
+    // Trim PREVIEW (剪映 跟手, ADR-0044 addendum). While the host drags a trim
+    // handle it streams the live, uncommitted placement for the clip `clip_id`
+    // so the Filmstrip band re-tiles to FOLLOW the finger (shrink hides thumbs,
+    // extend reveals the newly-exposed source). Overrides ONLY the filmstrip's
+    // view of that clip — the pump it plays from is untouched. `active=false`
+    // (or any set_clips/reconcile) clears it. A no-op on the tracks that don't
+    // own the clip, so the Compositor can broadcast. `still_duration` valid
+    // (> 0) selects the Freeze/Image (constant-hold) placement; else a normal
+    // [in,out]×speed map. Cheap and thread-safe; wakes the fill thread.
+    void set_filmstrip_trim(const std::string& clip_id, bool active,
+                            ClockTime timeline_start, ClockTime source_in,
+                            ClockTime source_out, ClockTime still_duration,
+                            double speed);
+
     // Sample the Filmstrip Cache at a TIMELINE time (ADR-0044): map T→clip→
     // source-time (as scrub_sample) and return the nearest resident thumbnail
     // at/before (fallback after) as a GL 2D texture in `out` (with a lease that

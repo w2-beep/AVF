@@ -709,12 +709,21 @@ struct Compositor::Impl {
     // window (the Filmstrip Surface) in the same shared-EGL group, tiling
     // Filmstrip Cache thumbnails. Started once EGL handles are known; the host's
     // window is stashed and (re)applied through it. v1 clears a debug colour.
-    // Double-buffer (AVF-Demo ADR-0007): two renderers/windows, one DISPLAYED and
-    // one SPARE. The host pre-renders the next Filmstrip Anchor into the spare and
-    // swaps flash-free. Each renderer tiles around its own film_center_ns[k].
-    static constexpr int    kFilmBuffers = 2;
+    // Double-buffer (AVF-Demo ADR-0007): two renderers/windows per BAND, one
+    // DISPLAYED and one SPARE. The host pre-renders the next Filmstrip Anchor into
+    // the spare and swaps flash-free. Each renderer tiles around its own
+    // film_center_ns[k].
+    //
+    // Two BANDS (ADR-0044 addendum): the Main band (main video track, one row) and
+    // the Overlay band (all 画中画/PiP lanes, tiled per lane row). Index layout:
+    // k=0,1 → Main band A/B; k=2,3 → Overlay band A/B. `band = k / 2`. Total 4
+    // surfaces regardless of overlay-lane count (per-region, not per-lane).
+    static constexpr int    kFilmBuffers = 4;
+    static constexpr int    kFilmBandMain    = 0;
+    static constexpr int    kFilmBandOverlay = 1;
     FilmstripRenderer       filmstrip_renderer[kFilmBuffers];
-    void*                   filmstrip_window[kFilmBuffers] = {nullptr, nullptr};
+    void*                   filmstrip_window[kFilmBuffers] = {nullptr, nullptr,
+                                                              nullptr, nullptr};
     std::function<void(int64_t)> filmstrip_present_cb;   // Anchor Presented sink
     void ensure_filmstrip_renderer() {
         if (!(egl_display && egl_share)) return;
@@ -968,8 +977,20 @@ struct Compositor::Impl {
     // re-anchors (set_filmstrip_anchor) only when the playhead nears the edge of the
     // rendered span or the zoom changes; set_playhead/seek no longer touch this.
     // One per double-buffer target (index matches filmstrip_renderer[k]).
-    int64_t    film_center_ns[2] = {0, 0};
+    int64_t    film_center_ns[kFilmBuffers] = {0, 0, 0, 0};
     bool       film_builder_set = false;
+
+    // Overlay Filmstrip Band layout (ADR-0044 addendum). The host owns overlay-lane
+    // placement, so it pushes, per overlay track, its row rect within the Overlay
+    // Surface: y (top, px) + h (px). build_filmstrip_quads tiles that track's
+    // thumbnails into [y, y+h). Guarded by film_view_mu_ (read on the render
+    // thread, written by the host via set_filmstrip_overlay_layout).
+    struct OverlayLane {
+        std::string track_id;
+        float       y = 0.0f;
+        float       h = 0.0f;
+    };
+    std::vector<OverlayLane> film_overlay_lanes_;
 
     // Filmstrip render-thread frame builder (ADR-0044): tile the MAIN video track
     // (tracks.front(), z0) across the surface width. The Filmstrip Surface spans
@@ -993,37 +1014,24 @@ struct Compositor::Impl {
             filmstrip_renderer[k].invalidate();
     }
 
-    void build_filmstrip_quads(int k, int surf_w, int surf_h,
-                               std::vector<FilmstripQuad>& out,
-                               int64_t& anchor_out) {
-        if (tracks.empty() || surf_w <= 0 || surf_h <= 0) return;
-        // Tile centred on the low-frequency ANCHOR (film_center_ns), NOT the live
-        // playhead: the surface centre (surf_w/2) maps to the anchor. The surface is
-        // FILM_SPAN× wider than the viewport, and the HOST scrolls it under the ruler
-        // with a Compose translation keyed on the live playhead — so the strip stays
-        // frame-locked to the ruler without this thread re-tiling per seek tick
-        // (that per-tick move was the old jitter). Re-tiling happens only on re-anchor
-        // (set_filmstrip_anchor, when the playhead nears the pre-rendered edge) or a
-        // zoom/fill change (set_filmstrip_view). See AVF-Demo ADR-0007.
-        double  pps;
-        int64_t center;
-        {
-            std::lock_guard<std::mutex> lk(film_view_mu_);
-            pps    = film_px_per_sec;
-            center = film_center_ns[k];
-        }
-        if (pps <= 0.0) return;
-        // Report the Filmstrip Anchor this band is tiled around so the renderer can
-        // signal Anchor Presented after the swap (host double-buffer, ADR-0007).
-        anchor_out = center;
-        auto& pt = tracks.front();
-        if (!pt.pump) return;
+    PerTrack* find_track_by_id(const std::string& id) {
+        for (auto& t : tracks) if (t.id == id) return &t;
+        return nullptr;
+    }
 
+    // Tile ONE track's Filmstrip Cache thumbnails into the surface row
+    // [y0, y0+band_h) of a `surf_w`-wide band, centred on `center` at `pps`.
+    // Shared by the Main band (one full-height row) and each Overlay band lane
+    // (its own row) — see build_filmstrip_quads. The `center`/`pps` math and the
+    // fixed-cell tiling are identical; only the vertical rect (y0/band_h) and the
+    // source pump differ.
+    void tile_band(VideoTrackPump& pump, int64_t center, double pps, int surf_w,
+                   float y0, float band_h, std::vector<FilmstripQuad>& out) {
+        if (band_h <= 0.0f) return;
         const double  ns_per_px = 1'000'000'000.0 / pps;
         const int64_t half_ns   = static_cast<int64_t>(surf_w * 0.5 * ns_per_px);
         const int64_t lo        = center - half_ns;
         const int64_t hi        = center + half_ns;
-        const float   band_h    = static_cast<float>(surf_h);
 
         // DISPLAY cell width is fixed (~剪映), DECOUPLED from the decode ladder
         // (`rung`). The ladder only controls how many DISTINCT thumbnails get
@@ -1049,68 +1057,141 @@ struct Compositor::Impl {
                              int64_t& clip_lo, int64_t& clip_hi) -> bool {
             clip_lo = INT64_MIN;
             clip_hi = INT64_MAX;
-            return pt.pump->filmstrip_sample(ClockTime{t}, f, &clip_lo, &clip_hi) &&
+            return pump.filmstrip_sample(ClockTime{t}, f, &clip_lo, &clip_hi) &&
                    f.texture && f.height > 0 && f.width > 0;
         };
         for (int64_t tk = t0; tk < hi && guard++ < 8192; tk += cell_ns) {
-            CachedFrame f;
-            int64_t clip_lo = INT64_MIN, clip_hi = INT64_MAX;
-            // Sample the cell's mid-time first (stays inside the slot for
-            // interior cells). But a FIXED-width cell straddling a clip edge can
-            // have its midpoint fall PAST that edge when the clip covers only
-            // part of the cell — filmstrip_sample then misses and the in-clip
-            // slice would be dropped, leaving a gap at the clip's head/tail
-            // ("尾部缺一节"). Retry at the cell's LEADING edge (catches a clip
-            // ENDING inside this cell), then its TRAILING edge (catches a clip
-            // STARTING inside it); the clip_lo/clip_hi clamp below still paints
-            // only the surviving in-clip strip.
-            if (!sample_at(tk + cell_ns / 2, f, clip_lo, clip_hi) &&
-                !sample_at(tk, f, clip_lo, clip_hi) &&
-                !sample_at(tk + cell_ns - 1, f, clip_lo, clip_hi)) {
-                continue;  // genuine gap / unfilled → neutral background shows through
-            }
-            // Clamp the cell's timeline span to the covering clip so the last cell
-            // never overhangs the clip's right (or first cell its left) edge — a
-            // fixed-width cell straddling the boundary would otherwise paint a
-            // thumbnail past the clip ("右边多出一部分").
-            int64_t seg_lo = tk;
-            int64_t seg_hi = tk + cell_ns;
-            if (seg_lo < clip_lo) seg_lo = clip_lo;
-            if (seg_hi > clip_hi) seg_hi = clip_hi;
-            if (seg_hi <= seg_lo) continue;
+            const int64_t slot_end = tk + cell_ns;
+            // A fixed-width slot can STRADDLE a clip boundary (e.g. a Freeze split
+            // makes the covering clip change partway through the slot). Walk the
+            // slot in sub-segments split at each clip edge and draw EVERY clip's
+            // portion — the old code sampled the slot ONCE and clamped to a single
+            // clip, leaving the other side of the boundary an undrawn sliver (the
+            // "接缝黑条" at a Freeze's two edges). The crop stays mapped to the FULL
+            // slot [tk, slot_end) so each image is still time-locked to its slot.
+            int64_t sub      = tk;
+            int     subguard = 0;
+            while (sub < slot_end && sub < hi && subguard++ < 8) {
+                CachedFrame f;
+                int64_t clip_lo = INT64_MIN, clip_hi = INT64_MAX;
+                // Sample the clip covering `sub`, probing in order:
+                //   1) sub          — the normal case,
+                //   2) sub+1         — `sub` sits exactly on a clip boundary,
+                //   3) slot_end-1    — the slot's HEAD is empty but a clip STARTS
+                //      partway through it. This is the common case for an overlay /
+                //      画中画 clip that begins mid-timeline (the main track starts at
+                //      t=0 so its first slot is never head-empty). Without this tail
+                //      probe the whole straddling slot was `break`-skipped, leaving
+                //      the clip's leading cell an undrawn dark strip just right of its
+                //      left edge. seg_lo below clamps to clip_lo, so we draw only the
+                //      [clip_lo, slot_end) part and leave the empty head as background.
+                int64_t nudge = sub + 1;
+                if (nudge > slot_end - 1) nudge = slot_end - 1;
+                if (!sample_at(sub, f, clip_lo, clip_hi) &&
+                    !sample_at(nudge, f, clip_lo, clip_hi) &&
+                    !sample_at(slot_end - 1, f, clip_lo, clip_hi)) {
+                    break;   // gap / unfilled here → background shows through
+                }
+                int64_t seg_lo = sub < clip_lo ? clip_lo : sub;
+                int64_t seg_hi = slot_end < clip_hi ? slot_end : clip_hi;
+                if (seg_hi <= seg_lo) {   // boundary landed before `sub`: step past
+                    sub = clip_hi > sub ? clip_hi : slot_end;
+                    continue;
+                }
 
-            const float x0 = static_cast<float>((seg_lo - lo) / ns_per_px);
-            const float x1 = static_cast<float>((seg_hi - lo) / ns_per_px);
-            FilmstripQuad q;
-            q.texture = f.texture;
-            q.lease   = f.texture_lease;
-            q.dst_x   = x0;
-            q.dst_y   = 0.0f;
-            q.dst_w   = x1 - x0;
-            q.dst_h   = band_h;
-            // Centre-crop the frame to fill the FULL (unclamped) cell, then keep the
-            // sub-range that survived the edge clamp — so a clamped edge cell shows
-            // the correct slice of the frame instead of re-stretching it.
-            const float src_aspect  = static_cast<float>(f.width) /
-                                      static_cast<float>(f.height);
-            const float cell_aspect = cell_px / band_h;
-            float cu0 = 0.0f, cu1 = 1.0f, cv0 = 0.0f, cv1 = 1.0f;
-            if (src_aspect > cell_aspect) {           // source wider → crop sides
-                const float m = (1.0f - cell_aspect / src_aspect) * 0.5f;
-                cu0 = m;  cu1 = 1.0f - m;
-            } else {                                  // source taller → crop top/bottom
-                const float m = (1.0f - src_aspect / cell_aspect) * 0.5f;
-                cv0 = m;  cv1 = 1.0f - m;
+                float x0 = static_cast<float>((seg_lo - lo) / ns_per_px);
+                float x1 = static_cast<float>((seg_hi - lo) / ns_per_px);
+                // 剪映-style clip SEAM: inset a few surface-px at a TRUE clip edge
+                // (seg touches clip_lo / clip_hi) so the dark timeline background
+                // shows through as a thin gap that visually separates adjacent
+                // clips. Fires ONLY at clip boundaries — interior slot splits
+                // (seg_hi==slot_end, seg_lo==slot start) keep the strip continuous.
+                // Constant px (not ns) so the gap is zoom-stable after a re-tile.
+                constexpr float kClipSeamHalfPx = 4.0f;   // ~5px total between clips
+                if (seg_lo == clip_lo) x0 += kClipSeamHalfPx;   // clip's left edge
+                if (seg_hi == clip_hi) x1 -= kClipSeamHalfPx;   // clip's right edge
+                if (x1 - x0 < 0.5f) { sub = seg_hi; continue; }  // sliver eaten by seam
+                FilmstripQuad q;
+                q.texture = f.texture;
+                q.lease   = f.texture_lease;
+                q.dst_x   = x0;
+                q.dst_y   = y0;
+                q.dst_w   = x1 - x0;
+                q.dst_h   = band_h;
+                // Centre-crop the frame to fill the FULL slot, then keep the
+                // sub-range that survived the clip clamp — so a boundary sub-cell
+                // shows the correct slice instead of re-stretching the frame.
+                const float src_aspect  = static_cast<float>(f.width) /
+                                          static_cast<float>(f.height);
+                const float cell_aspect = cell_px / band_h;
+                float cu0 = 0.0f, cu1 = 1.0f, cv0 = 0.0f, cv1 = 1.0f;
+                if (src_aspect > cell_aspect) {           // source wider → crop sides
+                    const float m = (1.0f - cell_aspect / src_aspect) * 0.5f;
+                    cu0 = m;  cu1 = 1.0f - m;
+                } else {                                  // source taller → crop top/bottom
+                    const float m = (1.0f - src_aspect / cell_aspect) * 0.5f;
+                    cv0 = m;  cv1 = 1.0f - m;
+                }
+                // Map the surviving [seg_lo,seg_hi] fraction of the full slot into
+                // the horizontal crop window so the image stays time-locked.
+                const float fx0 = static_cast<float>(seg_lo - tk) / cell_ns;
+                const float fx1 = static_cast<float>(seg_hi - tk) / cell_ns;
+                q.u0 = cu0 + (cu1 - cu0) * fx0;
+                q.u1 = cu0 + (cu1 - cu0) * fx1;
+                q.v0 = cv0;
+                q.v1 = cv1;
+                out.push_back(std::move(q));
+
+                sub = seg_hi;   // continue with the next clip's portion of this slot
             }
-            // Map the surviving [seg_lo,seg_hi] fraction of the full cell into the
-            // horizontal crop window so the image stays time-locked.
-            const float fx0 = static_cast<float>(seg_lo - tk) / cell_ns;
-            const float fx1 = static_cast<float>(seg_hi - tk) / cell_ns;
-            q.u0 = cu0 + (cu1 - cu0) * fx0;
-            q.u1 = cu0 + (cu1 - cu0) * fx1;
-            q.v0 = cv0;
-            q.v1 = cv1;
-            out.push_back(std::move(q));
+        }
+    }
+
+    // Build the quad list for Filmstrip renderer `k`. Tiles centred on the
+    // low-frequency ANCHOR (film_center_ns[k]), NOT the live playhead: the surface
+    // centre (surf_w/2) maps to the anchor, and the HOST scrolls it under the ruler
+    // with a Compose translation keyed on the live playhead — so the strip stays
+    // frame-locked without this thread re-tiling per seek tick. Re-tiling happens
+    // only on re-anchor (set_filmstrip_anchor) or a zoom/fill change
+    // (set_filmstrip_view). See AVF-Demo ADR-0007.
+    //
+    // `band = k / 2` (ADR-0044 addendum): band 0 (k=0,1) is the Main band — the
+    // main video track filling the whole surface height; band 1 (k=2,3) is the
+    // Overlay band — every host-declared overlay lane tiled into its own row rect
+    // (film_overlay_lanes_). Both bands share `pps` (zoom/scroll stay lockstep) but
+    // carry their own anchor per k.
+    void build_filmstrip_quads(int k, int surf_w, int surf_h,
+                               std::vector<FilmstripQuad>& out,
+                               int64_t& anchor_out) {
+        if (surf_w <= 0 || surf_h <= 0) return;
+        double  pps;
+        int64_t center;
+        std::vector<OverlayLane> lanes;
+        {
+            std::lock_guard<std::mutex> lk(film_view_mu_);
+            pps    = film_px_per_sec;
+            center = film_center_ns[k];
+            lanes  = film_overlay_lanes_;
+        }
+        if (pps <= 0.0) return;
+        // Report the Filmstrip Anchor this band is tiled around so the renderer can
+        // signal Anchor Presented after the swap (host double-buffer, ADR-0007).
+        anchor_out = center;
+
+        const int band = k / 2;
+        if (band == kFilmBandMain) {
+            if (tracks.empty() || !tracks.front().pump) return;
+            tile_band(*tracks.front().pump, center, pps, surf_w, 0.0f,
+                      static_cast<float>(surf_h), out);
+            return;
+        }
+        // Overlay band: each host-supplied lane → its track's thumbnails at its own
+        // row rect. A lane the host places off-surface simply tiles outside
+        // [0,surf_h) and is clipped; the surface count stays constant (one band).
+        for (const auto& ln : lanes) {
+            PerTrack* pt = find_track_by_id(ln.track_id);
+            if (pt && pt->pump)
+                tile_band(*pt->pump, center, pps, surf_w, ln.y, ln.h, out);
         }
     }
     // Latest playhead reported by set_playhead, in timeline-ns. Tracked here
@@ -2553,6 +2634,22 @@ void Compositor::set_filmstrip_view(ClockTime visible_lo, ClockTime visible_hi,
     }
 }
 
+void Compositor::set_filmstrip_trim(const std::string& clip_id, bool active,
+                                    ClockTime timeline_start, ClockTime source_in,
+                                    ClockTime source_out, ClockTime still_duration,
+                                    double speed) noexcept {
+    // Broadcast the live trim PREVIEW (剪映 跟手) to every track; only the pump
+    // owning clip_id acts. Then re-tile all Filmstrip renderers so the band
+    // follows the handle immediately — filmstrip_sample already reflects the
+    // override; the sweep refines any newly-exposed source in the background.
+    for (auto& t : impl_->tracks) {
+        if (t.pump)
+            t.pump->set_filmstrip_trim(clip_id, active, timeline_start, source_in,
+                                       source_out, still_duration, speed);
+    }
+    for (auto& r : impl_->filmstrip_renderer) r.invalidate();
+}
+
 void Compositor::set_filmstrip_surface(int k, void* window) noexcept {
     if (k < 0 || k >= Impl::kFilmBuffers) return;
     impl_->filmstrip_window[k] = window;
@@ -2607,6 +2704,21 @@ void Compositor::set_filmstrip_anchor(int k, int64_t timeline_ns) noexcept {
         impl_->film_center_ns[k] = timeline_ns;
     }
     impl_->invalidate_filmstrip(k);
+}
+
+void Compositor::set_filmstrip_overlay_layout(
+    const std::vector<Compositor::OverlayLane>& lanes) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(impl_->film_view_mu_);
+        impl_->film_overlay_lanes_.clear();
+        impl_->film_overlay_lanes_.reserve(lanes.size());
+        for (const auto& ln : lanes)
+            impl_->film_overlay_lanes_.push_back({ln.track_id, ln.y, ln.h});
+    }
+    // Re-tile both Overlay buffers so the new lane rows show immediately (a
+    // vertical scroll / lane add-remove is a re-anchor-class event, low freq).
+    impl_->invalidate_filmstrip(2);
+    impl_->invalidate_filmstrip(3);
 }
 
 Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,

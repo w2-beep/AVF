@@ -202,6 +202,71 @@ surface cannot pre-hold the new band, so its texture-swap and the host's
 translation-swap always land on different frames. Cost paid: a second Filmstrip
 Surface buffer (~2× that surface's memory) and the indexed API.
 
+## Addendum — Image Clip thumbnails and the Overlay Filmstrip Band
+
+Two follow-ons to the double-buffer band. Both were anticipated by Decision §3/§4
+("clips carry `y/h`, multiple tracks fall out for free"; "an Image Clip's Filmstrip is
+its one decoded picture tiled") but deferred when the first band shipped main-track-only.
+
+### Image Clips — decode once on the fill thread, not the Compositor's live texture
+
+Wiring Decision §4 revealed two constraints that rule out reusing the Compositor's
+`ImagePass` texture:
+
+1. The Compositor only decodes the image for the clip **active under the playhead**
+   (`inject_image_frames`, gated on `clip_active_on_grid`). Off-playhead images are
+   never decoded, so a Filmstrip reading the Compositor's ImagePass cache would leave
+   every not-yet-scrubbed image blank — exactly what a Filmstrip must not do.
+2. The Compositor's `image_pass_` lives on the Compositor render thread / FBO context;
+   the Filmstrip fill sweep runs on `VideoTrack::film_fill_loop` with its own context.
+   Touching that texture cross-thread/context is unsafe.
+
+**Decision: the fill sweep owns its own `ImagePass` and decodes each Image Clip once
+into the Filmstrip Cache.** The sweep visits every clip regardless of playhead — the
+right driver. For an `is_image` clip it decodes via a fill-thread ImagePass (reusing the
+ImagePass code: stb decode + premultiply + GL upload + downscale-to-max-tex), then
+`enqueue_proxy_texture(ci, source_in, …)`. Because an Image Clip is placed with
+`PlacedClipMap::freeze`, `source_at_timeline` is a constant `source_in`, so this is
+exactly the Freeze shape: one Thumbnail keyed at `source_in`, tiled across the whole
+span, and the ladder-reuse skip makes it decode only once. The render path
+(`filmstrip_sample`) needs **no change** — it never special-cased stills; images were
+blank only because the fill side skipped them (`injected_still → continue`). The sweep's
+skip now branches: **Text stays skipped** (no picture), **Image decodes-once**. Cost:
+one stb decode per image on a background thread (cached), independent of — and duplicate
+to — the Compositor's preview decode (accepted: once per image, off the hot path).
+
+### Overlay / PiP — one Overlay Filmstrip Band, not one band per lane
+
+PiP (ADR-0006) puts media on up to `MAX_OVERLAY_LANES` (=3) Overlay lanes. A
+band-per-lane would be `2×lanes` surfaces (each double-buffered) + 2 for the main track
+— surfaces / EGL contexts / TextureViews that scale with lane count and multiply the
+host state machine.
+
+**Decision: a single Overlay Filmstrip Band (double-buffered = 2 surfaces) spans the
+WHOLE overlay region; the engine tiles each overlay track's clips into it at
+`(x = time, y = lane row)`.** `FilmstripQuad` already carries `dst_x/dst_y/dst_w/dst_h`;
+the Main Band fixes `dst_y=0`, the Overlay Band offsets by the clip's lane row. Total
+Filmstrip surfaces stay constant at **4** (main A/B + overlay A/B) regardless of lane
+count. Each Overlay lane is already its own engine `VideoTrack` with its own Filmstrip
+Cache + gated fill sweep, so the **decode side is unchanged** — only the render/tiling
+side gains the Overlay Band (and the Image-Clip branch above applies to overlay images
+too).
+
+- **Horizontal (time) sync is by shared transform, not a shared surface.** Both bands
+  run off the same `px_per_sec` and anchor logic; the host feeds both the same
+  `scaleX/translationX`, so zoom/scroll stay lockstep. A late re-tile on one band
+  differs only in sharpness, never position (same as the main band's zoom-settle today).
+- **Vertical is independent.** The main track is pinned; the overlay lanes scroll
+  (`laneScrollPx`), so the Overlay Band's vertical scroll is a host `translationY` on its
+  surface pair. This vertical divergence is *why* the two are separate surfaces rather
+  than one tall unified surface: a unified surface could not be simultaneously pinned on
+  top and vertically scrolled below without a per-frame re-tile.
+- **Indexed API grows a band dimension.** `set_filmstrip_surface(k,…)` /
+  `set_filmstrip_anchor(k,…)` generalize from `k ∈ {0,1}` (two buffers of one band) to a
+  (band, buffer) address — Main buffers `{0,1}`, Overlay buffers `{2,3}` — plus a
+  per-lane `y/h` layout push for the Overlay Band (reconnecting Decision §3's per-clip
+  `y/h`, scoped to the Overlay Band; the host owns lane layout, the engine owns tiling).
+
 ## Considered options
 
 - **Host-only CPU filmstrip (`MediaMetadataRetriever`/`MediaCodec` → CPU bitmap →

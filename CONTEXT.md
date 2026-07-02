@@ -531,6 +531,17 @@ render origin, not the live playhead), center (overloaded with the Scrub Window)
 The one pre-rendered strip of tiled Thumbnails the engine draws for a given Filmstrip
 Anchor — several viewports wide so the host can translate it a long way before a
 re-anchor is needed. _Avoid_: filmstrip (the whole feature; a Band is one rendering).
+There are two kinds: the **Main Filmstrip Band** (the main video track, one row) and
+the **Overlay Filmstrip Band** below.
+
+**Overlay Filmstrip Band**:
+A Filmstrip Band that covers the whole overlay region (all 画中画 / PiP lanes) at once,
+tiling each overlay clip at its own lane row (a per-lane `dst_y`) rather than the single
+row a Main Filmstrip Band uses. There is exactly one Overlay Band regardless of how many
+lanes exist, so the Filmstrip surface count stays constant. It shares the Main Band's
+horizontal (time) transform — zoom/scroll stay lockstep — but scrolls vertically on its
+own, because the main track is pinned while overlay lanes scroll. _Avoid_: one band per
+lane (the rejected design; see ADR-0044 and AVF-Demo ADR-0007).
 
 **Anchor Presented**:
 The engine's signal that a Filmstrip Band for a specific Filmstrip Anchor has been

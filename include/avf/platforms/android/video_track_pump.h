@@ -174,6 +174,14 @@ public:
     // owned VideoTrack's Filmstrip Cache fill. No-op until start() opened it.
     void set_filmstrip_view(ClockTime lo, ClockTime hi, int64_t rung_interval_ns);
 
+    // ADR-0044 addendum: forward a live trim PREVIEW (剪映 跟手) to the owned
+    // VideoTrack. No-op on tracks that don't own `clip_id`, so the Compositor
+    // broadcasts. See VideoTrack::set_filmstrip_trim.
+    void set_filmstrip_trim(const std::string& clip_id, bool active,
+                            ClockTime timeline_start, ClockTime source_in,
+                            ClockTime source_out, ClockTime still_duration,
+                            double speed);
+
     // True once start() opened the VideoTrack successfully.
     [[nodiscard]] bool open_ok() const noexcept;
     [[nodiscard]] ClockTime duration() const noexcept;
