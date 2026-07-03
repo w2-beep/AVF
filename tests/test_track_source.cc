@@ -153,6 +153,33 @@ TEST(CacheFloorExact, FloorAboveTargetIsNotExact) {
     EXPECT_FALSE(cache_floor_is_exact(600, 500, 100));
 }
 
+// --- cache_floor_covers_target ---------------------------------------------
+
+TEST(CacheFloorCovers, WithinOneFrameCovers) {
+    // The mid-clip scrub case: floor is ~half a frame below target (66733us vs
+    // 79666us at 33366us/frame). Floor is THE covering frame — HIT ceiling-free.
+    EXPECT_TRUE(cache_floor_covers_target(66'733'000, 79'666'000, 33'366'000));
+    EXPECT_TRUE(cache_floor_covers_target(500, 500, 33'000'000));  // exact pts
+}
+
+TEST(CacheFloorCovers, OneFrameOrMoreDoesNotCover) {
+    // A hole: the successor frame would land at/under target, so floor is stale
+    // and the exact frame must be decoded (or bracketed by a cached ceiling).
+    EXPECT_FALSE(cache_floor_covers_target(0, 33'000'000, 33'000'000));   // == frame
+    EXPECT_FALSE(cache_floor_covers_target(0, 6'366'666'666LL, 33'000'000));  // far
+}
+
+TEST(CacheFloorCovers, NoFloorOrAboveTargetDoesNotCover) {
+    EXPECT_FALSE(cache_floor_covers_target(INT64_MIN, 500, 33'000'000));
+    EXPECT_FALSE(cache_floor_covers_target(600, 500, 33'000'000));  // above target
+}
+
+TEST(CacheFloorCovers, UnknownCadenceDoesNotCover) {
+    // frame_dur unknown -> caller must keep the ceiling requirement.
+    EXPECT_FALSE(cache_floor_covers_target(499, 500, 0));
+    EXPECT_FALSE(cache_floor_covers_target(499, 500, -1));
+}
+
 // --- cache_next_is_contiguous (ADR-0045) -----------------------------------
 
 TEST(CacheNextContiguous, AdjacentFrameIsContiguous) {

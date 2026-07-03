@@ -51,6 +51,14 @@ bool cache_floor_is_exact(int64_t floor_pts, int64_t target_ns,
     return (target_ns - floor_pts) <= tolerance_ns;
 }
 
+bool cache_floor_covers_target(int64_t floor_pts, int64_t target_ns,
+                               int64_t frame_dur_ns) noexcept {
+    if (floor_pts == INT64_MIN) return false;   // nothing cached at/under target
+    if (frame_dur_ns <= 0) return false;         // unknown cadence -> need ceiling
+    if (floor_pts > target_ns) return false;     // not a valid predecessor
+    return (target_ns - floor_pts) < frame_dur_ns;
+}
+
 bool cache_next_is_contiguous(int64_t cursor_pts, int64_t next_pts,
                               int64_t max_gap_ns) noexcept {
     if (next_pts == INT64_MIN) return false;      // nothing cached after cursor

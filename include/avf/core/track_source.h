@@ -84,6 +84,29 @@ enum class SeekLandingPick {
 [[nodiscard]] bool cache_floor_is_exact(int64_t floor_pts, int64_t target_ns,
                                         int64_t tolerance_ns) noexcept;
 
+// True iff the cached floor frame is provably THE frame that covers target —
+// i.e. no undecoded frame can sit between them — so it can be served without any
+// ceiling frame to bracket it. Under CFR the frame after floor lands at
+// floor_pts + frame_dur_ns; if target is less than one frame past floor, that
+// successor is already > target and floor is the covering frame regardless of
+// whether the successor is currently cached.
+//
+// This is why it matters: the fast-path HIT normally also requires a contiguous
+// cached ceiling (> target) to prove floor isn't a stale pre-hole frame. But a
+// back-and-forth scrub that parks mid-clip on an exact frame keeps MISSing when
+// the ceiling gets LRU-evicted by the pump's warm re-prime — each MISS re-decodes
+// the SAME frame (~230ms flush+seek) and flashes a proxy. When floor covers
+// target this gate short-circuits that: floor IS exact, ceiling is unnecessary.
+// (cache_floor_is_exact's 100ms tolerance is deliberately looser and needs the
+// ceiling as backstop; this is the strict, ceiling-free case. at_source_end is
+// the analogous clip-end special case of "no ceiling needed".)
+//
+// floor_pts == INT64_MIN (nothing cached) never covers; a floor above target is
+// not a valid predecessor; frame_dur_ns <= 0 (unknown cadence) returns false so
+// the caller keeps the ceiling requirement.
+[[nodiscard]] bool cache_floor_covers_target(int64_t floor_pts, int64_t target_ns,
+                                             int64_t frame_dur_ns) noexcept;
+
 // True iff the next cached frame after the cursor is its genuine contiguous
 // successor, not a frame from a far disjoint cached region (ADR-0045 multi-GOP
 // retention). The random-access pool can hold several disjoint GOP prefixes, so

@@ -1091,7 +1091,10 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     // GOP 的帧满足——单 GOP 时 T 落在段尾之后本应 MISS 去解码精确帧，多 GOP 却会返回
     // 至多 100ms 陈旧的 floor（帧精度回归）。改用 lookup_after(floor)+contiguity 把“天花板
     // 必须与 floor 同段相邻”这一原有语义补回。floor 落空洞/段尾 → 退回下方 seek+解码。
-    // force_decode 同样跳过此路径，强制精确解码。
+    // 例外（无需天花板即可 HIT）：floor 距 target 不足一帧（cache_floor_covers_target）时，
+    // floor 数学上就是覆盖 target 的那一帧，中间不可能有未解码帧 —— 此时天花板即使被 LRU
+    // 淘汰也照样命中，避免转场附近来回 seek 反复重解同一帧、闪代理帧。at_source_end 是同一
+    // 规则在 clip 末尾的特例。force_decode 同样跳过此路径，强制精确解码。
     constexpr int64_t kFloorExactToleranceNs = 100'000'000LL;  // 100ms (~3 帧@30fps)
     if (!force_decode) {
         int64_t hit_pts = 0;
@@ -1113,10 +1116,18 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         const int64_t dur_ns =
             impl_->duration.is_valid() ? impl_->duration.nanoseconds() : 0;
         const bool at_source_end = dur_ns > 0 && (hit_pts + max_gap >= dur_ns);
+        // Floor-covers-target: floor is within one frame of target, so it is THE
+        // covering frame — no undecoded frame can sit between them and the ceiling
+        // is unnecessary. Fixes the mid-clip back-and-forth scrub that MISSed on
+        // every revisit because the pump's warm re-prime kept LRU-evicting the
+        // ceiling frame, re-decoding the same exact frame and flashing a proxy.
+        const bool floor_covers =
+            cache_floor_covers_target(hit_pts, target_ns, fdur);
         const bool bracketed =
             tex &&
             ((impl_->gl->lookup_after(hit_pts, ceil_pts) && ceil_pts > target_ns &&
               cache_next_is_contiguous(hit_pts, ceil_pts, max_gap)) ||
+             floor_covers ||
              at_source_end);
         if (bracketed &&
             cache_floor_is_exact(hit_pts, target_ns, kFloorExactToleranceNs)) {
