@@ -207,6 +207,19 @@ public:
     // path. The texture must stay valid until the next present request.
     void present_external_2d(uint32_t texture, int32_t width, int32_t height) noexcept;
 
+    // The composite output texture the render thread is CURRENTLY sampling for
+    // a scrub present (0 when idle). The Compositor consults this before it
+    // reuses a ring-buffer output texture: it must never clear/redraw the slot
+    // the sink is mid-blitting, or the sink samples a half-cleared (black)
+    // texture and flashes a black frame — the exact race behind the
+    // transition-scrub flash (compositor laps the lagging sink and clears the
+    // very texture being presented). Set on the render thread around the draw;
+    // read cross-thread by the Compositor. Acquire/release paired with the
+    // draw so a non-zero value seen here means that texture is live.
+    uint32_t presenting_texture() const noexcept {
+        return presenting_tex_.load(std::memory_order_acquire);
+    }
+
     // Present a black frame (clear the window to opaque black + swap). Used to
     // render timeline gaps between clips, where no track contributes a frame
     // (issue 0012). Same thread-safe stash-and-wake contract as
@@ -454,6 +467,10 @@ private:
     std::atomic<int32_t>  scrub_w_{0};
     std::atomic<int32_t>  scrub_h_{0};
     std::atomic<bool>     scrub_pending_{false};
+    // The composite output texture the render thread is actively blitting right
+    // now (0 = idle). Published by maybe_present_scrub_ around the draw so the
+    // Compositor's ring reuse can skip it (see presenting_texture()).
+    std::atomic<uint32_t> presenting_tex_{0};
     // When set alongside scrub_pending_, the next scrub present clears to black
     // (a timeline gap) instead of drawing scrub_tex_ (issue 0012).
     std::atomic<bool>     scrub_black_{false};

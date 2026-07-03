@@ -1070,6 +1070,10 @@ bool AndroidGLVideoSink::maybe_present_scrub_() {
     const uint32_t t = scrub_tex_.load(std::memory_order_acquire);
     if (!t) return false;
     set_render_stage_(RenderStage::Draw);
+    // Publish the texture we are about to sample so the Compositor's ring
+    // reuse skips this slot for the duration of the blit (prevents the
+    // compositor lapping us and clearing the texture mid-draw → black flash).
+    presenting_tex_.store(t, std::memory_order_release);
     const bool drew = draw_external_2d_(t);
     GLenum gl_err = glGetError();
     if (drew) {
@@ -1077,6 +1081,8 @@ bool AndroidGLVideoSink::maybe_present_scrub_() {
         eglSwapBuffers(egl_display_, egl_surface_);
         external_presented_.fetch_add(1, std::memory_order_release);
     }
+    // Blit + swap done: release the slot so the compositor can reuse it.
+    presenting_tex_.store(0, std::memory_order_release);
     set_render_stage_(RenderStage::Idle);
     AVF_INFO(TAG, "scrub present: tex=%u %dx%d drew=%d gl_err=0x%x", t,
              scrub_w_.load(), scrub_h_.load(), drew ? 1 : 0, gl_err);

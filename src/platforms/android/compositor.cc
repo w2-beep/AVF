@@ -116,8 +116,8 @@ public:
 
         if (!ctx_.init(share_display, share_context)) return false;
 
-        glGenTextures(2, out_tex_);
-        for (int i = 0; i < 2; ++i) {
+        glGenTextures(kNumOutTex, out_tex_);
+        for (int i = 0; i < kNumOutTex; ++i) {
             glBindTexture(GL_TEXTURE_2D, out_tex_[i]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w_, out_h_, 0, GL_RGBA,
                          GL_UNSIGNED_BYTE, nullptr);
@@ -143,8 +143,8 @@ public:
         ctx_.release();
 
         initialised_ = true;
-        AVF_INFO(TAG, "FBO init ok: %dx%d (out_tex=%u,%u)", out_w_, out_h_,
-                 (unsigned)out_tex_[0], (unsigned)out_tex_[1]);
+        AVF_INFO(TAG, "FBO init ok: %dx%d (out_tex=%u..%u)", out_w_, out_h_,
+                 (unsigned)out_tex_[0], (unsigned)out_tex_[kNumOutTex - 1]);
         return true;
     }
 
@@ -172,10 +172,26 @@ public:
     }
 
     // 开始复合，将FBO绑定到out_tex_，并设置视口为out_w_和out_h_。
-    // Flip to the other output texture FIRST so this composite never clears
-    // the texture the sink most recently received (issue 2 / step flash).
-    void begin() {
-        out_idx_ = 1 - out_idx_;
+    // Advance to the next ring texture FIRST so this composite never clears a
+    // texture the sink may still be presenting. A fixed ring alone is NOT
+    // enough: the sink and the compositor run on unsynchronised threads, so a
+    // lagging sink (stalled behind a cache-miss decode during an aggressive
+    // scrub) can be mid-blitting an output texture while the compositor laps
+    // the ring and glClears that very texture to black — the sink then samples
+    // a half-cleared surface and flashes one black frame (proven: same output
+    // texture reads px_blk=0 yet the window comes out black, then draws fine
+    // 3ms later). `held_tex` is the texture the sink reports it is actively
+    // presenting right now (0 when idle); we skip it (and the just-published
+    // slot) so the in-flight texture is never reused mid-draw. With kNumOutTex
+    // slots and at most two to avoid, a free slot always exists.
+    void begin(uint32_t held_tex) {
+        const int prev = out_idx_;
+        for (int step = 0; step < kNumOutTex; ++step) {
+            out_idx_ = (out_idx_ + 1) % kNumOutTex;
+            if (out_idx_ == prev) continue;                 // never the just-published slot
+            if (held_tex && out_tex_[out_idx_] == held_tex) continue;  // never the in-flight slot
+            break;
+        }
         bind_for_blend();
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -457,8 +473,8 @@ public:
         if (fbo_)     glDeleteFramebuffers(1, &fbo_);
         quad_.teardown();
         if (program_) glDeleteProgram(program_);
-        if (out_tex_[0] || out_tex_[1]) glDeleteTextures(2, out_tex_);
-        out_tex_[0] = out_tex_[1] = 0;
+        if (out_tex_[0]) glDeleteTextures(kNumOutTex, out_tex_);
+        for (int i = 0; i < kNumOutTex; ++i) out_tex_[i] = 0;
         for (auto& kv : effect_progs_) {
             if (kv.second.program) glDeleteProgram(kv.second.program);
         }
@@ -648,18 +664,22 @@ private:
     GLint      a_pos_     = -1;
     GLint      a_uv_      = -1;
     GLuint     fbo_     = 0;
-    // Double-buffered composite output (issue 2 / step flash-black). The
-    // sink reads output_texture() from its own GL context; if the next
-    // composite's glClear lands on the SAME texture while the sink is still
-    // sampling it cross-context, the sink reads a half-cleared (black)
-    // surface. Stepping reliably hits this because each step fires two
-    // presents ~1ms apart (the step's own present + the R2 repaint when the
-    // freshly-decoded exact frame lands), so the second composite clears the
-    // texture the sink just received. Alternating between two textures means
-    // the texture being cleared is never the one most recently handed to the
-    // sink. (glFinish in end() still guarantees the producer's own render is
+    // Ring-buffered composite output (issue 2 / step flash-black, and the
+    // transition-scrub flash-black). The sink reads output_texture() from its
+    // own GL context; if a later composite's glClear lands on the SAME texture
+    // while the sink is still sampling it cross-context, the sink reads a
+    // half-cleared (black) surface and flashes one black frame. A fixed ring
+    // only lowers the odds — the sink and compositor run on unsynchronised
+    // threads, so a sink stalled behind a cache-miss decode during an
+    // aggressive scrub can be lapped and have its in-flight texture cleared.
+    // The real guarantee is the handshake in begin(held_tex): it skips the
+    // texture the sink reports it is actively presenting, so the in-flight
+    // slot is never reused mid-draw. kNumOutTex only needs enough slots that a
+    // free one always exists after skipping the in-flight + just-published
+    // ones. (glFinish in end() still guarantees the producer's own render is
     // GPU-complete before present.)
-    GLuint     out_tex_[2] = {0, 0};
+    static constexpr int kNumOutTex = 4;
+    GLuint     out_tex_[kNumOutTex] = {0, 0, 0, 0};
     int        out_idx_ = 0;   // index currently bound for compositing
     int        out_w_   = 0;
     int        out_h_   = 0;
@@ -957,6 +977,13 @@ struct Compositor::Impl {
     // can wake on a late exact decode (R2 in ADR-0013) and converge proxy →
     // exact in place during paused interactive seek.
     std::function<void()>           frame_ready_cb;
+
+    // Queries the composite output texture the sink is CURRENTLY presenting
+    // (0 when idle), so execute_plan's ring reuse skips that slot and never
+    // clears a texture mid-blit (the transition-scrub black flash). Set by the
+    // editor to poll AndroidGLVideoSink::presenting_texture(); unset = 0 = no
+    // constraint (host tests, export).
+    std::function<uint32_t()>       held_texture_query;
 
     // Scrub Window state (ADR-0015). The Compositor is the single owner of
     // the timeline-time window state and fans it out to each VideoTrack on
@@ -1763,7 +1790,8 @@ struct Compositor::Impl {
         // from a torn-down clip's GlFrameCache are freed within a frame even
         // when no source is actively capturing (idle hold-last / post-edit).
         gl_reaper_drain(egl_share);
-        fbo->begin();
+        const uint32_t held_tex = held_texture_query ? held_texture_query() : 0;
+        fbo->begin(held_tex);
 
         bool any_drawn = false;
         for (const auto& tr : plan.tracks) {
@@ -2503,6 +2531,10 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
     return ok();
 }
 
+void Compositor::set_held_texture_query(std::function<uint32_t()> q) {
+    impl_->held_texture_query = std::move(q);
+}
+
 void Compositor::set_frame_ready_callback(std::function<void()> cb) {
     impl_->frame_ready_cb = cb;
     for (auto& t : impl_->tracks) {
@@ -2775,11 +2807,12 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     all_eos = true;
     std::vector<CachedFrame> frames(impl_->tracks.size());
     // P1 of ADR-0013: per-track, prefer the pump's decoded ring frame when it
-    // is within tolerance of t (exact, full-res); else fall back to the
-    // nearest Proxy Frame from the track's Scrub Cache (non-blocking,
-    // read-only); else hold-last; else black. Tolerance starts at 200ms — a
-    // proxy beats a far-off ring frame, but a frame within the tick's
-    // composition window IS the exact frame and should not be replaced.
+    // is within tolerance of t (exact, full-res); else hold the previous exact
+    // frame if available; else fall back to the nearest Proxy Frame from the
+    // track's Scrub Cache (non-blocking, read-only); else black. A single proxy
+    // tick at a transition boundary is visibly worse than a one-tick hold-last
+    // because the partner side is a full-res frozen frame. A frame within the
+    // tick's composition window IS the exact frame and should not be replaced.
     // Underrun grace (ADR-0017): only consulted when the sampled frame is NOT
     // bracketed by the decoded ring (t at/beyond ring max). A bracketed frame is
     // exact at any Speed — so this fixed tolerance no longer mis-fires on

@@ -236,6 +236,15 @@ public:
     // the editor side). Pass nullptr to clear.
     void set_frame_ready_callback(std::function<void()> cb);
 
+    // Wire a query for the composite output texture the preview sink is
+    // CURRENTLY presenting (0 when idle). execute_plan consults it before
+    // reusing a ring output texture and skips the in-flight slot, so the
+    // compositor never clears a texture the sink is mid-blitting (the
+    // transition-scrub black flash). The query runs on the timeline worker
+    // thread (same as sample_composite) and must be cheap + thread-safe
+    // (an atomic load of the sink's presenting texture). Pass nullptr to clear.
+    void set_held_texture_query(std::function<uint32_t()> q);
+
     void         play();
     void         pause();
     // SYNCHRONOUS: prime every pump's decoder for contiguous forward play at

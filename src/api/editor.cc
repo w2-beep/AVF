@@ -1695,6 +1695,12 @@ void Editor::Impl::setup_compositor(
         impl->tl_repaint_request = true;
         impl->tl_cv.notify_all();
     });
+    // Let the compositor's ring reuse skip the output texture the preview sink
+    // is actively blitting, so it never clears a texture mid-present (the
+    // transition-scrub black flash). Cheap atomic load on the timeline worker.
+    android::AndroidGLVideoSink* sink = vsink;
+    tl_comp->set_held_texture_query(
+        [sink]() -> uint32_t { return sink ? sink->presenting_texture() : 0; });
 }
 
 Result<void> Editor::Impl::start_workers(
