@@ -1899,27 +1899,39 @@ struct Compositor::Impl {
             }
             any_drawn = true;
         }
+        if (!any_drawn) { fbo->end(); return false; }
+
+        // Global Effect Track spans run on the composited frame, after all
+        // tracks have been blended. apply_effect writes into the effect
+        // ping-pong target (effect_tex_), NOT the ring output slot. If we
+        // handed that ping-pong straight to the sink (as this used to), we'd
+        // reopen the cross-thread black flash for effected previews: the sink
+        // samples effect_tex_ while the NEXT composite's apply_effect clears it
+        // to black and overwrites it — the exact race the out_tex_ ring +
+        // begin() handshake was built to close, but effect_tex_ is outside that
+        // protection. So resolve the final effect result BACK into the ring
+        // slot before end(): the texture published to the sink is ALWAYS a ring
+        // slot (handshake-protected), and the end() glFinish still barriers the
+        // last write. (bind_for_blend + blit_2d mirrors how the transition
+        // mixed result is folded into the ring above.)
+        uint32_t fx_out = fbo->output_texture();
+        for (const auto& inst : plan.global_fx) {
+            const GLEffect* e = find_effect_def(inst.name);
+            if (!e) continue;
+            const uint32_t res = fbo->apply_effect(fx_out, *e, inst);
+            if (res) fx_out = res;
+        }
+        if (fx_out != fbo->output_texture()) {
+            fbo->bind_for_blend();
+            fbo->blit_2d(fx_out, 1.0f);
+        }
         fbo->end();
-        if (!any_drawn) return false;
 
         out.texture = fbo->output_texture();
         out.width   = fbo->output_width();
         out.height  = fbo->output_height();
         out.pts     = plan.grid_t;        // ADR-0016: grid time is authoritative
         out.black   = false;
-
-        // Global Effect Track spans run on the composited frame, after all
-        // tracks have been blended.
-        for (const auto& inst : plan.global_fx) {
-            const GLEffect* e = find_effect_def(inst.name);
-            if (!e) continue;
-            if (!fbo->make_current()) break;
-            const uint32_t res = fbo->apply_effect(out.texture, *e, inst);
-            if (res) {
-                out.texture = res;
-                out.black   = false;
-            }
-        }
         return true;
     }
 
