@@ -238,10 +238,21 @@ struct VideoTrackPump::Impl {
     }
 
     void do_seek(ClockTime t, uint64_t seq) {
-        {
-            std::lock_guard<std::mutex> lk(ring_mu);
-            ring.clear();
-        }
+        // Decode-first, swap-when-ready (same discipline as do_warm): do NOT clear
+        // the ring up front. An empty ring makes sample() return got=0 for the
+        // tick(s) between this seek and get_frame_at landing on the worker thread;
+        // the Compositor then falls back to a low-res Scrub-Cache proxy. That is
+        // the visible "scrub goes soft then snaps sharp on stop", and at a
+        // transition boundary the one-side-proxy vs full-res frozen snapshot
+        // mismatch reads as an occasional flash. Keeping the previously committed
+        // full-res frame resident lets sample() return the nearest sharp frame in
+        // that window instead; set_playhead()'s eviction already retires frames
+        // that fell behind the moved playhead (so the ring never accumulates), and
+        // push_frame() below swaps the exact frame in once it lands. A genuinely
+        // stale held frame (fast drag outrunning decode, >tolerance from t) still
+        // fails preview_is_exact() and routes to the proxy, so fast scrub stays
+        // finger-tracked rather than showing old content (ADR-0013).
+        //
         // A seek repositions the cursor: the next forward advance starts fresh,
         // so forget the previous step's floor (else it could false-trigger the
         // freeze guard on the first advance after a backward step / scrub).

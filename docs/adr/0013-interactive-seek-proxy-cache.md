@@ -159,6 +159,49 @@ budget.
 - Tolerance for "exact enough" (proxy vs decoded at render time) is a new tuning
   knob; starting point ~200ms, to be validated.
 
+## Amendment — `do_seek` keeps the last full-res frame through the decode window
+
+The original flow (this ADR's Context, and the "P2 rejected" note) had each pump
+**clear its ring up front** on seek, then kick the async decode. That opens a
+window: for the tick(s) between the seek and `get_frame_at` landing on the worker
+thread, `sample()` returns `got=0` (empty ring), so the render-time fallback (P1)
+reaches for a Scrub-Cache **proxy** every single seek — even when the exact frame
+is milliseconds away. On a slow back-and-forth scrub this is the constant
+`exact→proxy→exact` flip (the "scrub goes soft, snaps sharp on stop"), and inside
+a **transition** it is the user-visible flash: the live side draws a low-res proxy
+(e.g. 405×720) against the full-res frozen snapshot (1080×1920) — a one-frame
+resolution mismatch.
+
+**Decision:** `do_seek` no longer clears the ring pre-emptively. It decodes first
+and lets `push_frame()` swap the exact frame in once it lands (the same
+decode-first discipline `do_warm` already uses). The previously committed full-res
+frame stays resident, so during the decode window `sample()` returns the **nearest
+sharp frame** instead of nothing. `set_playhead()`'s playhead-driven eviction
+already retires frames that fell behind the moved playhead, so the ring does not
+accumulate.
+
+This does **not** abandon the proxy: the exact-tolerance in `preview_is_exact`
+(~200ms) still gates it. A slow scrub keeps the held frame within tolerance → it
+counts as exact → sharp, no flash. A **fast drag that outruns decode** leaves the
+held frame >tolerance from `T` → it fails the exact test → the fallback still
+serves the fresh proxy, so fast scrub stays finger-tracked rather than showing an
+old sharp frame. The proxy window collapses to exactly the case it was meant for
+(decode genuinely can't keep up), instead of firing on every seek.
+
+**Present-time bounded wait (the primary fix).** The keep-ring change alone was
+insufficient: on a *backward* scrub the held ring frame is hundreds of ms *ahead*
+of the new target, so it fails the tolerance and the interactive present still
+drew a proxy for the one tick before the exact landed (~2ms later, a GlFrameCache
+hit). That single proxy tick, when it straddles a vsync, is the occasional
+transition flash. So the interactive-seek present now takes the **same bounded
+wait the committed seek uses, capped at ~one 60Hz frame (16ms)**:
+`seek() → wait_pumps_ready(16) → present_at()`. `wait_pumps_ready` returns the
+instant the frame is ready, so a cache-hit landing presents the exact frame
+directly with no added latency and no proxy tick; a genuine cache miss times out
+in ≤16ms and presents the proxy as before, then R2 converges — fast scrub into
+undecoded territory stays responsive. The committed path keeps its 600ms cap
+(it must wait out a full keyframe decode).
+
 ## Open questions (deferred, not yet decided)
 
 - Exact tolerance value for the exact-vs-proxy render decision (starting point

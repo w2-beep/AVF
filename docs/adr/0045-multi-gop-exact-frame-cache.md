@@ -159,6 +159,17 @@ targets): `MAX_FORWARD_FRAMES ≈ 1 typical GOP (~30–60 frames)`, `FLUSH_EQUIV
   floor's immediate cached successor to be contiguous (`cache_next_is_contiguous`)
   and `> T`, restoring the "floor genuinely brackets T within its own decoded run"
   guarantee. Frame accuracy is unchanged from ADR-0002.
+  - **Clip-end exception.** The successor requirement over-rejects at the source's
+    LAST frame: there `lookup_after` fails not because of a hole but because no
+    later frame exists, so a bracket-only gate re-decodes the final frame on every
+    revisit. A back-and-forth scrub whose turn-around sits on that frame (a
+    transition tail at the clip end) then paid a full flush+seek+decode (~230ms) —
+    and showed a proxy — on each pass (observed as transition "jitter"). The gate
+    therefore also accepts the floor when it is within a frame-gap of the source
+    duration (`hit_pts + max_gap >= duration`); `cache_floor_is_exact` still
+    requires `target≈floor`, so a genuine mid-clip hole (floor far from `T`) is
+    unaffected and still MISSes. This is exact (the last frame IS the answer for
+    any `T ≥ it`), so frame accuracy is preserved.
 - **Forward read-ahead must be contiguity-checked.** With multiple disjoint GOP
   prefixes resident, the streaming read-ahead (`advance_next`'s `lookup_after`,
   a *global* "smallest cached pts > cursor") can land in a far GOP when the

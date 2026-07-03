@@ -1100,10 +1100,24 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
         const int64_t max_gap =
             (fdur > 0) ? (fdur * kContiguousGapFrames) : kContiguousGapFallbackNs;
         uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
+        // Clip-end exception: the floor frame legitimately has NO cached successor
+        // when it is the source's LAST frame — lookup_after fails not because of a
+        // hole (a later GOP not yet decoded) but because no later frame exists at
+        // all. Re-decoding there is futile: the seek+decode below just lands on the
+        // same last frame. Without this, a back-and-forth scrub whose turn-around
+        // sits on the final frame (e.g. a transition tail at the clip's end) MISSes
+        // and pays a full flush+seek+decode (~230ms) on EVERY revisit, showing a
+        // proxy each time — the transition jitter. cache_floor_is_exact below still
+        // requires target≈floor, so a genuine mid-clip hole (floor far from target)
+        // is unaffected and still MISSes to decode the exact frame.
+        const int64_t dur_ns =
+            impl_->duration.is_valid() ? impl_->duration.nanoseconds() : 0;
+        const bool at_source_end = dur_ns > 0 && (hit_pts + max_gap >= dur_ns);
         const bool bracketed =
-            tex && impl_->gl->lookup_after(hit_pts, ceil_pts) &&
-            ceil_pts > target_ns &&
-            cache_next_is_contiguous(hit_pts, ceil_pts, max_gap);
+            tex &&
+            ((impl_->gl->lookup_after(hit_pts, ceil_pts) && ceil_pts > target_ns &&
+              cache_next_is_contiguous(hit_pts, ceil_pts, max_gap)) ||
+             at_source_end);
         if (bracketed &&
             cache_floor_is_exact(hit_pts, target_ns, kFloorExactToleranceNs)) {
             AVF_INFO(TAG, "get_frame_at %lldus: cache HIT tex=%u pts=%lldus",

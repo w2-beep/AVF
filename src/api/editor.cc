@@ -973,12 +973,25 @@ void Editor::Impl::timeline_loop() {
             // target than the ruler already shows, producing the start-of-slide
             // "shake". See ADR-0044.
             tl_comp->seek(ClockTime(g), seek_interactive);
-            // 如果 seek 是交互式的，则不等待泵准备好。
             if (!seek_interactive) {
                 // 等待足够长的时间，以便一个向后精确解码（关键帧seek + 向前解码，通常300-500ms）能够到达，
                 // 以便在呈现之前显示精确帧，所以一个提交的landing直接显示精确帧而不是一个粗略的代理，这个代理随后会明显收敛。
                 // wait_pumps_ready 返回早于目标帧准备好，所以向前/缓存的landing保持快速。
                 tl_comp->wait_pumps_ready(/*timeout_ms=*/600);
+            } else {
+                // Interactive scrub: a SHORT bounded wait (≈ one 60Hz frame). On a
+                // back-and-forth drag the target usually revisits an already-decoded
+                // position, so get_frame_at is a GlFrameCache HIT that lands in ~2ms
+                // — wait_pumps_ready returns immediately and present_at draws the
+                // exact full-res frame directly. Without it, present_at runs the same
+                // tick the seek was queued, before the ~2ms landing, so it draws a
+                // low-res Scrub-Cache proxy for one tick and R2 (frame-ready) re-
+                // presents the exact a moment later; that one proxy tick straddling a
+                // vsync is the occasional transition flash (live proxy 405×720 vs
+                // full-res frozen snapshot). A genuine cache MISS (fast drag into
+                // undecoded territory) times out fast and still presents the proxy,
+                // then converges — so fast scrub stays finger-tracked (ADR-0013).
+                tl_comp->wait_pumps_ready(/*timeout_ms=*/16);
             }
             tick_pts_ns = g;
             present_at(ClockTime(g));
