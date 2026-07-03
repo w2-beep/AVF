@@ -57,12 +57,19 @@ TEST(PreviewSamplePolicy, NoPtsDistanceIsNotExact) {
 
 // ---- fallback priority ----------------------------------------------------
 
-TEST(PreviewSamplePolicy, FallbackPrefersProxy) {
+TEST(PreviewSamplePolicy, FallbackPrefersProxyOverHoldLast) {
+    // Interactive-seek smoothness: prefer the Scrub-Cache proxy at the seeked
+    // position (converging to exact via a frame-ready repaint) over freezing on
+    // the previous position's exact frame.
     EXPECT_EQ(preview_fallback(true, true, true), PreviewFallback::kProxy);
 }
 
 TEST(PreviewSamplePolicy, FallbackHoldLastWhenNoProxy) {
     EXPECT_EQ(preview_fallback(false, true, true), PreviewFallback::kHoldLast);
+}
+
+TEST(PreviewSamplePolicy, FallbackProxyWhenNoLast) {
+    EXPECT_EQ(preview_fallback(true, false, true), PreviewFallback::kProxy);
 }
 
 TEST(PreviewSamplePolicy, FallbackColdAcceptWhenNoProxyNoLast) {

@@ -34,9 +34,13 @@ namespace avf {
                                     int64_t tolerance_ns) noexcept;
 
 // Fallback source when the sampled frame is NOT exact, in priority order:
-// a Scrub-Cache proxy if one is available, else the previous exact frame
-// (hold-last), else whatever the pump returned even if stale (cold-accept,
-// avoids a black flash at cold start), else black.
+// a Scrub-Cache proxy if one exists at the seeked position, else the previous
+// exact frame (hold-last), else whatever the pump returned even if stale
+// (cold-accept, avoids a black flash at cold start), else black. Proxy wins over
+// hold-last so an interactive seek always shows SOMETHING at the target position
+// immediately (a low-res proxy that then converges to exact via a frame-ready
+// repaint, ADR-0013 R2) rather than freezing on the previous position's frame —
+// smoothness/responsiveness during scrub is the priority.
 enum class PreviewFallback { kProxy, kHoldLast, kColdAccept, kBlack };
 
 [[nodiscard]] PreviewFallback preview_fallback(bool proxy_available,
