@@ -983,5 +983,36 @@ ClockTime FfmpegDemux::duration() const noexcept {
     return ClockTime::from_microseconds(fmt_ctx_->duration);
 }
 
+ClockTime FfmpegDemux::floor_keyframe(ClockTime target) const noexcept {
+    if (!fmt_ctx_ || video_stream_index_ < 0) return kClockTimeNone;
+    AVStream* s = fmt_ctx_->streams[video_stream_index_];
+    if (!s) return kClockTimeNone;
+    // Public index API (lavf 59+/ffmpeg 5.0): no direct index_entries access.
+    if (avformat_index_get_entries_count(s) <= 0) return kClockTimeNone;
+
+    const int64_t want_ts =
+        av_rescale_q(target.is_valid() ? target.nanoseconds() : 0,
+                     AVRational{1, 1'000'000'000}, s->time_base);
+    int idx = av_index_search_timestamp(s, want_ts, AVSEEK_FLAG_BACKWARD);
+    if (idx < 0) idx = 0;  // target before the first index entry -> first keyframe
+    const AVIndexEntry* e = avformat_index_get_entry(s, idx);
+    if (!e || e->timestamp == AV_NOPTS_VALUE) return kClockTimeNone;
+
+    const int64_t kf_ns =
+        av_rescale_q(e->timestamp, s->time_base, AVRational{1, 1'000'000'000});
+    return ClockTime(kf_ns);
+}
+
+int64_t FfmpegDemux::video_frame_duration_ns() const noexcept {
+    if (!fmt_ctx_ || video_stream_index_ < 0) return 0;
+    AVStream* s = fmt_ctx_->streams[video_stream_index_];
+    if (!s) return 0;
+    AVRational fr = s->avg_frame_rate;
+    if (fr.num <= 0 || fr.den <= 0) fr = s->r_frame_rate;
+    if (fr.num <= 0 || fr.den <= 0) return 0;
+    // Frame period = den/num seconds -> ns.
+    return av_rescale_q(1, AVRational{fr.den, fr.num}, AVRational{1, 1'000'000'000});
+}
+
 }  // namespace ffmpeg
 }  // namespace avf

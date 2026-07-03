@@ -75,6 +75,16 @@ public:
 
     [[nodiscard]] ClockTime duration() const noexcept;
 
+    // The greatest video keyframe pts <= `target` from the container's index
+    // (ADR-0045), or kClockTimeNone when no usable index exists (indexless
+    // containers) — the caller then degrades to an ordinary keyframe seek. Read
+    // only; call while the read task is parked (get_frame_at holds it paused).
+    [[nodiscard]] ClockTime floor_keyframe(ClockTime target) const noexcept;
+
+    // Nominal video frame duration in nanoseconds from the stream's frame rate,
+    // or 0 when unknown. Used to compare forward-decode vs seek cost (ADR-0045).
+    [[nodiscard]] int64_t video_frame_duration_ns() const noexcept;
+
     // Public seek entry point. Queues a backward-search seek to the given
     // position; the next iteration of the read loop applies it and fans
     bool seek(ClockTime position, uint32_t seqnum = 0);

@@ -22,6 +22,55 @@ TEST(FramePoolPolicy, TextureReusableOnlyWhenUnreferenced) {
     EXPECT_FALSE(frame_texture_reusable(2));
 }
 
+// --- byte budget + GOP-aware LRU eviction (ADR-0045) -----------------------
+
+TEST(FramePoolPolicy, OverBudgetOnlyWhenStrictlyExceeded) {
+    EXPECT_FALSE(frame_pool_over_budget(0, 256));
+    EXPECT_FALSE(frame_pool_over_budget(256, 256));   // exactly at budget is OK
+    EXPECT_TRUE(frame_pool_over_budget(257, 256));
+}
+
+TEST(FramePoolPolicy, LruGroupPicksSmallestStamp) {
+    // Two resident groups: A (stamp 1) older than B (stamp 2). A must go first.
+    std::vector<int64_t> groups = {1000, 1000, 2000, 2000};
+    std::vector<int64_t> stamps = {1, 1, 2, 2};
+    EXPECT_EQ(frame_pool_lru_group(groups.data(), stamps.data(), groups.size(),
+                                   /*protect=*/INT64_MIN),
+              1000);
+}
+
+TEST(FramePoolPolicy, LruGroupNeverEvictsProtectedGroup) {
+    // The oldest group (1000) is the one being filled → protect it; evict 2000.
+    std::vector<int64_t> groups = {1000, 1000, 2000, 2000};
+    std::vector<int64_t> stamps = {1, 1, 2, 2};
+    EXPECT_EQ(frame_pool_lru_group(groups.data(), stamps.data(), groups.size(),
+                                   /*protect=*/1000),
+              2000);
+}
+
+TEST(FramePoolPolicy, LruGroupReturnsSentinelWhenOnlyProtectedRemains) {
+    // Every resident frame belongs to the protected (currently-filling) group:
+    // no whole group can be evicted → sentinel, caller FIFO-trims instead.
+    std::vector<int64_t> groups = {1000, 1000, 1000};
+    std::vector<int64_t> stamps = {5, 5, 5};
+    EXPECT_EQ(frame_pool_lru_group(groups.data(), stamps.data(), groups.size(),
+                                   /*protect=*/1000),
+              INT64_MIN);
+}
+
+TEST(FramePoolPolicy, LruGroupThreeGroupsMiddleProtected) {
+    // Groups A(1) B(2) C(3); B protected. A is the LRU unprotected group.
+    std::vector<int64_t> groups = {10, 20, 20, 30, 30, 30};
+    std::vector<int64_t> stamps = {1, 2, 2, 3, 3, 3};
+    EXPECT_EQ(frame_pool_lru_group(groups.data(), stamps.data(), groups.size(),
+                                   /*protect=*/20),
+              10);
+}
+
+TEST(FramePoolPolicy, LruGroupEmptyPool) {
+    EXPECT_EQ(frame_pool_lru_group(nullptr, nullptr, 0, INT64_MIN), INT64_MIN);
+}
+
 // --- pts queries -----------------------------------------------------------
 
 TEST(FramePoolPolicy, LatestLePicksLargestNotExceeding) {

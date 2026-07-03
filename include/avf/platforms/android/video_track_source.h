@@ -190,6 +190,11 @@ public:
     [[nodiscard]] bool pool_leases_unique() const noexcept;
 
 private:
+    // advance_next() body assuming impl_->get_mu is already held by the caller.
+    // get_frame_at()'s forward-decode path (ADR-0045) reuses it in a loop to
+    // stream forward to a nearby target without releasing the lock.
+    Result<void> advance_next_locked(CachedFrame& out, bool& reached_eos);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

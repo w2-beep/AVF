@@ -152,3 +152,91 @@ TEST(CacheFloorExact, FloorAboveTargetIsNotExact) {
     // Defensive: a "floor" above target is not a valid predecessor.
     EXPECT_FALSE(cache_floor_is_exact(600, 500, 100));
 }
+
+// --- cache_next_is_contiguous (ADR-0045) -----------------------------------
+
+TEST(CacheNextContiguous, AdjacentFrameIsContiguous) {
+    // Next decoded frame ~1 frame duration ahead, within the gap bound.
+    EXPECT_TRUE(cache_next_is_contiguous(1'000'000'000, 1'033'000'000, 100'000'000));
+    EXPECT_TRUE(cache_next_is_contiguous(1'000'000'000, 1'100'000'000, 100'000'000));  // == gap
+}
+
+TEST(CacheNextContiguous, FarGopFrameIsNotContiguous) {
+    // The regression case: cursor at end of GOP A (~2s), nearest cached-after is
+    // GOP B many seconds ahead. Must be rejected so the caller streams forward.
+    EXPECT_FALSE(cache_next_is_contiguous(2'000'000'000, 10'000'000'000, 100'000'000));
+    EXPECT_FALSE(cache_next_is_contiguous(1'000'000'000, 1'200'000'000, 100'000'000));  // just over
+}
+
+TEST(CacheNextContiguous, NothingAfterIsNotContiguous) {
+    EXPECT_FALSE(cache_next_is_contiguous(1'000'000'000, INT64_MIN, 100'000'000));
+}
+
+TEST(CacheNextContiguous, NoCursorAcceptsEarliest) {
+    // Very first advance after open: no cursor, accept the earliest cached frame.
+    EXPECT_TRUE(cache_next_is_contiguous(INT64_MIN, 0, 100'000'000));
+    EXPECT_TRUE(cache_next_is_contiguous(INT64_MIN, 5'000'000'000, 100'000'000));
+}
+
+TEST(CacheNextContiguous, NonSuccessorIsNotContiguous) {
+    EXPECT_FALSE(cache_next_is_contiguous(1'000'000'000, 1'000'000'000, 100'000'000));  // equal
+    EXPECT_FALSE(cache_next_is_contiguous(1'000'000'000, 900'000'000, 100'000'000));    // behind
+}
+
+// --- seek_prefer_forward_decode (ADR-0045) ---------------------------------
+
+namespace {
+// 30fps cadence; conservative knobs used at the call site.
+constexpr int64_t kDur = 33'000'000;   // ~33ms/frame
+constexpr int64_t kMaxFwd = 60;        // ~1 GOP hard cap
+constexpr int64_t kFlushEq = 2;        // ~45ms flush ≈ 1-2 frames
+}  // namespace
+
+TEST(PreferForward, SameGopForwardStreamsForward) {
+    // k==0: keyframe is at/before the cursor, so forward always beats seek.
+    const int64_t cursor = 10 * kDur, target = 15 * kDur, kf = 8 * kDur;
+    EXPECT_TRUE(seek_prefer_forward_decode(cursor, target, kf, kDur,
+                                           kMaxFwd, kFlushEq));
+}
+
+TEST(PreferForward, JustAcrossBoundaryStillForward) {
+    // k>=1 but cursor is only ~1 frame before the boundary → flush not worth it.
+    const int64_t kf = 12 * kDur;                 // boundary between cursor,target
+    const int64_t cursor = 11 * kDur, target = 13 * kDur;
+    // fwd = 2 ; from_kf = 1 ; 2 <= flush(2)+1 → forward.
+    EXPECT_TRUE(seek_prefer_forward_decode(cursor, target, kf, kDur,
+                                           kMaxFwd, kFlushEq));
+}
+
+TEST(PreferForward, FarBehindBoundarySeeks) {
+    // cursor far before a boundary near target → seek (K..target) is cheaper.
+    const int64_t kf = 40 * kDur;
+    const int64_t cursor = 10 * kDur, target = 41 * kDur;
+    // fwd = 31 ; from_kf = 1 ; 31 <= 2+1? no → seek.
+    EXPECT_FALSE(seek_prefer_forward_decode(cursor, target, kf, kDur,
+                                            kMaxFwd, kFlushEq));
+}
+
+TEST(PreferForward, BeyondHardCapSeeks) {
+    // Even if the cost formula favoured forward, the hard cap forces a seek.
+    const int64_t cursor = 0, target = 200 * kDur, kf = 0;  // k==0 (would-be forward)
+    EXPECT_FALSE(seek_prefer_forward_decode(cursor, target, kf, kDur,
+                                            kMaxFwd, kFlushEq));
+}
+
+TEST(PreferForward, BackwardAlwaysSeeks) {
+    EXPECT_FALSE(seek_prefer_forward_decode(20 * kDur, 5 * kDur, 4 * kDur, kDur,
+                                            kMaxFwd, kFlushEq));
+}
+
+TEST(PreferForward, NoIndexDegradesToSeek) {
+    EXPECT_FALSE(seek_prefer_forward_decode(10 * kDur, 12 * kDur, INT64_MIN, kDur,
+                                            kMaxFwd, kFlushEq));
+}
+
+TEST(PreferForward, NoCursorOrUnknownCadenceSeeks) {
+    EXPECT_FALSE(seek_prefer_forward_decode(INT64_MIN, 12 * kDur, 8 * kDur, kDur,
+                                            kMaxFwd, kFlushEq));
+    EXPECT_FALSE(seek_prefer_forward_decode(10 * kDur, 12 * kDur, 8 * kDur,
+                                            /*frame_dur=*/0, kMaxFwd, kFlushEq));
+}

@@ -20,14 +20,17 @@ alwaysApply: true
 - 找"浅模块/散落推导/泄漏接缝/难测"的深化点；用 deletion test 判断是否值得。
 - 深化模块若引入新概念，名词同步进 `CONTEXT.md`。
 
-## 4. 审查 — `review`（双轴）
+## 4. 审查 — `review`（双轴） + Bugbot/security 本地评审
 - Standards 轴（`CONTEXT.md` 词汇 + README 约定 + `docs/adr/` + `.cursor/rules/`）与 Spec 轴（ADR/issue 验收点）并行，分轴呈现不合并。
+- 再跑**代码级本地评审**：`review-bugbot`（找 bug）+ `review-security`（找安全问题），二者与上面的双轴互补——双轴看规范/验收，Bugbot/security 看实现层缺陷。
+  - 仓库路径填 `AVF`（`.git` 在此，不是 `editor/`）；改动未提交时 Diff 用 `uncommitted changes`，已在分支上则用 `branch changes`。
+  - 只读、非后台各跑一个；发现项**逐个修完再重跑**，直到 Bugbot「no bugs」、security 无 medium+。
 - 先修两轴共同点名、且低风险的最严重项。
 
 ## 已完成功能（无需新建，只想打磨/验收）— 精简流程
 跳过 1–2，直接：
 1. **深化** `improve-codebase-architecture`：对现有实现找深化点，选定候选后 grilling 定案再动手。
-2. **审查** `review`：双轴。基准点取功能起点前一个 commit（含未提交工作时用 `git diff <base>` 覆盖工作区 + 读未跟踪新文件）。
+2. **审查** `review`：双轴 + `review-bugbot`/`review-security` 本地评审（见 §4）。基准点取功能起点前一个 commit（含未提交工作时用 `git diff <base>` 覆盖工作区 + 读未跟踪新文件）。
 （这正是本仓库对"变速功能"走过的路径。）
 
 ## 随时 — `diagnose`

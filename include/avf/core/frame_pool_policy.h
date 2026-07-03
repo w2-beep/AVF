@@ -19,6 +19,25 @@ namespace avf {
 // The pool is at capacity: a new frame requires evicting one first.
 [[nodiscard]] bool frame_pool_full(size_t pool_size, size_t budget) noexcept;
 
+// Byte-budget form of the same test (ADR-0045): the multi-GOP GOP Cache is
+// bounded by resident texture bytes, not a frame count, because a full-res
+// frame's size varies with source resolution.
+[[nodiscard]] bool frame_pool_over_budget(size_t resident_bytes,
+                                          size_t budget_bytes) noexcept;
+
+// GOP-aware LRU eviction (ADR-0045): pick the least-recently-used *group*
+// (keyframe-group / GOP prefix) to evict whole, so retained bytes stay a
+// still-hittable contiguous prefix. `group_ids[i]` is entry i's group id
+// (its GOP's keyframe pts) and `stamps[i]` is that group's last-use stamp
+// (a monotonic counter bumped on hit/insert). The group currently being
+// filled is passed as `protect_group` and is never chosen (evicting it would
+// drop the frames we are decoding right now). Returns the group id with the
+// smallest stamp among unprotected groups, or `INT64_MIN` when the only
+// resident group is the protected one (the caller then FIFO-trims that group).
+[[nodiscard]] int64_t frame_pool_lru_group(const int64_t* group_ids,
+                                           const int64_t* stamps, size_t n,
+                                           int64_t protect_group) noexcept;
+
 // An evicted slot's GL texture object may be re-rendered into only when nothing
 // outside the cache still references it. `use_count` is the evicted lease's
 // shared_ptr use_count (<= 1 means the cache held the only reference).

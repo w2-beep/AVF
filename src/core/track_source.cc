@@ -51,4 +51,29 @@ bool cache_floor_is_exact(int64_t floor_pts, int64_t target_ns,
     return (target_ns - floor_pts) <= tolerance_ns;
 }
 
+bool cache_next_is_contiguous(int64_t cursor_pts, int64_t next_pts,
+                              int64_t max_gap_ns) noexcept {
+    if (next_pts == INT64_MIN) return false;      // nothing cached after cursor
+    if (cursor_pts == INT64_MIN) return true;     // no cursor -> accept earliest
+    if (next_pts <= cursor_pts) return false;     // not a successor
+    return (next_pts - cursor_pts) <= max_gap_ns;
+}
+
+bool seek_prefer_forward_decode(int64_t cursor_pts, int64_t target_ns,
+                                int64_t floor_keyframe_ns, int64_t frame_dur_ns,
+                                int64_t max_forward_frames,
+                                int64_t flush_equiv_frames) noexcept {
+    if (frame_dur_ns <= 0) return false;          // unknown cadence -> seek
+    if (cursor_pts == INT64_MIN) return false;    // no streaming cursor -> seek
+    if (target_ns <= cursor_pts) return false;    // backward / same -> seek
+    if (floor_keyframe_ns == INT64_MIN) return false;  // no index -> degrade to seek
+
+    const int64_t fwd = (target_ns - cursor_pts) / frame_dur_ns;
+    if (fwd > max_forward_frames) return false;   // hard cap: interaction jank
+
+    int64_t from_kf = (target_ns - floor_keyframe_ns) / frame_dur_ns;
+    if (from_kf < 0) from_kf = 0;                 // keyframe should be <= target
+    return fwd <= flush_equiv_frames + from_kf;
+}
+
 }  // namespace avf

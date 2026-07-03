@@ -483,11 +483,28 @@ ready. An approximation that tracks the drag cheaply; the exact frame replaces i
 once decoded. _Avoid_: thumbnail (reserve for the timeline strip's tiny images),
 缩略图.
 
+**GOP Cache**:
+The per-`VideoTrackSource` pool of **exact** decoded frames, each held as an owned
+`GL_TEXTURE_2D` (blitted off the codec so the codec output slot is released at once)
+and keyed by source-PTS. It backs random-access `get_frame_at`: on a miss it seeks
+to the keyframe `K ≤ T` and decodes forward to `T`, caching `K..T`, so intra-GOP
+scrub in either direction is then a hit. Holds **multiple** keyframe-groups (GOP
+prefixes), byte-budgeted, evicted whole-group by LRU — the multi-GOP revision
+(ADR-0045) of ADR-0002's original single-GOP window, which made back-and-forth A/B
+comparison re-decode a just-resident GOP. Because each cached frame is an
+independent texture with **no inter-frame decode dependency**, a sparse / multi-GOP
+residency is safe; the `has_after` + floor-exact gates guard hits across holes. It
+is the *exact*-frame path, so it never downscales (that is the Scrub Cache's job).
+_Avoid_: frame cache (ambiguous), GOP window (retired — it now holds many GOPs, not
+one), decode-ahead ring (that is the pump's forward-playback ring), Scrub Cache
+(those are downscalable Proxy Frames, not exact frames).
+
 **Scrub Cache**:
 The per-clip collection of Proxy Frames a Seek can draw from immediately. Distinct
 from the exact decoded-frame path: the Scrub Cache trades resolution and temporal
 density for instant, finger-tracking feedback. _Avoid_: frame cache (ambiguous —
-say Scrub Cache for proxies, decode-ahead ring for the exact playback frames).
+say Scrub Cache for proxies, decode-ahead ring for the exact playback frames, GOP
+Cache for the random-access exact frames).
 
 **Scrub Window**:
 The timeline-time region the Scrub Cache is currently asked to keep dense, plus

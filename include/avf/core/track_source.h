@@ -84,4 +84,44 @@ enum class SeekLandingPick {
 [[nodiscard]] bool cache_floor_is_exact(int64_t floor_pts, int64_t target_ns,
                                         int64_t tolerance_ns) noexcept;
 
+// True iff the next cached frame after the cursor is its genuine contiguous
+// successor, not a frame from a far disjoint cached region (ADR-0045 multi-GOP
+// retention). The random-access pool can hold several disjoint GOP prefixes, so
+// a global "smallest cached pts > cursor" lookup can land in a far GOP. The
+// forward-advance read-ahead must NOT jump to it — doing so skips a decode hole
+// and desyncs playback (the seek->play discontinuity). A frame within max_gap_ns
+// of the cursor is the real successor (contiguous decode yields ~1 frame gaps);
+// a larger gap is a hole and the caller must decode forward instead. next_pts ==
+// INT64_MIN (nothing after) is never contiguous. cursor_pts == INT64_MIN (no
+// cursor yet, e.g. the very first advance after open) accepts the earliest
+// cached frame as the start (preserves pre-multi-GOP behaviour). max_gap_ns >= 0.
+[[nodiscard]] bool cache_next_is_contiguous(int64_t cursor_pts, int64_t next_pts,
+                                            int64_t max_gap_ns) noexcept;
+
+// The seek-vs-stream-forward decision for get_frame_at (ADR-0045). Streaming
+// forward from the current cursor is always correct and, near the target,
+// cheaper than a flush + keyframe seek. It is a frame-cost comparison, not a
+// keyframe count:
+//
+//   cost(forward) = frames(cursor -> target)
+//   cost(seek)    = flush_equiv_frames + frames(keyframe -> target)
+//   forward  iff  cost(forward) <= cost(seek)   AND   within a hard frame cap
+//
+// Returns true only when ALL hold:
+//   * frame_dur_ns > 0                 (known cadence; else seek)
+//   * cursor_pts != INT64_MIN          (a valid streaming cursor exists)
+//   * target_ns  >  cursor_pts         (a forward move; backward always seeks)
+//   * floor_keyframe_ns != INT64_MIN   (index known; else degrade to seek)
+//   * frames(cursor->target) <= max_forward_frames        (jank hard cap)
+//   * frames(cursor->target) <= flush_equiv_frames + frames(keyframe->target)
+//
+// `floor_keyframe_ns` is the greatest keyframe pts <= target (INT64_MIN when the
+// container has no usable index). Frame counts are (a - b) / frame_dur_ns.
+[[nodiscard]] bool seek_prefer_forward_decode(int64_t cursor_pts,
+                                              int64_t target_ns,
+                                              int64_t floor_keyframe_ns,
+                                              int64_t frame_dur_ns,
+                                              int64_t max_forward_frames,
+                                              int64_t flush_equiv_frames) noexcept;
+
 }  // namespace avf
