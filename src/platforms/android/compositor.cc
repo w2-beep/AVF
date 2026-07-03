@@ -414,16 +414,38 @@ public:
                                GL_TEXTURE_2D, dst, 0);
         glViewport(0, 0, w, h);
         glDisable(GL_BLEND);
+        // `dst` was just allocated with undefined content (glTexImage2D nullptr);
+        // clear it so any pixel the quad does not cover is black, never garbage.
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(program_);
+        // program_ is kCompModelVertexShader: gl_Position = u_model * pos. EVERY
+        // draw through it MUST set u_model (see blit_2d_transformed) — the uniform
+        // is shared mutable state. Omitting it here left u_model at its stale/zero
+        // value, collapsing the quad to a degenerate primitive that rasterised
+        // nothing, so `dst` kept its undefined contents → the black / dithered
+        // frozen boundary frame. Identity maps the unit quad to the full target.
+        static constexpr float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0,
+                                                 0, 0, 1, 0, 0, 0, 0, 1};
+        if (u_model_ >= 0) glUniformMatrix4fv(u_model_, 1, GL_FALSE, kIdentity);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src);
         glUniform1i(u_tex_, 0);
         if (u_opacity_ >= 0) glUniform1f(u_opacity_, 1.0f);
         quad_.draw(a_pos_, a_uv_);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        // Same-context consumption later (the dissolve), so no cross-context
-        // barrier is needed; the snapshot is complete on this context's stream.
-        glFlush();
+        // glFinish, NOT glFlush: `src` is a decode source's lease texture whose
+        // ~TextureLease enqueues it to the GlTextureReaper the instant this
+        // throwaway VideoTrackSource is destroyed (right after we return) — the
+        // reaper then glDeleteTextures it on the next composite. glFlush only
+        // submits our sampling of `src` into `dst`; it does NOT guarantee the
+        // read completed. So the reaper could delete `src` mid-read → `dst`
+        // snapshots garbage (the dithered/noisy frozen frame). This bit the
+        // "last" boundary edge specifically: its copy has no subsequent GPU work
+        // to drain the flush before the source dies, whereas the "first" edge is
+        // saved by the next clip's open+decode. Finish here (one-time, non-
+        // realtime prewarm — cost is irrelevant) so the snapshot is durable.
+        glFinish();
 
         owned_copies_.push_back(dst);
         return dst;
@@ -1420,7 +1442,14 @@ struct Compositor::Impl {
                                  : (c.source_out.is_valid() ? c.source_out
                                                             : c.source_in);
         CachedFrame f;
-        if (auto rc = src.get_frame_at(at, f); !rc || f.texture == 0) {
+        // force_decode=true: skip get_frame_at's cache-HIT fast path, which
+        // returns immediately WITHOUT the cross-context glFinish the MISS path
+        // does. The boundary "first" edge (source_in) otherwise hits the frame
+        // open() pre-decoded — and copy_to_owned then snapshots it from the
+        // Compositor's context before that render completed → a dark/dithered
+        // frozen frame. Forcing the decode path guarantees the finish() sync
+        // (one-time, non-realtime prewarm — the extra decode cost is irrelevant).
+        if (auto rc = src.get_frame_at(at, f, /*force_decode=*/true); !rc || f.texture == 0) {
             AVF_WARN(TAG, "[%s] prewarm: decode clip %d edge %s failed",
                      name.c_str(), clip_index, first ? "first" : "last");
             return;
@@ -1946,6 +1975,23 @@ void Compositor::set_effect_spans(std::vector<EffectSpan> spans) {
 
 void Compositor::set_transitions(std::vector<Transition> transitions) {
     impl_->transitions = std::move(transitions);
+}
+
+bool Compositor::set_transition_duration(const std::string& track_id,
+                                         std::size_t after_clip_index,
+                                         ClockTime duration) noexcept {
+    // Runs on the timeline worker (same thread as synthesise_plan, which reads
+    // impl_->transitions per composite) — no lock needed. Only the window width
+    // changes; the resolved track index + frozen boundary frames are unaffected.
+    const std::string tid = normalize_track_id(track_id);
+    for (auto& t : impl_->transitions) {
+        if (normalize_track_id(t.track_id) == tid &&
+            t.after_clip_index == after_clip_index) {
+            t.duration = duration;
+            return true;
+        }
+    }
+    return false;
 }
 
 void Compositor::prewarm_transitions() {

@@ -132,6 +132,19 @@ public:
                              float dst_x, float dst_y,
                              float dst_w, float dst_h) noexcept;
 
+    // Live re-parameterise ONE Boundary Transition's window width by identity
+    // (剪映 转场时长 热路径, sibling of set_clip_transform). Finds the transition on
+    // `track_id` at `after_clip_index` in the LIVE set and overwrites its
+    // `duration` — the window half-widths are read per-composite by
+    // synthesise_plan, so the next composite (a repaint when paused, every tick
+    // when playing) picks it up with NO reconcile / rebuild / re-prewarm (the
+    // boundary frozen frames don't move with duration). Returns false if no live
+    // transition matches. MUST run on the timeline worker thread (same as
+    // sample_composite), never the UI thread.
+    bool set_transition_duration(const std::string& track_id,
+                                 std::size_t after_clip_index,
+                                 ClockTime duration) noexcept;
+
     // Global Effect Track spans (issue 0017). Applied after compositing all
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.

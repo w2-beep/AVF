@@ -239,6 +239,17 @@ struct Editor::Impl {
         float       dst_x = 0.0f, dst_y = 0.0f, dst_w = 1.0f, dst_h = 1.0f;
     };
     std::vector<PendingClipTextStyle>     tl_pending_text_style;
+    // 剪映 转场时长 热路径: pending live Boundary Transition duration writes (sibling
+    // of tl_pending_xf). set_transition_duration() enqueues here under tl_mu; the
+    // worker drains at loop top and applies each to the LIVE Compositor transition
+    // set (Compositor::set_transition_duration), then re-composites — so the
+    // duration slider tracks the finger with no reconcile/rebuild. Guarded by tl_mu.
+    struct PendingTransitionDur {
+        std::string track_id;
+        std::size_t after_clip_index = 0;
+        ClockTime   duration{0};
+    };
+    std::vector<PendingTransitionDur>     tl_pending_tx_dur;
     bool                                  tl_open_done  = false;
     bool                                  tl_open_ok    = false;
     bool                                  tl_first_presented = false;
@@ -403,6 +414,15 @@ struct Editor::Impl {
     // stop/start_workers, so it never nests with tl_mu.
     std::vector<android::TrackClip> live_clips_;
     std::mutex                      live_clips_mu_;
+
+    // The Boundary Transitions currently LIVE in tl_comp (ADR-0029). Set by
+    // setup_compositor (the only place set_transitions runs), so it reflects
+    // exactly what the compositor is blending. reconcile() diffs the desired set
+    // against this: the decoder-reuse in-place path re-parameterises clips but
+    // NEVER touches the compositor's transition list, so a pure transition edit
+    // (add / remove / retime — the clip set is unchanged, so it would otherwise
+    // qualify for in-place) MUST fall to the warm rebuild to actually apply.
+    std::vector<TransitionDesc>     live_transitions_;
 
     // Current audio master playback position in source-ns, or -1 if the audio
     // device has not produced a timestamp anchor yet. Lock-free / any thread.
@@ -870,13 +890,15 @@ void Editor::Impl::timeline_loop() {
         ClockTime target;
         std::vector<PendingClipXf> apply_xf;  // ADR-0003: live transform writes
         std::vector<PendingClipTextStyle> apply_ts;  // live text-style writes
+        std::vector<PendingTransitionDur> apply_txd;  // live transition-duration writes
         {
             std::unique_lock<std::mutex> lk(tl_mu);
             tl_cv.wait(lk, [this] {
                 return tl_stop || tl_has_target || tl_playing
                     || tl_step_pending != 0 || tl_repaint_request
                     || tl_pause_pending || !tl_pending_xf.empty()
-                    || !tl_pending_text_style.empty();
+                    || !tl_pending_text_style.empty()
+                    || !tl_pending_tx_dur.empty();
             });
             if (tl_stop) break;
             // Drain pending live transform writes (ADR-0003): applied below on
@@ -885,6 +907,7 @@ void Editor::Impl::timeline_loop() {
             if (!tl_pending_xf.empty()) apply_xf.swap(tl_pending_xf);
             if (!tl_pending_text_style.empty())
                 apply_ts.swap(tl_pending_text_style);
+            if (!tl_pending_tx_dur.empty()) apply_txd.swap(tl_pending_tx_dur);
             if (tl_has_target) {
                 target            = tl_target;    // 合并最新的目标时间
                 seek_interactive  = tl_target_interactive;
@@ -925,6 +948,15 @@ void Editor::Impl::timeline_loop() {
             for (const auto& x : apply_ts) {
                 tl_comp->set_clip_text_style(x.id, x.style,
                                              x.dst_x, x.dst_y, x.dst_w, x.dst_h);
+            }
+        }
+        // Same for live Boundary Transition duration writes (剪映 转场时长 热路径):
+        // mutate the running transition's window width; the next composite reads
+        // the new half-widths in synthesise_plan. Same thread as sample_composite.
+        if (!apply_txd.empty() && tl_comp) {
+            for (const auto& x : apply_txd) {
+                tl_comp->set_transition_duration(x.track_id, x.after_clip_index,
+                                                 x.duration);
             }
         }
 
@@ -1400,6 +1432,7 @@ void Editor::Impl::teardown_timeline() {
     asink = nullptr;
     prepared_tl = false;
     live_clips_.clear();
+    live_transitions_.clear();
     tl_first_presented = false;
     tl_last_applied = ClockTime{kClockTimeNone};
     pace_wall_base_ns = -1;
@@ -1637,6 +1670,10 @@ void Editor::Impl::setup_compositor(
     if (!transitions.empty()) {                         // ADR-0029
         tl_comp->set_transitions(build_transitions());
     }
+    // Snapshot what this fresh Compositor is now blending (empty when none) so
+    // reconcile() can detect a later transition-only edit and route it through
+    // the warm rebuild instead of the transition-blind in-place fast path.
+    live_transitions_ = transitions;
     tl_comp->set_shared_egl_context(vsink->egl_display(), vsink->egl_context(),
                                     vsink->egl_config());
     Impl* impl = this;
@@ -1733,6 +1770,7 @@ void Editor::Impl::stop_workers_keep_compositor() {
             // reconciled state (or target a clip the edit just removed).
             tl_pending_xf.clear();
             tl_pending_text_style.clear();
+            tl_pending_tx_dur.clear();
         }
         tl_cv.notify_all();
         if (tl_thread.joinable()) tl_thread.join();
@@ -2092,7 +2130,27 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
         std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
         live_snapshot = impl_->live_clips_;  // stable read vs a concurrent drag
     }
+    // A Boundary Transition edit (ADR-0029) leaves the clip set untouched, so it
+    // would sail through inplace_eligible — but the in-place path re-parameterises
+    // clips WITHOUT re-running set_transitions, so the compositor would keep
+    // blending the stale set (a newly-added transition never appears; a removed
+    // one never clears). Detect any delta against the live snapshot and force the
+    // warm rebuild, which rebuilds the Compositor via setup_compositor and applies
+    // the new transitions while keeping the preview graph / EGL / surface alive.
+    auto transitions_unchanged = [&]() {
+        if (impl_->live_transitions_.size() != impl_->transitions.size()) return false;
+        for (std::size_t i = 0; i < impl_->transitions.size(); ++i) {
+            const auto& a = impl_->live_transitions_[i];
+            const auto& b = impl_->transitions[i];
+            if (a.track_id != b.track_id) return false;
+            if (a.after_clip_index != b.after_clip_index) return false;
+            if (a.duration.nanoseconds() != b.duration.nanoseconds()) return false;
+            if (a.transition.name != b.transition.name) return false;
+        }
+        return true;
+    };
     if (impl_->tl_comp && impl_->tl_active && impl_->tl_comp->pumps_active() &&
+        transitions_unchanged() &&
         Impl::inplace_eligible(live_snapshot, track_clips)) {
         // Quiesce the consumer + audio worker but KEEP the Compositor + its
         // decode pumps alive, then re-parameterise each pump in place. The keep
@@ -2197,6 +2255,49 @@ Result<void> Editor::set_clip_transform(const std::string& id, float scale,
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         impl_->tl_pending_xf.push_back(
             Impl::PendingClipXf{id, scale, translate_x, translate_y, rotation_deg});
+        impl_->tl_repaint_request = true;  // wake + redraw when paused
+    }
+    impl_->tl_cv.notify_one();
+    return ok();
+}
+
+Result<void> Editor::set_transition_duration(const std::string& track_id,
+                                             std::size_t after_clip_index,
+                                             ClockTime duration) {
+    if (!impl_->prepared_tl) {
+        return fail(ErrorCode::InvalidState, "set_transition_duration before prepare");
+    }
+    if (!duration.is_valid() || duration.nanoseconds() <= 0) {
+        return fail(ErrorCode::InvalidArgument,
+                    "set_transition_duration: duration must be positive");
+    }
+    // Keep the authored descriptor + the live snapshot in sync so a later
+    // reconcile re-adds this transition at the new width AND keeps the in-place
+    // fast path eligible (transitions_unchanged sees live == desired — no
+    // needless warm rebuild; the compositor already carries the new width).
+    const std::string tid = Impl::norm_track_id(track_id);
+    bool known = false;
+    for (auto& t : impl_->transitions) {
+        if (Impl::norm_track_id(t.track_id) == tid && t.after_clip_index == after_clip_index) {
+            t.duration = duration;
+            known = true;
+        }
+    }
+    for (auto& t : impl_->live_transitions_) {
+        if (Impl::norm_track_id(t.track_id) == tid && t.after_clip_index == after_clip_index) {
+            t.duration = duration;
+        }
+    }
+    if (!known) {
+        return fail(ErrorCode::NotFound,
+                    "set_transition_duration: no transition at that boundary");
+    }
+    // Enqueue for the worker to apply to the running Compositor + re-composite
+    // (mirrors set_clip_transform's hot path — no reconcile, no re-prewarm).
+    {
+        std::lock_guard<std::mutex> lk(impl_->tl_mu);
+        impl_->tl_pending_tx_dur.push_back(
+            Impl::PendingTransitionDur{track_id, after_clip_index, duration});
         impl_->tl_repaint_request = true;  // wake + redraw when paused
     }
     impl_->tl_cv.notify_one();
@@ -2624,6 +2725,10 @@ Result<void> Editor::set_clip_transform(const std::string&, float, float, float,
 }
 Result<void> Editor::set_clip_text_style(const std::string&, const TextSpec&,
                                          float, float, float, float) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_transition_duration(const std::string&, std::size_t,
+                                             ClockTime) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<Editor::TextMeasure> Editor::measure_text(const TextSpec&, int, int) const {

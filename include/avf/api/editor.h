@@ -751,6 +751,22 @@ class Editor {
                                      float dst_x, float dst_y,
                                      float dst_w, float dst_h);
 
+    // Live-set ONE Boundary Transition's window width by identity, WITHOUT a
+    // reconcile or rebuild (剪映 转场时长 热路径; sibling of set_clip_transform).
+    // The timeline worker overwrites the matching live transition's `duration`
+    // on the running Compositor and re-composites: a repaint when paused,
+    // naturally every tick when playing. The blend window half-widths are read
+    // per-composite, so dragging the duration slider tracks the finger with no
+    // decoder touch, no timeline diff, no re-prewarm (the frozen boundary frames
+    // are fixed at the cut). `track_id` + `after_clip_index` identify the
+    // transition exactly as add_transition. The host streams this per slider-move
+    // and reconciles only on commit (to collapse one undo). Returns InvalidState
+    // if not prepared, NotFound if no live transition matches. Requires prepare().
+    // Android-only.
+    Result<void> set_transition_duration(const std::string& track_id,
+                                         std::size_t after_clip_index,
+                                         ClockTime duration);
+
     // Duration of the prepared clip (kClockTimeNone until prepared).
     [[nodiscard]] ClockTime duration() const;
 
