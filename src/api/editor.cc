@@ -81,6 +81,7 @@ struct Editor::Impl {
         EffectInstance effect;
         ClockTime      start{0};
         ClockTime      end{0};
+        std::string    id;   // stable Effect Segment id (ADR-0046), "" = anon
     };
     std::vector<EffectSpanDesc>  effect_spans;
 
@@ -250,6 +251,17 @@ struct Editor::Impl {
         ClockTime   duration{0};
     };
     std::vector<PendingTransitionDur>     tl_pending_tx_dur;
+    // 剪映 特效强度 热路径 (ADR-0046): pending live Effect Segment param writes
+    // (sibling of tl_pending_tx_dur). set_effect_span_param() enqueues here under
+    // tl_mu; the worker drains at loop top and applies each to the LIVE
+    // Compositor span set (Compositor::set_effect_span_param), then re-composites
+    // — so a 强度 slider tracks the finger with no reconcile/rebuild.
+    struct PendingEffectParam {
+        std::string id;
+        std::string key;
+        ParamValue  value;
+    };
+    std::vector<PendingEffectParam>       tl_pending_fx_param;
     bool                                  tl_open_done  = false;
     bool                                  tl_open_ok    = false;
     bool                                  tl_first_presented = false;
@@ -424,6 +436,15 @@ struct Editor::Impl {
     // qualify for in-place) MUST fall to the warm rebuild to actually apply.
     std::vector<TransitionDesc>     live_transitions_;
 
+    // The Effect Segments currently LIVE in tl_comp (ADR-0046). Set by
+    // setup_compositor (the only place set_effect_spans runs). reconcile() diffs
+    // the desired set STRUCTURALLY against this (id / name / range / scope — NOT
+    // params, which only ever change through the hot set_effect_span_param path):
+    // any structural delta (add / remove / move / trim / swap-effect) forces the
+    // warm rebuild, since the in-place clip fast path never re-runs
+    // set_effect_spans and would otherwise keep blending the stale span set.
+    std::vector<EffectSpanDesc>     live_effect_spans_;
+
     // Current audio master playback position in source-ns, or -1 if the audio
     // device has not produced a timestamp anchor yet. Lock-free / any thread.
     int64_t      master_now_ns() const;
@@ -566,7 +587,8 @@ Result<void> Editor::clear_clips() {
 Result<void> Editor::add_effect_span(const std::string& effect_track_id,
                                      EffectInstance effect,
                                      ClockTime start, ClockTime end,
-                                     const std::string& target_track_id) {
+                                     const std::string& target_track_id,
+                                     const std::string& span_id) {
     if (effect.name.empty()) {
         return fail(ErrorCode::InvalidArgument, "effect name is empty");
     }
@@ -630,7 +652,7 @@ Result<void> Editor::add_effect_span(const std::string& effect_track_id,
     }
 
     impl_->effect_spans.push_back(
-        {nid, target_nid, std::move(effect), start, end});
+        {nid, target_nid, std::move(effect), start, end, span_id});
     return ok();
 }
 
@@ -891,6 +913,7 @@ void Editor::Impl::timeline_loop() {
         std::vector<PendingClipXf> apply_xf;  // ADR-0003: live transform writes
         std::vector<PendingClipTextStyle> apply_ts;  // live text-style writes
         std::vector<PendingTransitionDur> apply_txd;  // live transition-duration writes
+        std::vector<PendingEffectParam> apply_fxp;  // ADR-0046: live effect-param writes
         {
             std::unique_lock<std::mutex> lk(tl_mu);
             tl_cv.wait(lk, [this] {
@@ -898,7 +921,8 @@ void Editor::Impl::timeline_loop() {
                     || tl_step_pending != 0 || tl_repaint_request
                     || tl_pause_pending || !tl_pending_xf.empty()
                     || !tl_pending_text_style.empty()
-                    || !tl_pending_tx_dur.empty();
+                    || !tl_pending_tx_dur.empty()
+                    || !tl_pending_fx_param.empty();
             });
             if (tl_stop) break;
             // Drain pending live transform writes (ADR-0003): applied below on
@@ -908,6 +932,7 @@ void Editor::Impl::timeline_loop() {
             if (!tl_pending_text_style.empty())
                 apply_ts.swap(tl_pending_text_style);
             if (!tl_pending_tx_dur.empty()) apply_txd.swap(tl_pending_tx_dur);
+            if (!tl_pending_fx_param.empty()) apply_fxp.swap(tl_pending_fx_param);
             if (tl_has_target) {
                 target            = tl_target;    // 合并最新的目标时间
                 seek_interactive  = tl_target_interactive;
@@ -957,6 +982,14 @@ void Editor::Impl::timeline_loop() {
             for (const auto& x : apply_txd) {
                 tl_comp->set_transition_duration(x.track_id, x.after_clip_index,
                                                  x.duration);
+            }
+        }
+        // Same for live Effect Segment param writes (剪映 特效强度 热路径, ADR-0046):
+        // mutate the running span's param; the next synthesise_plan reads it.
+        // Same thread as sample_composite, so no lock around the mutation.
+        if (!apply_fxp.empty() && tl_comp) {
+            for (const auto& x : apply_fxp) {
+                tl_comp->set_effect_span_param(x.id, x.key, x.value);
             }
         }
 
@@ -1446,6 +1479,7 @@ void Editor::Impl::teardown_timeline() {
     prepared_tl = false;
     live_clips_.clear();
     live_transitions_.clear();
+    live_effect_spans_.clear();
     tl_first_presented = false;
     tl_last_applied = ClockTime{kClockTimeNone};
     pace_wall_base_ns = -1;
@@ -1461,6 +1495,7 @@ std::vector<android::EffectSpan> Editor::Impl::build_effect_spans() const {
         span.start           = s.start;
         span.end             = s.end;
         span.target_track_id = s.target_track_id;
+        span.id              = s.id;
         spans.push_back(std::move(span));
     }
     return spans;
@@ -1687,6 +1722,7 @@ void Editor::Impl::setup_compositor(
     // reconcile() can detect a later transition-only edit and route it through
     // the warm rebuild instead of the transition-blind in-place fast path.
     live_transitions_ = transitions;
+    live_effect_spans_ = effect_spans;   // ADR-0046: mirror what tl_comp blends
     tl_comp->set_shared_egl_context(vsink->egl_display(), vsink->egl_context(),
                                     vsink->egl_config());
     Impl* impl = this;
@@ -1790,6 +1826,7 @@ void Editor::Impl::stop_workers_keep_compositor() {
             tl_pending_xf.clear();
             tl_pending_text_style.clear();
             tl_pending_tx_dur.clear();
+            tl_pending_fx_param.clear();
         }
         tl_cv.notify_all();
         if (tl_thread.joinable()) tl_thread.join();
@@ -2168,6 +2205,15 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
         }
         return true;
     };
+    // Effect Segment edits (ADR-0046) do NOT gate the in-place path: an Effect
+    // Segment add/remove/move/trim/swap leaves the clip set intact, so it rides
+    // the decoder-reuse path and re-applies the spans onto the KEPT Compositor
+    // below (set_effect_spans) — no fresh Compositor, so the Filmstrip is never
+    // reset and the main-track thumbnails do NOT flash on commit
+    // (latency-and-hot-update: 就地热更新，不闪). Param-only 强度 drags never reach
+    // reconcile at all — they take the hot set_effect_span_param path. This
+    // differs from transitions_unchanged (which still forces a warm rebuild)
+    // because effect spans have a plain in-place setter; transitions do not.
     if (impl_->tl_comp && impl_->tl_active && impl_->tl_comp->pumps_active() &&
         transitions_unchanged() &&
         Impl::inplace_eligible(live_snapshot, track_clips)) {
@@ -2180,6 +2226,15 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
         }
         impl_->stop_workers_keep_compositor();
         auto rc = impl_->tl_comp->reconcile(track_clips, z_order, playhead);
+        if (rc) {
+            // Re-push the desired Effect Segments onto the KEPT Compositor
+            // (ADR-0046). The clip set was unchanged, so reconcile() above did not
+            // touch spans; without this the compositor would keep blending the
+            // pre-edit spans (a moved/trimmed/added/removed segment wouldn't land).
+            // Workers are quiesced here, so this plain move-assign is race-free.
+            impl_->tl_comp->set_effect_spans(impl_->build_effect_spans());
+            impl_->live_effect_spans_ = impl_->effect_spans;
+        }
         if (rc && impl_->tl_mixer) {
             // Audio mirror: re-parameterise the kept Mixer in place too — audio
             // decoders stay open (no avformat re-open → no audible gap). Failure
@@ -2317,6 +2372,40 @@ Result<void> Editor::set_transition_duration(const std::string& track_id,
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         impl_->tl_pending_tx_dur.push_back(
             Impl::PendingTransitionDur{track_id, after_clip_index, duration});
+        impl_->tl_repaint_request = true;  // wake + redraw when paused
+    }
+    impl_->tl_cv.notify_one();
+    return ok();
+}
+
+Result<void> Editor::set_effect_span_param(const std::string& span_id,
+                                           const std::string& key,
+                                           ParamValue value) {
+    if (!impl_->prepared_tl) {
+        return fail(ErrorCode::InvalidState, "set_effect_span_param before prepare");
+    }
+    if (span_id.empty()) {
+        return fail(ErrorCode::InvalidArgument, "set_effect_span_param: empty id");
+    }
+    // Keep the descriptor (Rebuild source of truth, ADR-0046) + the live snapshot
+    // in sync so a later Rebuild / reconcile reproduces the dragged value.
+    bool known = false;
+    for (auto& s : impl_->effect_spans) {
+        if (s.id != span_id) continue;
+        s.effect.params[key] = value;
+        known = true;
+    }
+    for (auto& s : impl_->live_effect_spans_) {
+        if (s.id == span_id) s.effect.params[key] = value;
+    }
+    if (!known) {
+        return fail(ErrorCode::NotFound, "set_effect_span_param: no span id");
+    }
+    // Enqueue for the worker to apply to the running Compositor + re-composite.
+    {
+        std::lock_guard<std::mutex> lk(impl_->tl_mu);
+        impl_->tl_pending_fx_param.push_back(
+            Impl::PendingEffectParam{span_id, key, value});
         impl_->tl_repaint_request = true;  // wake + redraw when paused
     }
     impl_->tl_cv.notify_one();
@@ -2748,6 +2837,10 @@ Result<void> Editor::set_clip_text_style(const std::string&, const TextSpec&,
 }
 Result<void> Editor::set_transition_duration(const std::string&, std::size_t,
                                              ClockTime) {
+    return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
+}
+Result<void> Editor::set_effect_span_param(const std::string&, const std::string&,
+                                           ParamValue) {
     return fail(ErrorCode::NotSupported, "Editor preview requires Android backend");
 }
 Result<Editor::TextMeasure> Editor::measure_text(const TextSpec&, int, int) const {

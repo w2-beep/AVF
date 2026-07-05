@@ -285,7 +285,8 @@ public:
      * 否则用 def 的默认值(issue 0019 / ADR-0012)。
      */
     uint32_t apply_effect(uint32_t src_tex, const GLEffect& def,
-                          const EffectInstance& inst) {
+                          const EffectInstance& inst,
+                          float u_time_seconds = 0.0f) {
         if (!src_tex || !def.fragment_shader) return 0;
         EffectProg* p = get_effect_prog(def);
         if (!p || !p->program) return 0;
@@ -319,6 +320,10 @@ public:
                                        : def.params[i].default_value;
             gl_set_uniform(loc, pv);
         }
+        // Engine-injected span-relative time for time-driven effects (ADR-0046),
+        // the exact analogue of a Transition's u_progress. Bound only if the
+        // shader declares u_time; static effects simply omit the uniform.
+        if (p->u_time >= 0) glUniform1f(p->u_time, u_time_seconds);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src_tex);
         glUniform1i(p->u_tex, 0);
@@ -515,6 +520,7 @@ private:
     struct EffectProg {
         GLuint              program = 0;
         GLint               u_tex   = -1;
+        GLint               u_time  = -1;  // engine-injected span-relative sec (ADR-0046)
         GLint               a_pos   = -1;
         GLint               a_uv    = -1;
         std::vector<GLint>  param_locations;
@@ -528,6 +534,7 @@ private:
         EffectProg ep;
         ep.program = prog;
         ep.u_tex   = glGetUniformLocation(prog, "u_tex");
+        ep.u_time  = glGetUniformLocation(prog, "u_time");
         ep.a_pos   = glGetAttribLocation(prog, "a_pos");
         ep.a_uv    = glGetAttribLocation(prog, "a_uv");
         ep.param_locations.reserve(def.params.size());
@@ -1673,13 +1680,17 @@ struct Compositor::Impl {
             }
 
             if (tp.track_fx_span >= 0) {
-                tr.track_fx.push_back(effect_spans[tp.track_fx_span].effect);
+                const auto& es = effect_spans[tp.track_fx_span];
+                tr.track_fx.push_back(SpanEffect{es.effect, es.start});
             }
             plan.tracks.push_back(std::move(tr));
         }
 
-        if (pick.global_fx_span >= 0) {
-            plan.global_fx.push_back(effect_spans[pick.global_fx_span].effect);
+        // Global Effect Segments STACK in span declaration order (ADR-0046):
+        // every active global span contributes, chained by the executor.
+        for (int idx : pick.global_fx_spans) {
+            const auto& es = effect_spans[static_cast<std::size_t>(idx)];
+            plan.global_fx.push_back(SpanEffect{es.effect, es.start});
         }
         return plan;
     }
@@ -1717,6 +1728,39 @@ struct Compositor::Impl {
             const GLEffect* e = find_effect_def(inst.name);
             if (!e) continue;
             const uint32_t out = fbo->apply_effect(f.texture, *e, inst);
+            if (!out) continue;
+            f.texture = out;
+            f.black   = false;
+            applied   = true;
+        }
+        return applied;
+    }
+
+    // Span-relative time (seconds, >= 0) an Effect Segment's time-driven pass
+    // sees at grid_t: u_time = grid_t - span_start (ADR-0046). Derived from the
+    // Composition Rate grid time so Preview and Export animate identically.
+    static float span_u_time(ClockTime grid_t, ClockTime span_start) noexcept {
+        if (!grid_t.is_valid()) return 0.0f;
+        int64_t d = grid_t.nanoseconds() - span_start.nanoseconds();
+        if (d < 0) d = 0;
+        return static_cast<float>(static_cast<double>(d) / 1e9);
+    }
+
+    // Like run_effect_chain but for Effect Segments (track_fx): each pass gets
+    // its own u_time from its span start (ADR-0046).
+    bool run_span_effect_chain(CachedFrame& f,
+                               const std::vector<SpanEffect>& chain,
+                               ClockTime grid_t) {
+        if (chain.empty()) return false;
+        if (f.black || f.texture == 0 || f.width <= 0 || f.height <= 0) {
+            return false;
+        }
+        bool applied = false;
+        for (const auto& se : chain) {
+            const GLEffect* e = find_effect_def(se.effect.name);
+            if (!e) continue;
+            const uint32_t out = fbo->apply_effect(
+                f.texture, *e, se.effect, span_u_time(grid_t, se.span_start));
             if (!out) continue;
             f.texture = out;
             f.black   = false;
@@ -1851,7 +1895,7 @@ struct Compositor::Impl {
                         mf.height  = fbo->output_height();
                         mf.black   = false;
                         // track_fx (ADR-0010) on the unified, combined output.
-                        run_effect_chain(mf, tr.track_fx);
+                        run_span_effect_chain(mf, tr.track_fx, plan.grid_t);
                         fbo->bind_for_blend();
                         fbo->blit_2d(mf.texture, 1.0f);
                         any_drawn = true;
@@ -1865,7 +1909,7 @@ struct Compositor::Impl {
             CachedFrame f = item.source;
 
             bool bounced = run_effect_chain(f, item.effects);
-            if (run_effect_chain(f, tr.track_fx)) bounced = true;
+            if (run_span_effect_chain(f, tr.track_fx, plan.grid_t)) bounced = true;
             if (bounced) fbo->bind_for_blend();
 
             const auto br = draw_clip(item, f);
@@ -1915,10 +1959,11 @@ struct Compositor::Impl {
         // last write. (bind_for_blend + blit_2d mirrors how the transition
         // mixed result is folded into the ring above.)
         uint32_t fx_out = fbo->output_texture();
-        for (const auto& inst : plan.global_fx) {
-            const GLEffect* e = find_effect_def(inst.name);
+        for (const auto& se : plan.global_fx) {
+            const GLEffect* e = find_effect_def(se.effect.name);
             if (!e) continue;
-            const uint32_t res = fbo->apply_effect(fx_out, *e, inst);
+            const uint32_t res = fbo->apply_effect(
+                fx_out, *e, se.effect, span_u_time(plan.grid_t, se.span_start));
             if (res) fx_out = res;
         }
         if (fx_out != fbo->output_texture()) {
@@ -2011,6 +2056,19 @@ bool Compositor::set_clip_text_style(const std::string& id, const TextSpec& styl
 
 void Compositor::set_effect_spans(std::vector<EffectSpan> spans) {
     impl_->effect_spans = std::move(spans);
+}
+
+bool Compositor::set_effect_span_param(const std::string& id,
+                                       const std::string& key,
+                                       const ParamValue& value) noexcept {
+    if (id.empty()) return false;
+    bool found = false;
+    for (auto& s : impl_->effect_spans) {
+        if (s.id != id) continue;
+        s.effect.params[key] = value;   // read by the next synthesise_plan
+        found = true;
+    }
+    return found;
 }
 
 void Compositor::set_transitions(std::vector<Transition> transitions) {

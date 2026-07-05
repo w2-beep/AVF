@@ -40,6 +40,16 @@ struct DstRect {
     float h = 1.0f;
 };
 
+// An Effect Instance placed by an Effect Segment (ADR-0046), carrying the span's
+// timeline start so the executor can inject u_time = grid_t - span_start (seconds)
+// into time-driven effect passes — the analogue of a Transition's u_progress.
+// Clip Effects use the plain EffectInstance path (implicit u_time = 0), since a
+// Clip Effect has no span; only Effect Segments animate on span-relative time.
+struct SpanEffect {
+    EffectInstance effect;
+    ClockTime      span_start{};
+};
+
 // One contributing clip in a TrackRenderItem.
 //
 // During a Transition a track has 2+ ClipRenderItems on the same frame;
@@ -85,7 +95,7 @@ struct ClipRenderItem {
 struct TrackRenderItem {
     std::string                  track_id;
     std::vector<ClipRenderItem>  clips;
-    std::vector<EffectInstance>  track_fx;
+    std::vector<SpanEffect>      track_fx;
     bool                         in_transition = false;
     TransitionInstance           transition;            // resolved name + params
     float                        transition_progress = 0.0f;
@@ -107,7 +117,7 @@ struct FramePlan {
     int                          out_h   = 0;
     ClockTime                    grid_t{};
     std::vector<TrackRenderItem> tracks;
-    std::vector<EffectInstance>  global_fx;
+    std::vector<SpanEffect>      global_fx;
 };
 
 }  // namespace android

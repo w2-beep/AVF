@@ -145,7 +145,10 @@ struct RenderPlanPick {
     int                    out_w = 0;
     int                    out_h = 0;
     std::vector<TrackPick> tracks;          // kept only, input order preserved
-    int                    global_fx_span = -1;  // index into spans, or -1
+    // ALL active global-scope spans (empty target) at grid_t, in span
+    // declaration order = stacking z-order (ADR-0046). The executor chains them
+    // over the final composite. Was a single first-match int pre-0046.
+    std::vector<int>       global_fx_spans;      // indices into spans
     std::vector<PlanGate>  gates;           // index-aligned with input tracks
 };
 

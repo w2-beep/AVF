@@ -424,10 +424,15 @@ _Avoid_: "raw" (reserve for the un-converted source layout).
 
 **Effect Definition**:
 The template that names and parameterises a kind of effect: `{name, shader,
-param schema}`. The built-in list (e.g. `grayscale`, `blur`, `vignette`) is
-fixed at compile time; instances reference a definition by name and supply
-argument values for its parameters. Same definition shape backs both Clip
-Effect and Effect Track — there is one effect catalogue, not two.
+param schema}`. The built-in list is fixed at compile time; instances reference
+a definition by name and supply argument values for its parameters. Same
+definition shape backs both Clip Effect and Effect Track — there is one effect
+catalogue, not two. A definition is either **static** (its output depends only
+on the input pixels + its params — `grayscale`, `vignette`, `blur`) or
+**time-driven** (it also samples `u_time`, the engine-injected span-relative
+seconds, to animate — `strobe`, `shake`, `pulse`). `u_time` is NOT a user param;
+it is injected by the executor per frame, the exact analogue of a Transition's
+`u_progress`, so time-driven effects need no keyframes to animate. See ADR-0046.
 _Avoid_: bare "effect" (ambiguous — say Effect Definition or Effect Instance).
 
 **Effect Instance**:
@@ -458,6 +463,24 @@ An Effect Track span's declared target: `global` (re-process the whole composite
 frame) or a single track (re-process only that track's picture). Explicit, not
 inferred from stack position.
 _Avoid_: 作用对象 region (English: Scope).
+
+**Effect Segment (画面特效 / 特效段)**:
+One time-ranged Effect Instance on an Effect Track — the 剪映 特效 modelled as a
+first-class timeline object rather than a clip property. It carries a **stable
+id** (host-assigned, like Clip Identity), a `[start, end)` timeline range, a
+Scope (`global` this round), and its Effect Instance's args. Distinct from a Clip
+Effect (which rides one clip) and from a 滤镜/colour adjustment: an Effect Segment
+is placed, moved, trimmed and deleted independently, and MULTIPLE Segments active
+at the same time **stack** (composited in declaration z-order, each a chained
+full-frame pass) rather than one-wins. Its args are still descriptor-owned
+(ADR-0012), but its stable id enables a **hot param setter** — a slider-driven
+`set_effect_span_param(id, key, value)` that mutates the live Instance in place so
+the next synthesised frame reflects it, no teardown/rebuild (the ADR-0003
+`setClipTransform` hot-path pattern, amending ADR-0012's "no live setter"). See
+ADR-0046.
+_Avoid_: effect clip (it is source-less, not a Clip — say Effect Segment), 滤镜
+(a colour-only Clip Effect, a different concept), bare "effect span" when the
+stable identity matters (say Effect Segment).
 
 **Seek**:
 Jumping the timeline cursor to an absolute time, snapped to the Composition Rate

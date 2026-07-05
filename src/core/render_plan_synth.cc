@@ -8,17 +8,50 @@ namespace avf {
 
 namespace {
 
+// Frame-quantise a span's START for the activation test, identically to
+// active_clip_index (ADR-0016): a span whose start falls inside grid frame k is
+// active from k·frame_dur, not from its sub-frame start. Without this an Effect
+// Segment dropped at a raw, sub-frame playhead is one frame "early" of the
+// committed paused landing (which floors the playhead to the grid) and would not
+// show until the playhead is nudged past the next frame boundary. `frame_dur_ns`
+// <= 0 (or start == 0) leaves the start untouched.
+int64_t frame_snapped_start(ClockTime start, int64_t frame_dur_ns) {
+    const int64_t s = start.nanoseconds();
+    if (frame_dur_ns > 0 && s > 0) return (s / frame_dur_ns) * frame_dur_ns;
+    return s;
+}
+
 // First span whose Scope matches `target` and whose [start, end) covers `t`.
 // Mirrors the legacy Compositor::Impl::active_effect_span_for: half-open range,
-// first match wins. Returns the span index or -1.
+// first match wins. Returns the span index or -1. Start is frame-snapped.
 int active_span_index(const std::vector<SynthSpan>& spans, ClockTime t,
-                      const std::string& target) {
+                      const std::string& target, int64_t frame_dur_ns) {
+    const int64_t tn = t.nanoseconds();
     for (std::size_t i = 0; i < spans.size(); ++i) {
         const SynthSpan& s = spans[i];
         if (s.target_track_id != target) continue;
-        if (t >= s.start && t < s.end) return static_cast<int>(i);
+        const int64_t start = frame_snapped_start(s.start, frame_dur_ns);
+        if (tn >= start && tn < s.end.nanoseconds()) return static_cast<int>(i);
     }
     return -1;
+}
+
+// ALL spans whose Scope matches `target` and whose [start, end) covers `t`, in
+// span declaration order (ADR-0046: global effects stack, declaration = z-order).
+// Track-scoped picking stays single (active_span_index); only global stacks.
+// Start is frame-snapped (see frame_snapped_start).
+std::vector<int> active_span_indices(const std::vector<SynthSpan>& spans,
+                                     ClockTime t, const std::string& target,
+                                     int64_t frame_dur_ns) {
+    const int64_t tn = t.nanoseconds();
+    std::vector<int> out;
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        const SynthSpan& s = spans[i];
+        if (s.target_track_id != target) continue;
+        const int64_t start = frame_snapped_start(s.start, frame_dur_ns);
+        if (tn >= start && tn < s.end.nanoseconds()) out.push_back(static_cast<int>(i));
+    }
+    return out;
 }
 
 // First clip covering `t` on the track. Mirrors active_clip_at: first
@@ -161,7 +194,7 @@ RenderPlanPick synthesise_render_plan(
         pick.clip_index    = ci;
         pick.opacity       = a;
         pick.transform     = eval_transform(live_clip, live_src);
-        pick.track_fx_span = active_span_index(spans, grid_t, tr.id);
+        pick.track_fx_span = active_span_index(spans, grid_t, tr.id, frame_dur_ns);
 
         // Transition (ADR-0029): if grid_t is inside a transition window, attach
         // the frozen partner clip + progress. The LIVE clip is `ci` (the normal
@@ -201,7 +234,7 @@ RenderPlanPick synthesise_render_plan(
         out.tracks.push_back(pick);
     }
 
-    out.global_fx_span = active_span_index(spans, grid_t, /*target=*/"");
+    out.global_fx_spans = active_span_indices(spans, grid_t, /*target=*/"", frame_dur_ns);
     return out;
 }
 

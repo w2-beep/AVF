@@ -494,10 +494,25 @@ class Editor {
     //     unknown id is rejected.
     //
     // Outside the span the effect is a pass-through. Call before prepare().
+    //
+    // `span_id` is the Effect Segment's stable, host-assigned id (ADR-0046).
+    // Empty = anonymous (not hot-settable); a non-empty id lets
+    // set_effect_span_param target this span for a live 强度 drag.
     Result<void> add_effect_span(const std::string& effect_track_id,
                                  EffectInstance effect,
                                  ClockTime start, ClockTime end,
-                                 const std::string& target_track_id = "");
+                                 const std::string& target_track_id = "",
+                                 const std::string& span_id = "");
+
+    // Hot param setter for one Effect Segment (ADR-0046): overwrite `key`'s value
+    // on the span named by `span_id`, live, with NO teardown/rebuild — the next
+    // synthesised frame reflects it (the setClipTransform hot-path, ADR-0003;
+    // amends ADR-0012's deferred live setter). Updates the descriptor too so a
+    // later Rebuild reproduces the value. Drives the 强度 slider under the
+    // latency-and-hot-update rule (live = no undo; host folds one undo on
+    // release). Fails if no prepared timeline or no span with that id.
+    Result<void> set_effect_span_param(const std::string& span_id,
+                                       const std::string& key, ParamValue value);
 
     // Add a boundary Transition between two adjacent clips on one track
     // (ADR-0029, 剪映-style). The window of width `duration` (D) straddles the

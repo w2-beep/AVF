@@ -15,10 +15,19 @@ alwaysApply: true
 
 ## 实时拖动（slider / 拖拽）铁律
 
+- **可见产物必须整体实时跟手，不只是外壳**：拖手柄/滑块时，选择框/手柄**和它包住的内容**（缩略图填充、画面、色块、文字）必须从**同一份 live 几何**一起动，禁止「框动了、里面的填充/画面还停在旧位置，等松手才跳过去」。做法：Canvas/绘制层在拖动中直接读 live 位移量（如 `fxTrimLeftPx`）算出 left/width 再画，而不是读提交后的模型值。对标剪映——**永远实时跟手**。（教训：特效段裁剪时紫色填充没跟手，只有白框在动。）
 - **live = 无 undo + 最轻更新**；松手 commit 折叠成**一个 undo**（base→final）。参考 `SetTextStyleLive` / `SetTextStyleCommit`。
 - **每个输入事件不得阻塞主线程**：能跳就跳。例：仅在「真会改变结果的字段」才做 `measureText`（JNI、且与 reconcile 抢 `@Synchronized` 锁）；颜色/角度/对齐这类不改尺寸的直接套用（见 `styleAffectsSize`）。
 - live 路径**不要动** `isRebuilding` / `isPlaying`（spinner 闪烁、播放态抖动会被当成卡顿）。
 - 重活放 `Dispatchers.Default`；UI 状态每次都更新好让控件跟手，重绘自己按合并循环节流。
+
+## commit（松手）也别闪：结构小改动优先走「就地 reconcile」
+
+松手提交同样要顺滑——**尤其不能让「与本次编辑无关的东西」跟着重刷/闪一下**。
+
+- **判断能不能复用就地 reconcile**：一次编辑若**没改 clip 集合**（如特效段的增/删/移/裁/换特效、转场时长），就应走 decoder-reuse 的**就地 reconcile**（保活 Compositor），用**就地 setter 重推**那部分状态（如 `Compositor::set_effect_spans`），而**不是** warm rebuild。
+- **warm rebuild = 全新 Compositor = filmstrip 归零 → 主轨缩略图闪一下**。所以别为了「省事」把一个本可就地的改动丢进 warm rebuild 的门槛里。（教训：特效段裁剪一开始因 `effect_spans_unchanged()` 不成立而强制 warm rebuild，松手就闪；改成不 gate、在就地路径里 `set_effect_spans` 重推后即消失，和 clip 裁剪一致。）
+- **门槛设计**：`reconcile` 的 in-place gate 里，凡是「有就地 setter 能补齐」的状态就**不该**进 gate 去否决快路径；只有真没有就地手段的（如 transitions）才保留强制 warm rebuild。
 
 ## 提交习惯
 

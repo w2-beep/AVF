@@ -55,6 +55,9 @@ struct EffectSpan {
     ClockTime      start{0};
     ClockTime      end{0};
     std::string    target_track_id;
+    // Stable, host-assigned Effect Segment id (ADR-0046): names one span across
+    // edits so the hot param setter can target it. Empty = not hot-settable.
+    std::string    id;
 };
 
 // A boundary Transition between two adjacent clips on one track (ADR-0029).
@@ -149,6 +152,14 @@ public:
     // tracks: while timeline-time is inside a span, the composited frame is
     // re-processed by that span's effect shader. Empty = no timeline effects.
     void set_effect_spans(std::vector<EffectSpan> spans);
+
+    // Hot param setter for one Effect Segment (ADR-0046): find the live span by
+    // its stable id and overwrite `key`'s value in place, so the next
+    // synthesised frame reflects it — NO teardown/rebuild (the setClipTransform
+    // hot-path, ADR-0003). Lock-free scalar mutation on the timeline worker,
+    // mirroring set_clip_transform. Returns true iff a span with that id exists.
+    bool set_effect_span_param(const std::string& id, const std::string& key,
+                               const ParamValue& value) noexcept;
 
     // Boundary Transitions (ADR-0029). Blended into the per-track contribution
     // at composite time: inside a transition window the track renders its live

@@ -63,7 +63,7 @@ TEST(RenderPlanSynth, KeptSingleTrackFullScreen) {
     EXPECT_EQ(p.tracks[0].clip_index, 0);
     EXPECT_FLOAT_EQ(p.tracks[0].opacity, 1.0f);
     EXPECT_EQ(p.tracks[0].track_fx_span, -1);
-    EXPECT_EQ(p.global_fx_span, -1);
+    EXPECT_TRUE(p.global_fx_spans.empty());
     ASSERT_EQ(p.gates.size(), 1u);
     EXPECT_EQ(p.gates[0], PlanGate::kKept);
 }
@@ -253,14 +253,14 @@ TEST(RenderPlanSynth, TrackScopedSpanMatchesOnlyItsTrack) {
     ASSERT_EQ(p.tracks.size(), 2u);
     EXPECT_EQ(p.tracks[0].track_fx_span, 0);   // track A
     EXPECT_EQ(p.tracks[1].track_fx_span, -1);  // track B
-    EXPECT_EQ(p.global_fx_span, -1);
+    EXPECT_TRUE(p.global_fx_spans.empty());
 }
 
 TEST(RenderPlanSynth, GlobalSpanMatchesEmptyTarget) {
     std::vector<SynthTrack> tracks{track("A", {clip_at(0, 2 * kSec)})};
     std::vector<SynthSpan> spans{SynthSpan{ns(0), ns(2 * kSec), ""}};
     auto p = synth(ns(kSec), tracks, spans, 0, 0);
-    EXPECT_EQ(p.global_fx_span, 0);
+    EXPECT_EQ(p.global_fx_spans, (std::vector<int>{0}));
     EXPECT_EQ(p.tracks[0].track_fx_span, -1);
 }
 
@@ -269,27 +269,42 @@ TEST(RenderPlanSynth, SpanIsHalfOpen) {
     std::vector<SynthSpan> spans{SynthSpan{ns(kSec), ns(2 * kSec), ""}};
 
     // start is inclusive.
-    EXPECT_EQ(synth(ns(kSec), tracks, spans, 0, 0).global_fx_span, 0);
+    EXPECT_EQ(synth(ns(kSec), tracks, spans, 0, 0).global_fx_spans,
+              (std::vector<int>{0}));
     // end is exclusive.
-    EXPECT_EQ(synth(ns(2 * kSec), tracks, spans, 0, 0).global_fx_span, -1);
+    EXPECT_TRUE(synth(ns(2 * kSec), tracks, spans, 0, 0).global_fx_spans.empty());
     // just before end matches.
-    EXPECT_EQ(synth(ns(2 * kSec - 1), tracks, spans, 0, 0).global_fx_span, 0);
+    EXPECT_EQ(synth(ns(2 * kSec - 1), tracks, spans, 0, 0).global_fx_spans,
+              (std::vector<int>{0}));
 }
 
-TEST(RenderPlanSynth, SpanFirstMatchWins) {
+// ADR-0046: multiple active global spans STACK (declaration order = z-order),
+// where the legacy model kept only the first match. The executor chains them.
+TEST(RenderPlanSynth, GlobalSpansStackInDeclarationOrder) {
     std::vector<SynthTrack> tracks{track("A", {clip_at(0, 4 * kSec)})};
     std::vector<SynthSpan> spans{
         SynthSpan{ns(0), ns(4 * kSec), ""},
         SynthSpan{ns(0), ns(4 * kSec), ""}};
     auto p = synth(ns(kSec), tracks, spans, 0, 0);
-    EXPECT_EQ(p.global_fx_span, 0);
+    EXPECT_EQ(p.global_fx_spans, (std::vector<int>{0, 1}));
+}
+
+// Only the spans active at grid_t contribute, still in declaration order.
+TEST(RenderPlanSynth, GlobalSpansStackOnlyActive) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 4 * kSec)})};
+    std::vector<SynthSpan> spans{
+        SynthSpan{ns(0), ns(4 * kSec), ""},          // active at 1s
+        SynthSpan{ns(2 * kSec), ns(4 * kSec), ""},   // not active at 1s
+        SynthSpan{ns(0), ns(2 * kSec), ""}};         // active at 1s
+    auto p = synth(ns(kSec), tracks, spans, 0, 0);
+    EXPECT_EQ(p.global_fx_spans, (std::vector<int>{0, 2}));
 }
 
 TEST(RenderPlanSynth, EmptyTimeline) {
     auto p = synth(ns(0), {}, {}, 0, 0);
     EXPECT_TRUE(p.tracks.empty());
     EXPECT_TRUE(p.gates.empty());
-    EXPECT_EQ(p.global_fx_span, -1);
+    EXPECT_TRUE(p.global_fx_spans.empty());
     EXPECT_EQ(p.out_w, kDefaultProjectWidth);
 }
 
@@ -458,6 +473,26 @@ TEST(RenderPlanSynth, FrameSnapLeavesEndAndPastEndUnchanged) {
     EXPECT_EQ(synthesise_render_plan(ns(5 * kSec), tracks, {}, {}, 0, 0, /*fdur=*/kSec)
                   .gates[0],
               PlanGate::kDroppedNoClip);
+}
+
+// ADR-0046 + ADR-0016: a global Effect Segment dropped at a raw, sub-frame
+// playhead must be active at the committed paused landing (playhead floored to
+// the grid), not only after the playhead is nudged forward — the "选中特效界面没
+//显示特效，往前移一点才有" symptom. Mirrors the clip frame-snap.
+TEST(RenderPlanSynth, FrameSnapActivatesGlobalSpanDroppedMidFrame) {
+    std::vector<SynthTrack> tracks{track("A", {clip_at(0, 6 * kSec)})};
+    std::vector<SynthSpan> spans{SynthSpan{ns(3 * kSec / 2), ns(9 * kSec / 2), ""}};  // [1.5s,4.5s)
+
+    // No quantisation: grid 1s precedes the raw 1.5s start → span not active.
+    EXPECT_TRUE(synthesise_render_plan(ns(kSec), tracks, spans, {}, 0, 0, /*fdur=*/0)
+                    .global_fx_spans.empty());
+    // Quantised to the 1s grid: the start floors to frame 1 (1s) → active at 1s.
+    EXPECT_EQ(synthesise_render_plan(ns(kSec), tracks, spans, {}, 0, 0, /*fdur=*/kSec)
+                  .global_fx_spans,
+              (std::vector<int>{0}));
+    // The END is NOT snapped: a grid past 4.5s stays inactive.
+    EXPECT_TRUE(synthesise_render_plan(ns(5 * kSec), tracks, spans, {}, 0, 0, /*fdur=*/kSec)
+                    .global_fx_spans.empty());
 }
 
 TEST(RenderPlanSynth, FrameSnapKeepsFirstMatchAtContiguousCut) {

@@ -78,6 +78,29 @@ const std::vector<GLEffect>& builtin_effects() noexcept {
         { "grayscale",   kFragGrayscale,
           { { "u_intensity", ParamValue::make_float(1.0f) } } },
         { "invert",      kFragInvert,      {} },
+        // 剪映-style Effect Segment catalogue (ADR-0046). Static adjustment passes:
+        { "vignette",    kFragVignette,
+          { { "u_intensity", ParamValue::make_float(0.6f) } } },
+        { "blur",        kFragBlur,
+          { { "u_radius",    ParamValue::make_float(0.004f) } } },
+        { "sharpen",     kFragSharpen,
+          { { "u_amount",    ParamValue::make_float(1.0f) } } },
+        { "mosaic",      kFragMosaic,
+          { { "u_blocks",    ParamValue::make_float(48.0f) } } },
+        { "chromatic",   kFragChromatic,
+          { { "u_amount",    ParamValue::make_float(0.006f) } } },
+        { "retro",       kFragRetro,
+          { { "u_intensity", ParamValue::make_float(1.0f) } } },
+        // Time-driven passes (read the engine-injected u_time, ADR-0046):
+        { "strobe",      kFragStrobe,
+          { { "u_rate",      ParamValue::make_float(8.0f) },
+            { "u_min",       ParamValue::make_float(0.15f) } } },
+        { "shake",       kFragShake,
+          { { "u_amp",       ParamValue::make_float(0.012f) },
+            { "u_freq",      ParamValue::make_float(6.0f) } } },
+        { "pulse",       kFragPulse,
+          { { "u_amp",       ParamValue::make_float(0.06f) },
+            { "u_rate",      ParamValue::make_float(1.6f) } } },
     };
     return kList;
 }
