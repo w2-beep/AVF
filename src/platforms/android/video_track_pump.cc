@@ -46,6 +46,10 @@ constexpr int64_t kEvictMarginNs  = 120'000'000LL;  // 120ms
 // → 跳过暖机，不重复解码、不丢已缓冲帧）。
 constexpr int64_t kWarmTolNs      = 100'000'000LL;  // 100ms：游标贴近播放头即视为已就位
 constexpr int     kWarmDebounceMs = 120;            // 松手静默窗：抖动期内不暖机，且不挡新 seek
+// do_seek 后判定「前方帧是否与新落点连续」的最大间隔:相邻帧间隔 ~1 个 frame_dur，
+// 旧 run 遗留帧与落点通常相隔数秒。取 250ms 足以区分二者、又不会因抖动/丢帧误切合法
+// 连续 run（极端慢放下可能偏保守多暖机一次，仍正确）。对标 source 层 kContiguousGap*。
+constexpr int64_t kResumeContiguousGapNs = 250'000'000LL;
 
 // 预读门控/驱逐/选帧的纯策略（core/decode_ahead_ring，host 可测）。
 constexpr DecodeAheadPolicy kRingPolicy{kAheadNs, kRingMaxFrames, kEvictMarginNs};
@@ -219,6 +223,50 @@ struct VideoTrackPump::Impl {
         if (frame_ready_cb) frame_ready_cb();
     }
 
+    // 落点后清理 ring 里前方的「非连续」残留帧。
+    //
+    // evict_locked() 只回收播放头后方的帧，因此往回 reposition（如播到 10.8s 后
+    // 拖回 2.7s）会让 ring 里残留旧 run 的远端前向帧。这些帧把 ring_max 抬到旧位置，
+    // decode_wanted()/forward_ready() 便误判「已就位」，play() 跳过 prewarm 和前向
+    // 解码，pump 空转，Compositor 只能供稀疏代理，直到播放头爬回旧帧——即「先卡顿
+    // 到旧位置、再恢复正常」的症状。
+    //
+    // 但不能无脑丢弃前方所有帧：若这次是往前小跳、落点正好落在已缓存的连续 run 里
+    // （如从 2.1s 播到 2.6s 又拖到 2.2s），那段连续帧是合法预读，丢了要白白重暖。
+    // 所以按连续性丢弃：ring 排序后保留历史/committed（pts <= t）帧，再从落点起沿
+    // 连续 run（相邻间隔 <= kResumeContiguousGapNs）逐帧保留，遇到第一个空档即停，
+    // 空档之后（旧 run 遗留、相隔数秒）全部丢弃。
+    // 这样合法连续 run 得以保留（省去重暖），而真正的 stale run 被清走，
+    // forward_ready() 只在真有连续预读时才为真。
+    void drop_discontiguous_ahead(ClockTime t) {
+        const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+        std::lock_guard<std::mutex> lk(ring_mu);
+        if (ring.size() <= 1) return;
+        auto pts_of = [](const CachedFrame& e) {
+            return e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN;
+        };
+        std::sort(ring.begin(), ring.end(),
+                  [&](const CachedFrame& a, const CachedFrame& b) {
+                      return pts_of(a) < pts_of(b);
+                  });
+        std::deque<CachedFrame> kept;
+        int64_t prev = tn;  // 首个前向帧须与落点相邻
+        for (auto& e : ring) {
+            const int64_t p = pts_of(e);
+            if (p == INT64_MIN || p <= tn) {   // 历史 / committed：始终保留
+                kept.push_back(std::move(e));
+                continue;
+            }
+            if (p - prev <= kResumeContiguousGapNs) {  // 与当前 run 连续
+                prev = p;
+                kept.push_back(std::move(e));
+            } else {
+                break;  // 解码空档 -> 其后均为旧 run 遗留，丢弃
+            }
+        }
+        ring = std::move(kept);
+    }
+
     void do_decode_one() {
         CachedFrame f;
         bool        src_eos = false;
@@ -286,7 +334,10 @@ struct VideoTrackPump::Impl {
                 ready_seq_ = seq;  // mark THIS seq complete (stale or not)
             }
         }
-        if (publish) push_frame(f);   // fires frame_ready_cb on success
+        if (publish) {
+            push_frame(f);   // fires frame_ready_cb on success
+            drop_discontiguous_ahead(t);
+        }
         ready_cv.notify_all();
     }
 

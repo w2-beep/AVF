@@ -661,10 +661,28 @@ void FfmpegDemux::run_loop() {
         const int64_t  target_us = seek_target_us_.load();
         const uint32_t seqnum    = seek_seqnum_.load(std::memory_order_acquire);
         const int64_t  target_ns = target_us * 1000;
-        const int rc = av_seek_frame(
-            fmt_ctx_, /*stream*/ -1,
-            av_rescale_q(target_us, AVRational{1, 1'000'000}, AV_TIME_BASE_Q),
-            AVSEEK_FLAG_BACKWARD);
+        // Seek anchored on the video stream (falling back to audio, then the
+        // container default). Seeking with stream=-1 positions by the format's
+        // generic/file-offset mechanism, which can leave the read head PAST the
+        // previous video keyframe: the decoder's first decodable frame then
+        // lands on the NEXT keyframe (after the target), which VideoTrackSource
+        // rejects as a "distant first frame" — the preview appears frozen until
+        // it recovers. Anchoring BACKWARD on the video stream's own keyframe
+        // index guarantees we land on a keyframe <= target so forward decode
+        // can reach it.
+        int     seek_stream = video_stream_index_ >= 0 ? video_stream_index_
+                                                       : audio_stream_index_;
+        int64_t seek_ts;
+        if (seek_stream >= 0) {
+            seek_ts = av_rescale_q(target_us, AVRational{1, 1'000'000},
+                                   fmt_ctx_->streams[seek_stream]->time_base);
+        } else {
+            seek_stream = -1;
+            seek_ts = av_rescale_q(target_us, AVRational{1, 1'000'000},
+                                   AV_TIME_BASE_Q);
+        }
+        const int rc =
+            av_seek_frame(fmt_ctx_, seek_stream, seek_ts, AVSEEK_FLAG_BACKWARD);
         const bool seek_ok = (rc >= 0);
         // FLUSH_START was already emitted by handle_seek() on the seeking
         // thread (to unblock a read task parked in a downstream queue push).
@@ -685,8 +703,8 @@ void FfmpegDemux::run_loop() {
                 audio_pad_->send_event(stamped(Event::make_flush_stop(true)));
             }
         } else {
-            AVF_INFO(TAG, "seeked to %lld us (seq=%u)",
-                       static_cast<long long>(target_us), seqnum);
+            AVF_INFO(TAG, "seeked to %lld us (seq=%u, anchor_stream=%d)",
+                       static_cast<long long>(target_us), seqnum, seek_stream);
             const int64_t last_pts = last_emitted_pts_ns_.load(
                 std::memory_order_acquire);
             const int64_t consumed =
