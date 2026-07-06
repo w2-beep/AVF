@@ -71,8 +71,13 @@ LRU** GOP Cache, and add a **forward-vs-seek cost decision** to `get_frame_at`.
   budget** at **full source resolution** (these are the *exact* frames; a
   committed landing must stay pixel-accurate, so no downscale here — downscaling
   is the Scrub Cache's job, not the GOP Cache's).
-- Default ~2–4 GOPs per source (≈192–256MB) — enough that an A/B pair both stay
-  resident across each other's decode.
+- Default **512MB** (`kDefaultByteBudget`, tunable via `set_byte_budget`) — enough
+  that an A/B pair both stay resident across each other's decode. A full-res 1080p
+  RGBA frame is ~8MB, so 512MB holds ~1–2 typical GOPs at 1080p; the earlier
+  estimate of ~192–256MB assumed shorter GOPs / lower resolution and proved too
+  tight to keep both sides of an A/B scrub resident in practice. The number is a
+  single tunable, not a correctness bound (over-budget only evicts the coldest
+  GOP, never a frame needed for the current landing).
 - This is **per `VideoTrackSource`**, so multi-clip / multi-track sums up. It must
   be brought under the **global texture-memory budget** that ADR-0013/0015 already
   flag as an open question (that "preview `GlFrameCache`" is exactly this GOP

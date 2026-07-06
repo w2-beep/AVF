@@ -17,7 +17,9 @@ of re-decoding a just-resident GOP.
   still runs, but previously decoded frames stay resident.
 - **Byte budget, not frame count.** Replace `kDefaultCacheBudget = 64` (frame
   count) with a per-`VideoTrackSource` **byte budget** at full source resolution
-  (default ~192–256MB ≈ 2–4 GOPs). Exact-frame path → no downscale.
+  (default **512MB** `kDefaultByteBudget`, tunable; ~1–2 typical 1080p GOPs at
+  ~8MB/frame — the initial ~192–256MB estimate was too tight to keep both sides of
+  an A/B scrub resident). Exact-frame path → no downscale.
 - **GOP-aware LRU eviction.** When `resident_bytes > budget`, evict the
   **least-recently-used whole keyframe-group** (GOP prefix `K..T`), not individual
   frames. "Used" = touched by a `lookup`/hit or an insert. Grouping keeps every

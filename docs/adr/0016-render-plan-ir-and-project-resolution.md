@@ -198,11 +198,23 @@ out to the encoder/sink; the Compositor's executor produces one
   decoded exact frame lands), and the second composite's `glClear` wipes the
   texture the sink just received → both tracks flash black. `CompositorFbo`
   alternates between `out_tex_[2]` each `begin()`, so the texture being
-  cleared is never the one most recently handed to the sink. Two buffers
-  suffice for a single one-deep consumer. NOTE: the global Effect Track
-  output still lands in the single `effect_tex_[0]`; when global effects +
-  stepping combine, that path needs the same ping-pong treatment. Deferred
-  until effects-on-timeline lands.
+  cleared is never the one most recently handed to the sink.
+
+  **Amendment (superseded the "two buffers suffice" claim).** Two buffers only
+  *lower the odds*: the sink and compositor run on unsynchronised threads, so a
+  sink stalled behind a cache-miss decode during an aggressive scrub can be
+  lapped and have its in-flight texture cleared before present. The real
+  guarantee is now an explicit **held-texture handshake**: `begin(held_tex)`
+  takes the texture the sink reports it is actively presenting (0 when idle) and
+  skips both it and the just-published slot when choosing the next output slot,
+  so the in-flight texture is never reused mid-draw. `kNumOutTex` is therefore
+  bumped to **4** — enough that a free slot always exists after skipping those
+  two — rather than a fixed 2-buffer ring being relied on for correctness.
+  `glFinish` in `end()` still guarantees the producer's own render is
+  GPU-complete before present. (The prior deferred NOTE — the global Effect
+  Track output aliasing a single `effect_tex_[0]` — is now resolved: effects run
+  through a 2-texture `effect_tex_[2]` ping-pong that never aliases its input,
+  ADR-0046.)
 
 ## Open questions
 
