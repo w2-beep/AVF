@@ -60,6 +60,9 @@ struct AudioTrack::Impl {
     std::string         name;
     std::vector<ClipRt> clips;
 
+    // Audio decode backend for every source this track opens (ADR-0047).
+    AudioDecodeMode     decode_mode = AudioDecodeMode::Software;
+
     // Bounded activation: the streaming clip (active) + a prefetched neighbour
     // (same <=2 budget as the VideoTrack).
     std::unique_ptr<AudioTrackSource> active_src;
@@ -218,6 +221,7 @@ struct AudioTrack::Impl {
         if (clips[ci].is_silent()) return nullptr;
         auto s = std::make_unique<AudioTrackSource>(name + ".clip" + std::to_string(ci));
         s->set_source_url(clips[ci].source_uri);
+        s->set_decode_mode(decode_mode);
         if (auto rc = s->open(); !rc) {
             AVF_ERROR(TAG, "[%s] open clip %d (%s) failed: %s", name.c_str(), ci,
                       clips[ci].source_uri.c_str(), rc.error().message().c_str());
@@ -322,6 +326,10 @@ struct AudioTrack::Impl {
 AudioTrack::AudioTrack(std::string name)
     : impl_(std::make_unique<Impl>(std::move(name))) {}
 AudioTrack::~AudioTrack() { close(); }
+
+void AudioTrack::set_decode_mode(AudioDecodeMode mode) {
+    impl_->decode_mode = mode;
+}
 
 void AudioTrack::set_clips(std::vector<TrackClip> clips) {
     impl_->clips.clear();

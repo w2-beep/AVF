@@ -51,6 +51,10 @@ public:
     // timeline_start. Empty track_id == implicit "track-0".
     void set_clips(std::vector<TrackClip> clips);
 
+    // Select the audio decode backend for every track this Mixer opens
+    // (ADR-0047). Call before open(); defaults to Software (libavcodec).
+    void set_decode_mode(AudioDecodeMode mode);
+
     // In-place Timeline Reconcile (ADR-0002 Option B): re-parameterise the live
     // tracks WITHOUT reopening audio decoders — the audio mirror of
     // Compositor::reconcile. Each AudioTrack re-adopts its active source by Clip

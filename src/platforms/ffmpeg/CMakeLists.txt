@@ -10,6 +10,7 @@ endif()
 
 set(AVF_FFMPEG_SOURCES
     ffmpeg_demux.cc
+    ffmpeg_audio_decoder.cc
     ffmpeg_mux_sink.cc
     plugin.cc)
 
@@ -19,4 +20,4 @@ target_sources(avf-core PRIVATE ${AVF_FFMPEG_SOURCES})
 target_link_libraries(avf-core PUBLIC ffmpeg::all)
 target_compile_definitions(avf-core PUBLIC AVF_HAS_FFMPEG)
 
-message(STATUS "AVF: FFmpeg elements enabled (FfmpegDemux)")
+message(STATUS "AVF: FFmpeg elements enabled (FfmpegDemux, FfmpegAudioDecoder)")

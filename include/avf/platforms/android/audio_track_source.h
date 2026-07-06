@@ -31,6 +31,12 @@
 namespace avf {
 namespace android {
 
+// Audio decode backend selector (ADR-0047). `Auto` resolves to `Software`.
+// Software = FfmpegAudioDecoder (libavcodec); Hardware = AndroidAudioDecoder
+// (MediaCodec). Software is the default: it has no hardware create/flush warmup
+// silence and is deterministic across devices (issue 0027).
+enum class AudioDecodeMode : uint8_t { Auto = 0, Software = 1, Hardware = 2 };
+
 // Canonical audio mixing domain (ADR-0007). All AudioTrackSource output and all
 // Mixer math is in this format; the sink converts it to the device format.
 constexpr int      kAudioRate     = 48000;
@@ -59,6 +65,10 @@ public:
     // Configuration (call before open()). Mutually exclusive (mirrors demux).
     void set_source_url(std::string url);
     void set_source_fd(int fd);
+
+    // Select the audio decode backend (ADR-0047). Must be called before open();
+    // the decoder is instantiated there. Defaults to Software.
+    void set_decode_mode(AudioDecodeMode mode);
 
     Result<void> open();
     void         close();

@@ -422,6 +422,15 @@ depth, endianness, signedness, float); conversion to the canonical format
 happens once, at the source edge (`core/pcm_convert`).
 _Avoid_: "raw" (reserve for the un-converted source layout).
 
+**Audio decode backend** (`AudioDecodeMode`):
+The selectable decoder behind each `AudioTrackSource` (ADR-0047): `Software`
+(`FfmpegAudioDecoder`, libavcodec — the default) or `Hardware`
+(`AndroidAudioDecoder`, MediaCodec). `Auto` resolves to `Software`. Software has
+no hardware create/flush warmup silence and is deterministic across devices
+(issue 0027); the choice threads `Editor → Mixer → AudioTrack → AudioTrackSource`
+and both backends honour the same S16LE raw-caps contract, so nothing downstream
+changes. _Avoid_: "codec" for the mode (reserve for the concrete element).
+
 **Effect Definition**:
 The template that names and parameterises a kind of effect: `{name, shader,
 param schema}`. The built-in list is fixed at compile time; instances reference

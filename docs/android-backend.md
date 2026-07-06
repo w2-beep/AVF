@@ -9,7 +9,8 @@ toolchain has `ANDROID` defined.
 | AVF element                | Backed by                       | Mode                                 |
 |----------------------------|---------------------------------|--------------------------------------|
 | `AndroidVideoDecoder`      | `AMediaCodec` (NDK)             | Surface output (zero-copy) or ImageReader |
-| `AndroidAudioDecoder`      | `AMediaCodec` (NDK)             | PCM output                           |
+| `AndroidAudioDecoder`      | `AMediaCodec` (NDK)             | PCM output — `Hardware` audio backend (ADR-0047) |
+| `FfmpegAudioDecoder`       | libavcodec (FFmpeg 7.x)         | PCM output — `Software` audio backend, **default** (ADR-0047); no MediaCodec warmup silence |
 | `AndroidVideoEncoder`      | `AMediaCodec` (NDK)             | Surface input (default) or Buffer    |
 | `AndroidVideoSink`         | App-provided `ANativeWindow`    | Drives display timing via `AMediaCodec_releaseOutputBufferAtTime` (Surface mode); does not need EGL |
 | `AndroidAudioSink`         | Oboe (AAudio + OpenSL ES)       | SPSC ring, low latency               |

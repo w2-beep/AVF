@@ -154,6 +154,7 @@ struct Mixer::Impl {
     std::vector<TrackClip>                       clips;
     std::vector<std::unique_ptr<MixTrackPuller>> pullers;
     int64_t                                      cursor_ns = 0;  // Mixer's own
+    AudioDecodeMode                              decode_mode = AudioDecodeMode::Software;  // ADR-0047
 };
 
 Mixer::Mixer(std::string name) : impl_(std::make_unique<Impl>(std::move(name))) {}
@@ -161,6 +162,10 @@ Mixer::~Mixer() { close(); }
 
 void Mixer::set_clips(std::vector<TrackClip> clips) {
     impl_->clips = std::move(clips);
+}
+
+void Mixer::set_decode_mode(AudioDecodeMode mode) {
+    impl_->decode_mode = mode;
 }
 
 Result<void> Mixer::open() {
@@ -184,6 +189,7 @@ Result<void> Mixer::open() {
             (track_id.empty() ? "" : "[" + track_id + "]");
         puller->track_id = track_id;
         puller->track = std::make_unique<AudioTrack>(aname);
+        puller->track->set_decode_mode(impl_->decode_mode);
         puller->track->set_clips(std::move(tclips));
         if (auto rc = puller->open(); !rc) {
             AVF_ERROR(TAG, "[%s] %s open failed: %s", impl_->name.c_str(),
@@ -261,6 +267,7 @@ Result<void> Mixer::reconcile(std::vector<TrackClip> clips, ClockTime landing) {
             (track_id.empty() ? "" : "[" + track_id + "]");
         puller->track_id = track_id;
         puller->track    = std::make_unique<AudioTrack>(aname);
+        puller->track->set_decode_mode(impl_->decode_mode);
         puller->track->set_clips(tclips);
         if (auto rc = puller->open(); !rc) {
             AVF_ERROR(TAG, "[%s] reconcile: add track '%s' open failed (%s)",

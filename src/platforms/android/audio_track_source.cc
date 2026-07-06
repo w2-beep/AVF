@@ -20,8 +20,12 @@
 #include "avf/core/pad.h"
 #include "avf/core/pipeline.h"
 #include "avf/core/track_source.h"
+#include "avf/base/base_decoder.h"
 #include "avf/platforms/android/android_audio_decoder.h"
 #include "avf/platforms/ffmpeg/ffmpeg_demux.h"
+#ifdef AVF_HAS_FFMPEG
+#include "avf/platforms/ffmpeg/ffmpeg_audio_decoder.h"
+#endif
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -186,8 +190,10 @@ struct AudioTrackSource::Impl {
 
     std::unique_ptr<Pipeline>             pipeline;
     std::shared_ptr<ffmpeg::FfmpegDemux>  demux;
-    std::shared_ptr<AndroidAudioDecoder>  adec;
+    std::shared_ptr<BaseDecoder>          adec;   // Ffmpeg (sw) or Android (hw)
     std::shared_ptr<PcmCollector>         collector;
+
+    AudioDecodeMode decode_mode = AudioDecodeMode::Software;  // ADR-0047
 
     bool      opened    = false;
     bool      has_audio = false;
@@ -397,6 +403,9 @@ void AudioTrackSource::set_source_fd(int fd) {
     impl_->source_fd = fd;
     impl_->source_url.clear();
 }
+void AudioTrackSource::set_decode_mode(AudioDecodeMode mode) {
+    impl_->decode_mode = mode;
+}
 
 Result<void> AudioTrackSource::open() {
     if (impl_->opened) return ok();
@@ -425,7 +434,26 @@ Result<void> AudioTrackSource::open() {
         return ok();
     }
 
-    impl_->adec      = std::make_shared<AndroidAudioDecoder>(impl_->name + "-adec");
+    // Decoder backend factory (ADR-0047). Software (libavcodec) is the default;
+    // it has no MediaCodec create/flush warmup silence and is deterministic.
+    // Falls back to hardware when FFmpeg isn't compiled in.
+    bool want_software = impl_->decode_mode != AudioDecodeMode::Hardware;
+#ifndef AVF_HAS_FFMPEG
+    want_software = false;
+#endif
+#ifdef AVF_HAS_FFMPEG
+    if (want_software) {
+        impl_->adec =
+            std::make_shared<ffmpeg::FfmpegAudioDecoder>(impl_->name + "-adec-sw");
+        AVF_INFO(TAG, "[%s] audio decode backend: software (libavcodec)",
+                 impl_->name.c_str());
+    }
+#endif
+    if (!impl_->adec) {
+        impl_->adec = std::make_shared<AndroidAudioDecoder>(impl_->name + "-adec");
+        AVF_INFO(TAG, "[%s] audio decode backend: hardware (MediaCodec)",
+                 impl_->name.c_str());
+    }
     impl_->collector = std::make_shared<PcmCollector>(impl_->name + "-collector");
     impl_->pipeline->add(impl_->adec);
     impl_->pipeline->add(impl_->collector);

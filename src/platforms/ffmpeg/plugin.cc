@@ -1,5 +1,6 @@
 #include "avf/platforms/ffmpeg/plugin.h"
 
+#include "avf/platforms/ffmpeg/ffmpeg_audio_decoder.h"
 #include "avf/platforms/ffmpeg/ffmpeg_demux.h"
 #include "avf/platforms/ffmpeg/ffmpeg_mux_sink.h"
 #include "avf/system/registry.h"
@@ -32,6 +33,13 @@ Result<void> register_all_factories() {
         "Multi-pad mp4 muxer (libavformat)",
         make_factory<FfmpegMuxSink>()};
     (void)Registry::instance().register_element_factory(std::move(mux));
+
+    ElementFactoryEntry adec{
+        "ffmpeg.audiodecoder",
+        "Codec/Decoder/Audio",
+        "Software audio decoder (libavcodec) -> S16LE PCM",
+        make_factory<FfmpegAudioDecoder>()};
+    (void)Registry::instance().register_element_factory(std::move(adec));
     return ok();
 }
 

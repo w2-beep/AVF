@@ -36,6 +36,10 @@ public:
     AudioTrack(const AudioTrack&)            = delete;
     AudioTrack& operator=(const AudioTrack&) = delete;
 
+    // Audio decode backend for every source this track opens (ADR-0047).
+    // Call before open(); defaults to Software.
+    void set_decode_mode(AudioDecodeMode mode);
+
     // Clips may be passed in any order; open() sorts by timeline_start. The
     // caller validates non-overlap / source_out presence (Editor::prepare).
     void set_clips(std::vector<TrackClip> clips);

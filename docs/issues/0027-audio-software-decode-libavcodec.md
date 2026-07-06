@@ -1,10 +1,18 @@
 # Android audio: decode with libavcodec (software) instead of MediaCodec
 
-> **Status: deferred / backlog.** Diagnosis done and recorded here; not yet
-> implemented. The encoder-delay (negative-pts priming) half of the bug is
-> already fixed by `AudioTrackSource::skip_to` (sample-accurate seek). This
-> issue tracks the deeper switch that also removes the MediaCodec startup
-> warmup-silence and simplifies the audio decode element.
+> **Status: in progress.** Design accepted as **ADR-0047** (configurable audio
+> decode backend, default software). Scope extended beyond the original
+> "replace MediaCodec": the backend is now **selectable** (`AudioDecodeMode`
+> {Auto, Software, Hardware}), so `AndroidAudioDecoder` stays as the hardware
+> fallback while `FfmpegAudioDecoder` (libavcodec) becomes the default. The
+> encoder-delay (negative-pts priming) half of the bug is already fixed by
+> `AudioTrackSource::skip_to` (sample-accurate seek); this issue tracks the
+> software decoder that also removes the MediaCodec startup warmup-silence.
+>
+> **Caveat found during design:** the prebuilt FFmpeg ships Android-only today
+> (`ffmpeg::all` gate in `src/platforms/ffmpeg/CMakeLists.txt`), so the
+> "host-testable" benefit below only materialises once a host FFmpeg target
+> exists; until then the decode-level test is gated behind `ffmpeg::all`.
 
 ## Background — the bug that surfaced this
 

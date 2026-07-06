@@ -1749,6 +1749,9 @@ Result<void> Editor::Impl::start_workers(
     // open — Mixer::reconcile already re-parameterised it). Otherwise build one.
     if (!tl_mixer) {
         tl_mixer = std::make_unique<android::Mixer>("timeline-mixer");
+        // Audio decode backend (ADR-0047). Software (libavcodec) is the default;
+        // flip to Hardware here (or wire a setter) to A/B against MediaCodec.
+        tl_mixer->set_decode_mode(android::AudioDecodeMode::Software);
         tl_mixer->set_clips(std::move(track_clips));
         if (auto rc = tl_mixer->open(); !rc) return rc;
     }
