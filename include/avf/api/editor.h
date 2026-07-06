@@ -73,6 +73,17 @@ struct ParamValue {
     [[nodiscard]] int component_count() const noexcept {
         return static_cast<int>(kind);
     }
+
+    // Value equality (kind + the 4 components). Lets callers detect a param-only
+    // edit — e.g. the reconcile gate spotting a transition whose shader params
+    // changed while its name/duration stayed the same. Exact float compare is
+    // intentional: params come from the authoring setters verbatim.
+    friend bool operator==(const ParamValue& a, const ParamValue& b) noexcept {
+        return a.kind == b.kind && a.v == b.v;
+    }
+    friend bool operator!=(const ParamValue& a, const ParamValue& b) noexcept {
+        return !(a == b);
+    }
 };
 
 // One use of an Effect Definition on the timeline (ADR-0012, issue 0019). A

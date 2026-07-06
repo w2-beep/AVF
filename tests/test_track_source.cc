@@ -210,6 +210,18 @@ TEST(CacheNextContiguous, NonSuccessorIsNotContiguous) {
     EXPECT_FALSE(cache_next_is_contiguous(1'000'000'000, 900'000'000, 100'000'000));    // behind
 }
 
+// --- contiguity_gap_ns (ADR-0045, single gap definition) -------------------
+
+TEST(ContiguityGap, KnownCadenceIsThreeFrames) {
+    EXPECT_EQ(contiguity_gap_ns(33'000'000), 99'000'000);   // ~30fps -> 3 frames
+    EXPECT_EQ(contiguity_gap_ns(16'000'000), 48'000'000);   // ~60fps -> 3 frames
+}
+
+TEST(ContiguityGap, UnknownCadenceFallsBackToFixedSpan) {
+    EXPECT_EQ(contiguity_gap_ns(0), 100'000'000);
+    EXPECT_EQ(contiguity_gap_ns(-1), 100'000'000);
+}
+
 // --- seek_prefer_forward_decode (ADR-0045) ---------------------------------
 
 namespace {

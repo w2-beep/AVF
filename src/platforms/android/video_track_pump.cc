@@ -245,26 +245,19 @@ struct VideoTrackPump::Impl {
         auto pts_of = [](const CachedFrame& e) {
             return e.pts.is_valid() ? e.pts.nanoseconds() : INT64_MIN;
         };
+        // push_frame appended the committed frame to the back, so the ring may no
+        // longer be ascending; sort so the pure ring_reposition_keep sees the
+        // front-prefix it expects (INT64_MIN sorts first, then ascending pts).
         std::sort(ring.begin(), ring.end(),
                   [&](const CachedFrame& a, const CachedFrame& b) {
                       return pts_of(a) < pts_of(b);
                   });
-        std::deque<CachedFrame> kept;
-        int64_t prev = tn;  // 首个前向帧须与落点相邻
-        for (auto& e : ring) {
-            const int64_t p = pts_of(e);
-            if (p == INT64_MIN || p <= tn) {   // 历史 / committed：始终保留
-                kept.push_back(std::move(e));
-                continue;
-            }
-            if (p - prev <= kResumeContiguousGapNs) {  // 与当前 run 连续
-                prev = p;
-                kept.push_back(std::move(e));
-            } else {
-                break;  // 解码空档 -> 其后均为旧 run 遗留，丢弃
-            }
-        }
-        ring = std::move(kept);
+        std::vector<int64_t> pts;
+        pts.reserve(ring.size());
+        for (const auto& e : ring) pts.push_back(pts_of(e));
+        const std::size_t keep = ring_reposition_keep(
+            pts.data(), pts.size(), tn, kResumeContiguousGapNs);
+        ring.erase(ring.begin() + static_cast<std::ptrdiff_t>(keep), ring.end());
     }
 
     void do_decode_one() {

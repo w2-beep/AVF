@@ -121,6 +121,16 @@ enum class SeekLandingPick {
 [[nodiscard]] bool cache_next_is_contiguous(int64_t cursor_pts, int64_t next_pts,
                                             int64_t max_gap_ns) noexcept;
 
+// The single definition of the multi-GOP "contiguous decode" gap (ADR-0045): how
+// far apart two cached frames may sit and still count as adjacent (same decoded
+// run) rather than a hole into a far GOP. Contiguous decode yields ~1 frame gaps,
+// so a few frame durations of slack absorbs cadence jitter / a dropped frame; a
+// larger gap is a genuine decode hole. When the source cadence is unknown
+// (frame_dur_ns <= 0) it falls back to a fixed span. This is the max_gap_ns fed
+// to cache_next_is_contiguous; keeping it here stops the derivation being
+// respelled at each call site.
+[[nodiscard]] int64_t contiguity_gap_ns(int64_t frame_dur_ns) noexcept;
+
 // The seek-vs-stream-forward decision for get_frame_at (ADR-0045). Streaming
 // forward from the current cursor is always correct and, near the target,
 // cheaper than a flush + keyframe seek. It is a frame-cost comparison, not a

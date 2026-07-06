@@ -9,6 +9,7 @@ using avf::DecodeAheadPolicy;
 using avf::ring_decode_wanted;
 using avf::ring_evict_count;
 using avf::ring_pick;
+using avf::ring_reposition_keep;
 
 namespace {
 constexpr int64_t MS = 1'000'000LL;
@@ -123,4 +124,43 @@ TEST(DecodeAheadRing, PickSlowMoStillExact) {
     auto r = ring_pick(pts.data(), pts.size(), 700 * MS);
     EXPECT_EQ(r.index, 0u);
     EXPECT_TRUE(r.bracketed);
+}
+
+// ---- reposition keep (contiguity-aware drop after do_seek) ----------------
+
+TEST(RingRepositionKeep, DropsFarStaleRunAfterBackwardSeek) {
+    // Landed at ~2700ms; ring still holds the old forward run near 10.8s. Keep
+    // only the committed landing frame; drop the seconds-ahead stale run.
+    std::vector<int64_t> pts = {2700 * MS, 10800 * MS, 10833 * MS, 10866 * MS};
+    EXPECT_EQ(ring_reposition_keep(pts.data(), pts.size(), 2700 * MS, 250 * MS),
+              1u);
+}
+
+TEST(RingRepositionKeep, KeepsContiguousForwardRun) {
+    // Small forward hop into an already-buffered contiguous region: the run is
+    // adjacent (~33ms hops) so it is preserved (no needless re-warm).
+    std::vector<int64_t> pts = {2200 * MS, 2233 * MS, 2266 * MS, 2300 * MS};
+    EXPECT_EQ(ring_reposition_keep(pts.data(), pts.size(), 2200 * MS, 250 * MS),
+              4u);
+}
+
+TEST(RingRepositionKeep, KeepsRunThenStopsAtHole) {
+    // A short contiguous run followed by a decode hole: keep the run + landing,
+    // drop everything from the hole onward.
+    std::vector<int64_t> pts = {2000 * MS, 2033 * MS, 2066 * MS, 9000 * MS,
+                                9033 * MS};
+    EXPECT_EQ(ring_reposition_keep(pts.data(), pts.size(), 2000 * MS, 250 * MS),
+              3u);
+}
+
+TEST(RingRepositionKeep, KeepsHistoryAndNoPtsFrames) {
+    // INT64_MIN (no-pts) and behind-landing history frames sort to the front and
+    // are always kept; the far ahead frame is dropped.
+    std::vector<int64_t> pts = {INT64_MIN, 1000 * MS, 2000 * MS, 9000 * MS};
+    EXPECT_EQ(ring_reposition_keep(pts.data(), pts.size(), 2000 * MS, 250 * MS),
+              3u);
+}
+
+TEST(RingRepositionKeep, EmptyKeepsNothing) {
+    EXPECT_EQ(ring_reposition_keep(nullptr, 0, 0, 250 * MS), 0u);
 }

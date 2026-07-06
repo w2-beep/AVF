@@ -59,14 +59,10 @@ constexpr size_t kDefaultByteBudget = 512ull << 20;  // 512MB
 constexpr int64_t kMaxForwardFrames = 60;          // ~2s@30fps / 1s@60fps
 constexpr int64_t kFlushEquivNs     = 50'000'000;  // ~50ms flush+seek overhead
 
-// Read-ahead contiguity gap (ADR-0045). Multi-GOP retention means the pool can
-// hold disjoint cached regions; the forward read-ahead (lookup_after) must only
-// serve a cached frame that is the cursor's genuine successor. Contiguous decode
-// yields ~1-frame gaps, so a few frame durations is a safe "adjacent" bound;
-// anything larger is a decode hole and we stream forward instead. Falls back to
-// a fixed span when the source cadence is unknown.
-constexpr int64_t kContiguousGapFrames     = 3;            // adjacent-frame slack
-constexpr int64_t kContiguousGapFallbackNs = 100'000'000;  // 100ms (cadence unknown)
+// Read-ahead contiguity gap (ADR-0045): the "adjacent frame vs decode hole"
+// bound. Definition lives in core::contiguity_gap_ns(frame_dur) — both the HIT
+// gate and the forward read-ahead below read it, so the derivation is written
+// once (not respelled per call site).
 
 // --- blit shaders (OES external -> 2D, mirrors the GL sink's pass 0) -------
 constexpr const char* kVertexShader = R"(#version 300 es
@@ -1099,9 +1095,8 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     if (!force_decode) {
         int64_t hit_pts = 0;
         int64_t ceil_pts = 0;
-        const int64_t fdur = impl_->demux->video_frame_duration_ns();
-        const int64_t max_gap =
-            (fdur > 0) ? (fdur * kContiguousGapFrames) : kContiguousGapFallbackNs;
+        const int64_t fdur    = impl_->demux->video_frame_duration_ns();
+        const int64_t max_gap = contiguity_gap_ns(fdur);
         uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
         // Clip-end exception: the floor frame legitimately has NO cached successor
         // when it is the source's LAST frame — lookup_after fails not because of a
@@ -1414,9 +1409,8 @@ Result<void> VideoTrackSource::advance_next_locked(CachedFrame& out,
     {
         int64_t nxt_pts = 0;
         if (uint32_t tex = impl_->gl->lookup_after(impl_->last_returned_pts, nxt_pts)) {
-            const int64_t fdur = impl_->demux->video_frame_duration_ns();
-            const int64_t max_gap = (fdur > 0) ? (fdur * kContiguousGapFrames)
-                                               : kContiguousGapFallbackNs;
+            const int64_t max_gap =
+                contiguity_gap_ns(impl_->demux->video_frame_duration_ns());
             if (cache_next_is_contiguous(impl_->last_returned_pts, nxt_pts, max_gap)) {
                 impl_->gl->touch_pts(nxt_pts);   // keep this GOP resident under LRU
                 impl_->last_returned_pts = nxt_pts;

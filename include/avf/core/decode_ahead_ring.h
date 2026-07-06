@@ -66,4 +66,20 @@ struct RingPick {
 [[nodiscard]] RingPick ring_pick(const int64_t* pts, std::size_t n,
                                  int64_t t_ns) noexcept;
 
+// After a reposition (do_seek), how many frames to KEEP from an ASCENDING-pts
+// ring so only a contiguous forward run survives (ADR-0045 multi-GOP, seek→play
+// continuity). A backward reposition leaves the ring holding the old run's
+// far-ahead frames; those make the ring look forward-provisioned and starve the
+// warm/decode. Keep every history/committed frame (pts <= landing_ns, plus
+// no-pts INT64_MIN frames that sort to the front) and then the contiguous run
+// from the landing — each next frame within `gap_ns` of the previous kept one —
+// stopping at the first decode hole. Everything past that hole (the stale old
+// run, seconds ahead) is dropped. Because the input is sorted ascending, the
+// kept set is a front prefix, so the return value is the prefix length: the
+// caller keeps pts[0..keep) and drops the tail. `gap_ns` is the reposition
+// contiguity gap (see core::contiguity_gap_ns for the sibling in-GOP gap).
+[[nodiscard]] std::size_t ring_reposition_keep(const int64_t* pts, std::size_t n,
+                                               int64_t landing_ns,
+                                               int64_t gap_ns) noexcept;
+
 }  // namespace avf

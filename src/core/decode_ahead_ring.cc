@@ -58,4 +58,22 @@ RingPick ring_pick(const int64_t* pts, std::size_t n, int64_t t_ns) noexcept {
     return RingPick{best, has_after};
 }
 
+std::size_t ring_reposition_keep(const int64_t* pts, std::size_t n,
+                                 int64_t landing_ns, int64_t gap_ns) noexcept {
+    int64_t     prev = landing_ns;  // first forward frame must be adjacent to it
+    std::size_t keep = 0;
+    for (; keep < n; ++keep) {
+        const int64_t p = pts[keep];
+        if (p == INT64_MIN || p <= landing_ns) {
+            continue;  // history / committed / no-pts: always kept (prefix)
+        }
+        if (p - prev <= gap_ns) {
+            prev = p;   // still on the contiguous forward run
+        } else {
+            break;      // decode hole -> stale old run begins here
+        }
+    }
+    return keep;
+}
+
 }  // namespace avf

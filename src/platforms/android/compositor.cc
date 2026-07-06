@@ -23,6 +23,7 @@
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
 #include "avf/core/project_resolution.h"                  // ADR-0016 Project Resolution
+#include "avf/core/playback_clock.h"                       // snap_to_grid (composition grid floor)
 #include "avf/core/render_plan_synth.h"                   // ADR-0016 plan synthesis policy
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/filmstrip_renderer.h"      // ADR-0044 Filmstrip Surface
@@ -840,10 +841,10 @@ struct Compositor::Impl {
         const int64_t orig = p.timeline_start().nanoseconds();
         const int64_t end  = p.timeline_end().nanoseconds();
         if (end <= orig) return false;  // unresolved / zero-length: never active
-        int64_t start = orig;
-        if (frame_dur_ns_ > 0 && start > 0) {
-            start = (start / frame_dur_ns_) * frame_dur_ns_;
-        }
+        // Same composition-grid floor as core::active_clip_index (ADR-0016) — one
+        // primitive so the Text/Image Pass injection gate can't drift from the
+        // Render Plan gate.
+        const int64_t start = snap_to_grid(orig, frame_dur_ns_);
         return tn >= start && tn < end;
     }
 
@@ -1290,19 +1291,6 @@ struct Compositor::Impl {
                (first ? 1 : 0);
     }
 
-    // Find the first ACTIVE effect span at timeline-time `t` whose target
-    // track id matches `target_track_id` (empty = global scope, ADR-0010 /
-    // issue 0018). Returns nullptr if no span matches.
-    const EffectSpan* active_effect_span_for(ClockTime t,
-                                              const std::string& target_track_id)
-        const noexcept {
-        for (const auto& s : effect_spans) {
-            if (s.target_track_id != target_track_id) continue;
-            if (t >= s.start && t < s.end) return &s;
-        }
-        return nullptr;
-    }
-
     // Ensure the FBO exists at the current Project Resolution, rebuilding it if
     // the resolution changed. The canvas is the project size (explicit or the
     // fixed default), not derived from any source frame (ADR-0016).
@@ -1681,7 +1669,8 @@ struct Compositor::Impl {
 
             if (tp.track_fx_span >= 0) {
                 const auto& es = effect_spans[tp.track_fx_span];
-                tr.track_fx.push_back(SpanEffect{es.effect, es.start});
+                tr.track_fx.push_back(
+                    SpanEffect{es.effect, snapped_span_start(es.start)});
             }
             plan.tracks.push_back(std::move(tr));
         }
@@ -1690,7 +1679,8 @@ struct Compositor::Impl {
         // every active global span contributes, chained by the executor.
         for (int idx : pick.global_fx_spans) {
             const auto& es = effect_spans[static_cast<std::size_t>(idx)];
-            plan.global_fx.push_back(SpanEffect{es.effect, es.start});
+            plan.global_fx.push_back(
+                SpanEffect{es.effect, snapped_span_start(es.start)});
         }
         return plan;
     }
@@ -1734,6 +1724,16 @@ struct Compositor::Impl {
             applied   = true;
         }
         return applied;
+    }
+
+    // Floor an Effect Segment's start onto the composition grid — the SAME floor
+    // core::active_span_index uses to ACTIVATE the span (ADR-0016/0046). u_time is
+    // measured from this snapped start, not the raw sub-frame start, so a span
+    // placed mid-frame animates from exactly 0 on its first visible grid frame
+    // (a raw start would leave u_time up to almost one frame off, out of phase
+    // with preview==export). frame_dur_ns_ <= 0 leaves the start untouched.
+    ClockTime snapped_span_start(ClockTime start) const noexcept {
+        return ClockTime(snap_to_grid(start.nanoseconds(), frame_dur_ns_));
     }
 
     // Span-relative time (seconds, >= 0) an Effect Segment's time-driven pass
@@ -2877,12 +2877,13 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     all_eos = true;
     std::vector<CachedFrame> frames(impl_->tracks.size());
     // P1 of ADR-0013: per-track, prefer the pump's decoded ring frame when it
-    // is within tolerance of t (exact, full-res); else hold the previous exact
-    // frame if available; else fall back to the nearest Proxy Frame from the
-    // track's Scrub Cache (non-blocking, read-only); else black. A single proxy
-    // tick at a transition boundary is visibly worse than a one-tick hold-last
-    // because the partner side is a full-res frozen frame. A frame within the
-    // tick's composition window IS the exact frame and should not be replaced.
+    // is within tolerance of t (exact, full-res); else fall back to the nearest
+    // Proxy Frame from the track's Scrub Cache (non-blocking, read-only); else
+    // hold the previous exact frame if available; else black. Proxy WINS over
+    // hold-last (preview_fallback / ADR-0013 amendment, commit 7001ac9): a stale
+    // held frame at a moved playhead reads as a freeze, whereas the proxy tracks
+    // the scrub position — see core::preview_fallback for the ordered policy. A
+    // frame within the tick's composition window IS the exact frame, not replaced.
     // Underrun grace (ADR-0017): only consulted when the sampled frame is NOT
     // bracketed by the decoded ring (t at/beyond ring max). A bracketed frame is
     // exact at any Speed — so this fixed tolerance no longer mis-fires on

@@ -2205,6 +2205,11 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
             if (a.after_clip_index != b.after_clip_index) return false;
             if (a.duration.nanoseconds() != b.duration.nanoseconds()) return false;
             if (a.transition.name != b.transition.name) return false;
+            // Param-only edit (same name + duration, different shader params, e.g.
+            // a dissolve softness slider): the in-place path never re-runs
+            // set_transitions, so without this the live Compositor would keep
+            // blending stale params while preview/export diverge (Bugbot).
+            if (a.transition.params != b.transition.params) return false;
         }
         return true;
     };

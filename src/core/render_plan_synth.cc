@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "avf/core/playback_clock.h"
 #include "avf/core/project_resolution.h"
 
 namespace avf {
@@ -16,9 +17,9 @@ namespace {
 // show until the playhead is nudged past the next frame boundary. `frame_dur_ns`
 // <= 0 (or start == 0) leaves the start untouched.
 int64_t frame_snapped_start(ClockTime start, int64_t frame_dur_ns) {
-    const int64_t s = start.nanoseconds();
-    if (frame_dur_ns > 0 && s > 0) return (s / frame_dur_ns) * frame_dur_ns;
-    return s;
+    // The composition grid floor is one primitive (playback_clock::snap_to_grid);
+    // timeline starts are >= 0, so this is identical to the old local floor.
+    return snap_to_grid(start.nanoseconds(), frame_dur_ns);
 }
 
 // First span whose Scope matches `target` and whose [start, end) covers `t`.
@@ -72,10 +73,7 @@ int active_clip_index(const SynthTrack& tr, ClockTime t, int64_t frame_dur_ns) {
         const int64_t orig_start = p.timeline_start().nanoseconds();
         const int64_t end        = p.timeline_end().nanoseconds();
         if (end <= orig_start) continue;  // unresolved / zero-length: never active
-        int64_t start = orig_start;
-        if (frame_dur_ns > 0 && start > 0) {
-            start = (start / frame_dur_ns) * frame_dur_ns;  // floor to grid frame
-        }
+        const int64_t start = snap_to_grid(orig_start, frame_dur_ns);  // grid floor
         if (tn >= start && tn < end) return static_cast<int>(j);
     }
     return -1;

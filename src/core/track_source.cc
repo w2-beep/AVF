@@ -67,6 +67,16 @@ bool cache_next_is_contiguous(int64_t cursor_pts, int64_t next_pts,
     return (next_pts - cursor_pts) <= max_gap_ns;
 }
 
+int64_t contiguity_gap_ns(int64_t frame_dur_ns) noexcept {
+    // 3 frame durations of slack (adjacent + jitter/one-drop) when the cadence is
+    // known; a fixed 100ms when it isn't. This is the one definition of "adjacent
+    // vs hole" — VideoTrackSource's HIT and read-ahead gates both read it.
+    constexpr int64_t kContiguousGapFrames     = 3;
+    constexpr int64_t kContiguousGapFallbackNs = 100'000'000LL;  // cadence unknown
+    return frame_dur_ns > 0 ? frame_dur_ns * kContiguousGapFrames
+                            : kContiguousGapFallbackNs;
+}
+
 bool seek_prefer_forward_decode(int64_t cursor_pts, int64_t target_ns,
                                 int64_t floor_keyframe_ns, int64_t frame_dur_ns,
                                 int64_t max_forward_frames,
