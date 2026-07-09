@@ -29,8 +29,10 @@ int64_t scrub_eviction_distance(int64_t timeline_pts, int64_t center) noexcept {
     return std::llabs(timeline_pts - center);
 }
 
-bool scrub_evict_before(int64_t dist_a, uint64_t seq_a, int64_t dist_b,
-                        uint64_t seq_b) noexcept {
+bool scrub_evict_before(bool protect_a, int64_t dist_a, uint64_t seq_a,
+                        bool protect_b, int64_t dist_b, uint64_t seq_b) noexcept {
+    // Unprotected (dense) entries always evict before protected (coarse) ones.
+    if (protect_a != protect_b) return !protect_a;
     if (dist_a != dist_b) return dist_a > dist_b;
     return seq_a < seq_b;
 }

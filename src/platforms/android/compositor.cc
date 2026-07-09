@@ -1001,11 +1001,18 @@ struct Compositor::Impl {
     int64_t  scrub_dense_span_ns     = 10'000'000'000LL;
     int64_t  scrub_dense_interval_ns = 100'000'000LL;
     int64_t  scrub_coarse_interval_ns = 1'000'000'000LL;
-    std::size_t scrub_byte_budget     = static_cast<std::size_t>(512) * 1024 * 1024;
+    // 1 GiB (was 512 MiB): affords a denser (≤0.5s) resident coarse grid so a
+    // medium-speed scrub steps through proxies at a smooth rate instead of the
+    // ~1-3fps of a 1s grid. run_coarse_prepass keeps the grid within a fraction of
+    // THIS budget and widens the interval for long timelines so it never OOMs.
+    std::size_t scrub_byte_budget     = static_cast<std::size_t>(1024) * 1024 * 1024;
     // Fill activity gate (B-strict, ADR-0015): true = paused/track-just-opened
-    // (run the sweep), false = playing (close fill source). Pumps start
-    // PAUSED, so default true matches the post-start_pumps state.
+    // (run the scrub sweep), false = playing (close scrub fill source). Pumps
+    // start PAUSED, so default true matches the post-start_pumps state.
     bool     scrub_fill_active        = true;
+    // Filmstrip fill stays active during playback so timeline thumbnails keep
+    // updating while the playhead scrolls (independent of scrub_fill_active).
+    bool     film_fill_active         = true;
 
     // Filmstrip view state (ADR-0044). Like the Scrub Window state, the
     // Compositor owns it and fans it out to each VideoTrack. The host pushes the
@@ -1365,6 +1372,7 @@ struct Compositor::Impl {
                                     scrub_coarse_interval_ns);
         pt.pump->set_scrub_center(ClockTime{scrub_center_tl_ns});
         pt.pump->set_scrub_fill_active(scrub_fill_active);
+        pt.pump->set_filmstrip_fill_active(film_fill_active);
         pt.pump->set_filmstrip_view(ClockTime{film_view_lo_ns},
                                     ClockTime{film_view_hi_ns}, film_rung_ns);
         return ok();
@@ -2453,6 +2461,7 @@ Result<void> Compositor::start_pumps() {
                                     impl_->scrub_coarse_interval_ns);
         pt.pump->set_scrub_center(ClockTime{impl_->scrub_center_tl_ns});
         pt.pump->set_scrub_fill_active(impl_->scrub_fill_active);
+        pt.pump->set_filmstrip_fill_active(impl_->film_fill_active);
         pt.pump->set_filmstrip_view(ClockTime{impl_->film_view_lo_ns},
                                     ClockTime{impl_->film_view_hi_ns},
                                     impl_->film_rung_ns);
@@ -2622,11 +2631,11 @@ std::size_t Compositor::scrub_proxy_count() const noexcept {
 }
 
 void Compositor::play() {
-    AVF_INFO(TAG, "play(): scrub_fill_active=false (close fill sources)");
-    // B-strict (ADR-0015): playing closes every fill source so playback uses
-    // zero fill codecs. Pause re-opens them. Done before pump->play() so the
-    // fill thread has a chance to flush before the preview decoders compete
-    // for the codec budget.
+    AVF_INFO(TAG, "play(): scrub_fill_active=false (filmstrip fill stays on)");
+    // B-strict (ADR-0015): playing closes every SCRUB fill source so playback
+    // uses zero scrub codecs. Filmstrip fill is independent and keeps running.
+    // Done before pump->play() so the scrub fill thread has a chance to flush
+    // before the preview decoders compete for the codec budget.
     impl_->scrub_fill_active = false;
     for (auto& t : impl_->tracks) {
         if (t.pump) t.pump->set_scrub_fill_active(false);
@@ -2642,7 +2651,7 @@ void Compositor::prewarm(ClockTime t) {
 
 void Compositor::pause() {
     AVF_INFO(TAG,
-             "pause(): snap scrub_center=%.3fs (playhead) -> fill_active=true",
+             "pause(): snap scrub_center=%.3fs (playhead) -> scrub_fill_active=true",
              impl_->playhead_tl_ns / 1e9);
     for (auto& t : impl_->tracks) if (t.pump) t.pump->pause();
     // Snap the Scrub Window center onto the live playhead BEFORE flipping
@@ -2730,6 +2739,13 @@ void Compositor::set_scrub_fill_active(bool active) noexcept {
     impl_->scrub_fill_active = active;
     for (auto& t : impl_->tracks) {
         if (t.pump) t.pump->set_scrub_fill_active(active);
+    }
+}
+
+void Compositor::set_filmstrip_fill_active(bool active) noexcept {
+    impl_->film_fill_active = active;
+    for (auto& t : impl_->tracks) {
+        if (t.pump) t.pump->set_filmstrip_fill_active(active);
     }
 }
 

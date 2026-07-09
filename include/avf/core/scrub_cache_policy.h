@@ -39,9 +39,13 @@ struct ProxyDims {
 [[nodiscard]] int64_t scrub_eviction_distance(int64_t timeline_pts,
                                               int64_t center) noexcept;
 
-// Eviction ranking (ADR-0015): should entry A retire before entry B? Farthest
-// from center goes first; an older insertion seq breaks ties (FIFO under tie).
-[[nodiscard]] bool scrub_evict_before(int64_t dist_a, uint64_t seq_a,
-                                      int64_t dist_b, uint64_t seq_b) noexcept;
+// Eviction ranking (ADR-0015 + coarse-protect amendment): should entry A retire
+// before entry B? UNPROTECTED entries always retire before PROTECTED ones, so the
+// whole-timeline coarse safety grid (protect=true) survives dense-window churn
+// during a fast wide scrub. Within the same protection tier: farthest from center
+// goes first; an older insertion seq breaks ties (FIFO under tie).
+[[nodiscard]] bool scrub_evict_before(bool protect_a, int64_t dist_a, uint64_t seq_a,
+                                      bool protect_b, int64_t dist_b,
+                                      uint64_t seq_b) noexcept;
 
 }  // namespace avf

@@ -87,13 +87,22 @@ TEST(ScrubCachePolicy, DistanceUnknownLayoutIsZero) {
 // ---- eviction ranking -----------------------------------------------------
 
 TEST(ScrubCachePolicy, EvictFarthestFirst) {
-    // A farther from center than B -> A retires first.
-    EXPECT_TRUE(scrub_evict_before(3000 * MS, 10, 1000 * MS, 5));
-    EXPECT_FALSE(scrub_evict_before(1000 * MS, 10, 3000 * MS, 5));
+    // A farther from center than B -> A retires first (same protection tier).
+    EXPECT_TRUE(scrub_evict_before(false, 3000 * MS, 10, false, 1000 * MS, 5));
+    EXPECT_FALSE(scrub_evict_before(false, 1000 * MS, 10, false, 3000 * MS, 5));
 }
 
 TEST(ScrubCachePolicy, EvictTieBreaksByOlderSeq) {
-    // Equal distance -> smaller (older) seq retires first.
-    EXPECT_TRUE(scrub_evict_before(2000 * MS, 5, 2000 * MS, 9));
-    EXPECT_FALSE(scrub_evict_before(2000 * MS, 9, 2000 * MS, 5));
+    // Equal distance -> smaller (older) seq retires first (same tier).
+    EXPECT_TRUE(scrub_evict_before(false, 2000 * MS, 5, false, 2000 * MS, 9));
+    EXPECT_FALSE(scrub_evict_before(false, 2000 * MS, 9, false, 2000 * MS, 5));
+}
+
+TEST(ScrubCachePolicy, EvictUnprotectedBeforeProtected) {
+    // An unprotected (dense) entry retires before a protected (coarse) one even
+    // when the protected one is much farther from center.
+    EXPECT_TRUE(scrub_evict_before(false, 100 * MS, 10, true, 9000 * MS, 5));
+    EXPECT_FALSE(scrub_evict_before(true, 9000 * MS, 5, false, 100 * MS, 10));
+    // Both protected -> falls back to distance ordering.
+    EXPECT_TRUE(scrub_evict_before(true, 3000 * MS, 10, true, 1000 * MS, 5));
 }

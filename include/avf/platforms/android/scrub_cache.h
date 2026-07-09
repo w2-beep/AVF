@@ -66,10 +66,15 @@ public:
     // GlFrameCache minted that texture (GlFrameCache teardown deletes textures
     // unconditionally). Thread-safe; under back-pressure the oldest pending item
     // is dropped.
+    //
+    // `protect` marks this proxy as part of the whole-timeline coarse safety grid
+    // (ADR-0015 amendment): protected entries evict only after ALL unprotected
+    // (dense) entries, so a fast wide scrub always keeps ≤1 coarse-interval
+    // coverage even while the dense window churns. Default false (dense / legacy).
     void enqueue_proxy_texture(int clip_index, int64_t src_pts_ns,
                                std::shared_ptr<TextureLease> src_lease,
                                int32_t src_width, int32_t src_height,
-                               int32_t max_dim);
+                               int32_t max_dim, bool protect = false);
 
     // Block until the upload queue is fully drained (all pending uploads /
     // downscales applied and the GPU has observed them). Used by the fill source

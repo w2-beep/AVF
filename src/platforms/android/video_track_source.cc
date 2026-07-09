@@ -1064,7 +1064,8 @@ void VideoTrackSource::close() {
 }
 
 Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& out,
-                                            bool force_decode) {
+                                            bool force_decode,
+                                            const std::function<bool()>& should_abort) {
     std::lock_guard<std::mutex> guard(impl_->get_mu);
 
     if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
@@ -1282,6 +1283,15 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     CollectorSink::Item item;
 
     while (budget-- > 0) {
+        // 过期即弃: an interactive scrub that has been superseded by a newer seek
+        // abandons here between frames (never mid-flush). We drop whatever partial
+        // landing we have; the caller (do_seek) discards a stale result anyway
+        // (latest-wins), so freeing the decoder for the newest target is the win.
+        if (should_abort && should_abort()) {
+            AVF_INFO(TAG, "get_frame_at %lldus: aborted (superseded) budget=%d",
+                     (long long)(target_ns / 1000), budget);
+            break;
+        }
         if (!impl_->collector->pop(item, /*timeout_ms=*/500)) break;  // stall/stop
         if (item.eos) break;
 

@@ -365,8 +365,8 @@ Effect Track span：
 
 - `Editor::add_effect_span()` 记录为 `effect_spans`。
 - `prepare()` 转成 `android::EffectSpan` 传给 `Compositor`。
-- `Compositor::active_effect_span_for(t, target_track_id)` 找第一个覆盖当前 timeline time 且 Scope 匹配的 span。
-- track-scoped span 放入该 track 的 `track_fx`，global span 放入 `global_fx`。
+- `core::active_span_index` / `active_span_indices`（`synthesise_render_plan` 调用）在合成网格上找覆盖当前 timeline time 且 Scope 匹配的 span：track-scoped 取第一个（single），global 取全部（按声明序叠加，ADR-0046）。span 起点按合成网格 floor（`core::snap_to_grid`）激活，与 clip 激活一致（ADR-0016）。
+- track-scoped span 放入该 track 的 `track_fx`，global span 放入 `global_fx`；Compositor hydration 时把 span 起点也 snap 到网格，使 `u_time` 与激活相位一致。
 
 Layout / dst_rect：
 

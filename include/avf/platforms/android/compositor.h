@@ -332,11 +332,15 @@ public:
     // Replace the Scrub Cache byte budget on every track. Default 512 MB.
     void set_scrub_byte_budget(std::size_t bytes) noexcept;
 
-    // Toggle the per-track fill source lifecycle (B-strict, ADR-0015).
-    // True = paused (open the fill source, run the sweep); false = playing /
-    // closed (close the fill source, park). Wired into Compositor::play /
-    // pause; can be flipped manually for tests.
+    // Toggle the per-track scrub fill source lifecycle (B-strict, ADR-0015).
+    // True = paused (open the scrub fill source, run the sweep); false = playing /
+    // closed (close the scrub fill source, park). Wired into Compositor::play /
+    // pause; can be flipped manually for tests. Does NOT affect Filmstrip fill.
     void set_scrub_fill_active(bool active) noexcept;
+
+    // Toggle the per-track Filmstrip fill loop independently of scrub fill.
+    // Defaults true; Compositor::play() leaves this on.
+    void set_filmstrip_fill_active(bool active) noexcept;
 
     // ADR-0044: report the currently VISIBLE timeline range + zoom (px/sec) so
     // each track fills its Filmstrip Cache at the matching Thumbnail Ladder rung

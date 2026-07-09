@@ -75,6 +75,9 @@ struct ScrubCache::Impl {
         // doesn't re-compute over every entry, and so the resident_bytes_ tally
         // stays in lockstep when an entry is replaced.
         size_t   bytes  = 0;
+        // Whole-timeline coarse safety grid (ADR-0015 amendment): protected
+        // entries evict only after all unprotected (dense) entries.
+        bool     protect = false;
     };
 
     // GPU fill (ADR-0014): downscale src_lease's full-res texture into a
@@ -87,6 +90,7 @@ struct ScrubCache::Impl {
         int32_t                       src_width  = 0;
         int32_t                       src_height = 0;
         int32_t                       max_dim    = 0;
+        bool                          protect    = false;
     };
 
     using Key = std::pair<int, int64_t>;  // (clip_index, source-pts)
@@ -257,12 +261,14 @@ struct ScrubCache::Impl {
         glFinish();
 
         auto lease = std::make_shared<TextureLease>(tex, item.pts_ns);
-        store_proxy(item.clip_index, item.pts_ns, std::move(lease), pw, ph);
+        store_proxy(item.clip_index, item.pts_ns, std::move(lease), pw, ph,
+                    item.protect);
     }
 
     // Insert (or replace) the proxy for (clip_index, pts_ns) and evict to budget.
     void store_proxy(int clip_index, int64_t pts_ns,
-                     std::shared_ptr<TextureLease> lease, int32_t w, int32_t h) {
+                     std::shared_ptr<TextureLease> lease, int32_t w, int32_t h,
+                     bool protect) {
         const size_t bytes = static_cast<size_t>(std::max(0, w)) *
                              static_cast<size_t>(std::max(0, h)) * 4u;
         std::lock_guard<std::mutex> lk(map_mu);
@@ -278,14 +284,18 @@ struct ScrubCache::Impl {
             it->second.height = h;
             it->second.bytes  = bytes;
             it->second.seq    = next_seq_++;
+            // A protected (coarse) re-enqueue keeps protection; a dense refresh at
+            // the same pts must NOT strip an existing coarse proxy's protection.
+            it->second.protect = it->second.protect || protect;
             resident_bytes_  += bytes;
         } else {
             Entry e;
-            e.lease  = std::move(lease);
-            e.width  = w;
-            e.height = h;
-            e.bytes  = bytes;
-            e.seq    = next_seq_++;
+            e.lease   = std::move(lease);
+            e.width   = w;
+            e.height  = h;
+            e.bytes   = bytes;
+            e.seq     = next_seq_++;
+            e.protect = protect;
             by_pts.emplace(pts_ns, std::move(e));
             resident_bytes_ += bytes;
         }
@@ -335,21 +345,23 @@ struct ScrubCache::Impl {
     // over budget (the steady-state path is a single resident_bytes_ check).
     void evict_locked() {
         if (resident_bytes_ <= budget_bytes) return;
-        struct Cand { int clip; int64_t pts; int64_t dist; uint64_t seq; };
+        struct Cand { int clip; int64_t pts; int64_t dist; uint64_t seq; bool protect; };
         std::vector<Cand> cands;
         cands.reserve(resident_count_locked());
         for (const auto& ckv : proxies) {
             for (const auto& pkv : ckv.second) {
                 cands.push_back({ckv.first, pkv.first,
                                  distance_locked(ckv.first, pkv.first),
-                                 pkv.second.seq});
+                                 pkv.second.seq, pkv.second.protect});
             }
         }
-        // Worst eviction candidate first: largest distance, then smallest seq
-        // (ADR-0015 ranking, core/scrub_cache_policy).
+        // Worst eviction candidate first: unprotected before protected, then
+        // largest distance, then smallest seq (ADR-0015 + coarse-protect ranking,
+        // core/scrub_cache_policy).
         std::sort(cands.begin(), cands.end(),
                   [](const Cand& a, const Cand& b) {
-                      return scrub_evict_before(a.dist, a.seq, b.dist, b.seq);
+                      return scrub_evict_before(a.protect, a.dist, a.seq,
+                                                b.protect, b.dist, b.seq);
                   });
         for (const auto& c : cands) {
             if (resident_bytes_ <= budget_bytes) break;
@@ -462,7 +474,7 @@ void ScrubCache::stop() {
 void ScrubCache::enqueue_proxy_texture(int clip_index, int64_t src_pts_ns,
                                        std::shared_ptr<TextureLease> src_lease,
                                        int32_t src_width, int32_t src_height,
-                                       int32_t max_dim) {
+                                       int32_t max_dim, bool protect) {
     if (!src_lease || !src_lease->tex || src_width <= 0 || src_height <= 0) return;
     Impl::Pending p;
     p.clip_index = clip_index;
@@ -471,6 +483,7 @@ void ScrubCache::enqueue_proxy_texture(int clip_index, int64_t src_pts_ns,
     p.src_width  = src_width;
     p.src_height = src_height;
     p.max_dim    = max_dim;
+    p.protect    = protect;
     {
         std::lock_guard<std::mutex> lk(impl_->cmd_mu);
         if (impl_->stop_) return;

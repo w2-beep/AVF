@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,8 +65,12 @@ public:
 
     // By-time pull tree, all in TIMELINE time (ADR-0003). See VideoTrackSource for
     // the per-clip semantics; here a gap yields out.black = true at `pts`.
+    // should_abort (optional): forwarded to VideoTrackSource::get_frame_at so an
+    // interactive scrub superseded by a newer seek abandons an in-flight full-res
+    // decode ("过期即弃"). See VideoTrackSource for the exact semantics.
     Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out,
-                              bool force_decode = false);
+                              bool force_decode = false,
+                              const std::function<bool()>& should_abort = {});
     Result<void> advance_next(CachedFrame& out, bool& reached_eos);
     Result<void> step_forward(CachedFrame& out, bool& reached_eos);
     Result<void> step_backward(CachedFrame& out);
@@ -132,11 +137,16 @@ public:
     // the new budget is lower than the resident size. Cheap; thread-safe.
     void set_scrub_byte_budget(std::size_t bytes);
 
-    // Toggle the fill source's lifecycle gate (B-strict, ADR-0015). True on
-    // pause / track open while paused; false on play / track close. The fill
-    // thread opens its dedicated VideoTrackSource on true and closes it on
-    // false, so playback runs with zero fill codecs. Wakes the fill thread.
+    // Toggle the scrub fill source's lifecycle gate (B-strict, ADR-0015). True on
+    // pause / track open while paused; false on play / track close. The scrub fill
+    // thread opens its dedicated VideoTrackSource on true and closes it on false,
+    // so playback runs with zero scrub fill codecs. Wakes the scrub fill thread.
     void set_scrub_fill_active(bool active);
+
+    // Toggle the Filmstrip fill loop independently of scrub fill (ADR-0015
+    // amendment). Defaults true; Compositor::play() leaves this on so timeline
+    // thumbnails keep filling during playback. Wakes the film fill thread.
+    void set_filmstrip_fill_active(bool active);
 
     // --- Timeline Filmstrip (ADR-0044) -------------------------------------
     // The track owns a SECOND Texture Cache Core instance (the Filmstrip Cache)

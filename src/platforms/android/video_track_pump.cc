@@ -306,9 +306,21 @@ struct VideoTrackPump::Impl {
         // running this one out and discarding the result.
         CachedFrame f;
         bool got = false;
-        if (auto rc = track->get_frame_at(t, f); rc) {
+        // 过期即弃: abandon this decode as soon as a newer seek is queued. The
+        // result would be discarded by the latest-wins publish check below anyway,
+        // so stopping early frees the decoder to serve the freshest finger
+        // position — this is what keeps a fast scrub on cheap proxies instead of
+        // grinding through a backlog of stale full-res decodes.
+        auto superseded = [this, seq] {
+            std::lock_guard<std::mutex> lk(cmd_mu);
+            return stop_ || seek_seq_ != seq;
+        };
+        if (auto rc = track->get_frame_at(t, f, /*force_decode=*/false, superseded);
+            rc) {
             got = true;
-        } else {
+        } else if (!superseded()) {
+            // A genuine failure — an intentional 过期即弃 abort returns an error too,
+            // but that is expected (a newer seek is already queued), so don't warn.
             AVF_WARN(TAG, "[%s] seek get_frame_at %lldms failed: %s", name.c_str(),
                      (long long)(t.is_valid() ? t.nanoseconds() / 1'000'000 : -1),
                      rc.error().message().c_str());
@@ -906,6 +918,10 @@ void VideoTrackPump::set_scrub_byte_budget(std::size_t bytes) {
 
 void VideoTrackPump::set_scrub_fill_active(bool active) {
     if (impl_->track) impl_->track->set_scrub_fill_active(active);
+}
+
+void VideoTrackPump::set_filmstrip_fill_active(bool active) {
+    if (impl_->track) impl_->track->set_filmstrip_fill_active(active);
 }
 
 void VideoTrackPump::set_filmstrip_view(ClockTime lo, ClockTime hi,

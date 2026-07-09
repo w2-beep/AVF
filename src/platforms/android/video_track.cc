@@ -37,7 +37,20 @@ constexpr int32_t kFillProxyMaxDim       = 720;
 constexpr int64_t kDefaultDenseSpanNs    = 10'000'000'000LL;   // ±10s near center
 constexpr int64_t kDefaultDenseIntervalNs = 100'000'000LL;     // 100 ms
 constexpr int64_t kDefaultCoarseIntervalNs = 1'000'000'000LL;  // 1 s
-constexpr std::size_t kDefaultByteBudget = 512ull * 1024 * 1024;
+constexpr std::size_t kDefaultByteBudget = 1024ull * 1024 * 1024;  // 1 GiB
+
+// Adaptive resident-grid knobs (run_coarse_prepass). The protected coarse grid is
+// laid at kMinCoarseIntervalNs when the timeline is short enough to fit within
+// kCoarseGridBudgetFracPct % of the scrub budget; for longer timelines the
+// interval WIDENS (dur / max-frames) so the grid's resident bytes stay bounded and
+// never OOM (the count grows with duration otherwise). The rest of the budget is
+// left for the transient dense window, which self-limits via byte-budget eviction.
+constexpr int64_t kMinCoarseIntervalNs      = 500'000'000LL;  // 0.5 s (densest)
+constexpr int      kCoarseGridBudgetFracPct = 70;             // % of scrub budget
+// Per-proxy estimate for sizing the grid up-front (before any decode). Covers the
+// common phone aspects at the 720 long edge: 16:9/9:16 ≈ 1.11 MiB, 4:3/3:4 ≈ 1.55
+// MiB — use the larger so the grid never overshoots its reservation on 4:3 source.
+constexpr std::size_t kEstCoarseProxyBytes  = 720ull * 540 * 4;  // ~1.55 MiB
 
 // Timeline Filmstrip knobs (ADR-0044). The Filmstrip Cache reuses ScrubCache as
 // its Texture Cache Core, so these mirror the scrub knobs but with a much smaller
@@ -275,6 +288,13 @@ struct VideoTrack::Impl {
     // (right edge never fills during a scrub). Both are quiesced together by
     // stop_fill() around reconcile. Separate caches, so no cross-contention.
     std::thread       film_fill_thread;
+    // Coarse (1s) whole-timeline safety-grid fill runs on its OWN thread with its
+    // OWN decode source, INDEPENDENT of play/pause (unlike the scrub sweep). It
+    // starts the moment clips are set (media imported) and runs ONCE to completion
+    // — it is not a per-pause pass and play() never aborts it (user requirement:
+    // "导入即开始、缓存完才停、与任何操作无关"). Quiesced by stop_fill() and
+    // resumed (resident-skip) after a clip-layout change.
+    std::thread       coarse_fill_thread;
     std::atomic<bool> fill_stop{false};
 
     // --- Scrub Window state (ADR-0015), guarded by window_mu_ ---------------
@@ -284,7 +304,14 @@ struct VideoTrack::Impl {
     mutable std::mutex      window_mu_;
     std::condition_variable window_cv_;
     uint64_t   window_seq_              = 0;
-    bool       fill_active_             = true;     // gated by Compositor pause/play (Phase 4)
+    bool       fill_active_             = true;     // scrub fill; gated by Compositor pause/play (ADR-0015 B-strict)
+    bool       film_fill_active_        = true;     // filmstrip fill; independent of play/pause
+    // ADR-0015 amendment (A): latched true once the whole-timeline coarse (1s)
+    // safety grid is fully resident. Driven by the dedicated coarse_fill_loop,
+    // which builds the grid ONCE from import to completion (independent of
+    // play/pause). Reset to false ONLY on a clip-layout change (reconcile), never
+    // on play/pause — the persisted grid survives across playback.
+    bool       coarse_prepass_done_     = false;
     int64_t    scrub_center_tl_ns_      = 0;
     int64_t    scrub_dense_span_ns_     = kDefaultDenseSpanNs;
     int64_t    scrub_dense_interval_ns_ = kDefaultDenseIntervalNs;
@@ -300,7 +327,7 @@ struct VideoTrack::Impl {
     // film_seq_ is a SEPARATE stimulus counter from window_seq_: a Filmstrip
     // view change (host pan/zoom) bumps only this, so the fill thread re-targets
     // the strip WITHOUT re-running a full scrub sweep (which is gated on
-    // window_seq_). Both feed the post-sweep park predicate.
+    // window_seq_). film_fill_active_ gates the film_fill_loop independently.
     uint64_t    film_seq_          = 0;
     bool        film_view_valid_   = false;
     int64_t     film_view_lo_ns_   = 0;
@@ -315,6 +342,8 @@ struct VideoTrack::Impl {
             fill_thread = std::thread([this] { fill_loop(); });
         if (filmstrip && !film_fill_thread.joinable())     // filmstrip sweep
             film_fill_thread = std::thread([this] { film_fill_loop(); });
+        if (!coarse_fill_thread.joinable())                // 1s safety-grid prepass
+            coarse_fill_thread = std::thread([this] { coarse_fill_loop(); });
     }
 
     void stop_fill() {
@@ -325,6 +354,7 @@ struct VideoTrack::Impl {
         window_cv_.notify_all();
         if (fill_thread.joinable()) fill_thread.join();
         if (film_fill_thread.joinable()) film_fill_thread.join();
+        if (coarse_fill_thread.joinable()) coarse_fill_thread.join();
     }
 
     // Push the current clip layout to the Scrub Cache so it can map
@@ -440,6 +470,10 @@ struct VideoTrack::Impl {
             // and reacts to fresh seeks internally). Skip it when only the
             // Filmstrip view changed, so panning the strip never re-decodes scrub.
             if (scrub_dirty) {
+                // The protected whole-timeline coarse (1s) safety grid is no longer
+                // laid here — it runs on its own coarse_fill_loop thread, from
+                // import to completion, independent of play/pause. This sweep only
+                // grabs the dense 100ms frames near the live center.
                 run_sweep();
                 served_window_seq = entered_seq;
             }
@@ -472,16 +506,16 @@ struct VideoTrack::Impl {
 
     // ADR-0044: dedicated Filmstrip fill loop, running concurrently with the scrub
     // fill_loop on its OWN decode source. Parks until a Filmstrip view exists +
-    // fill is active, runs one coarse→fine sweep over the host's visible range,
+    // film_fill_active_, runs one coarse→fine sweep over the host's visible range,
     // then waits for the next view change (film_seq_, host pan/zoom/scrub re-report)
-    // or a fill_active toggle. Decoupled from window_seq_ so scrubbing never aborts
-    // or starves it.
+    // or a film_fill_active_ toggle. Decoupled from window_seq_ and scrub
+    // fill_active_ so playback never starves timeline thumbnails.
     void film_fill_loop() {
         std::unique_lock<std::mutex> lk(window_mu_);
         while (!fill_stop) {
             window_cv_.wait(lk, [this] {
                 return fill_stop ||
-                       (fill_active_ && film_view_valid_ && !clips.empty());
+                       (film_fill_active_ && film_view_valid_ && !clips.empty());
             });
             if (fill_stop) break;
             const uint64_t entered_film_seq = film_seq_;
@@ -489,7 +523,8 @@ struct VideoTrack::Impl {
             run_filmstrip_sweep(/*entered_film_seq=*/entered_film_seq);
             lk.lock();
             window_cv_.wait(lk, [this, entered_film_seq] {
-                return fill_stop || !fill_active_ || film_seq_ != entered_film_seq;
+                return fill_stop || !film_fill_active_ ||
+                       film_seq_ != entered_film_seq;
             });
         }
         // Image Clip GL objects live on THIS thread's context — free them here,
@@ -498,6 +533,149 @@ struct VideoTrack::Impl {
         lk.unlock();
         teardown_film_image_pass();
         AVF_INFO(TAG, "[%s] film fill: loop exit", name.c_str());
+    }
+
+    // Dedicated 1s safety-grid loop. Starts when clips are set (media imported),
+    // runs run_coarse_prepass() ONCE to completion — independent of play/pause,
+    // scrub, or filmstrip — then parks. Only a clip-layout change (reconcile
+    // resets coarse_prepass_done_) or track close (fill_stop) wakes it again; the
+    // resident-skip in run_coarse_prepass makes the rerun resume, not restart.
+    void coarse_fill_loop() {
+        std::unique_lock<std::mutex> lk(window_mu_);
+        while (!fill_stop) {
+            window_cv_.wait(lk, [this] {
+                return fill_stop || (!coarse_prepass_done_ && !clips.empty());
+            });
+            if (fill_stop) break;
+            lk.unlock();
+            const bool completed = run_coarse_prepass();
+            lk.lock();
+            if (completed) {
+                coarse_prepass_done_ = true;
+            } else if (!fill_stop) {
+                // Not done and not stopped (e.g. a transient open failure): back off
+                // briefly before retrying so we never spin. A clip change / stop
+                // wakes us immediately.
+                window_cv_.wait_for(lk, std::chrono::milliseconds(500), [this] {
+                    return fill_stop || coarse_prepass_done_;
+                });
+            }
+        }
+        AVF_INFO(TAG, "[%s] coarse fill: loop exit", name.c_str());
+    }
+
+    // ADR-0015 amendment (A): lay a PROTECTED coarse (1s) proxy grid across the
+    // WHOLE timeline (all clips, start→end) before the dense sweep, so a fast wide
+    // scrub always finds a proxy within one coarse interval — the dense 100ms
+    // frames near the center are still captured "along the way" by run_sweep's
+    // streaming pass afterwards. Uses get_frame_at seeks at the coarse grid (skips
+    // inter-frames) so wide coverage lands quickly; entries are protected so the
+    // dense window's churn can't evict the safety net. Center-INDEPENDENT (coarse
+    // coverage is global) and play/pause-INDEPENDENT — it runs from import to
+    // completion regardless of playback (user requirement), so only fill_stop
+    // (track close) aborts it. Returns true only if it swept the WHOLE timeline
+    // without abort; an aborted pass returns false so coarse_fill_loop retries
+    // (resident-skip makes the retry resume, not restart).
+    bool run_coarse_prepass() {
+        if (!scrub) return false;
+        std::size_t budget;
+        {
+            std::lock_guard<std::mutex> lk(window_mu_);
+            if (fill_stop) return false;
+            budget = scrub_byte_budget_;
+        }
+        // Total decodable timeline span across all clips (injected stills decode
+        // nothing, so they don't consume grid frames).
+        int64_t total_dur_ns = 0;
+        for (const auto& c : clips) {
+            if (c.injected_still()) continue;
+            const int64_t span = c.placed.timeline_end().nanoseconds() -
+                                 c.timeline_start.nanoseconds();
+            if (span > 0) total_dur_ns += span;
+        }
+        // Adaptive interval: densest (0.5s) for short timelines, widening for long
+        // ones so the protected grid's resident bytes stay within its reservation
+        // (kCoarseGridBudgetFracPct % of the scrub budget) and never OOM.
+        int64_t coarse_int = kMinCoarseIntervalNs;
+        const std::size_t grid_budget =
+            budget / 100 * static_cast<std::size_t>(kCoarseGridBudgetFracPct);
+        const std::size_t max_frames =
+            std::max<std::size_t>(1, grid_budget / kEstCoarseProxyBytes);
+        if (total_dur_ns > 0) {
+            const int64_t need =
+                total_dur_ns / static_cast<int64_t>(max_frames);
+            if (need > coarse_int) coarse_int = need;
+        }
+        AVF_INFO(TAG,
+                 "[%s] fill: coarse grid interval=%.0fms (dur=%.1fs budget=%zuMB "
+                 "cap=%zu frames)",
+                 name.c_str(), coarse_int / 1e6, total_dur_ns / 1e9,
+                 budget / (1024 * 1024), max_frames);
+        size_t     enq      = 0;
+        bool       aborted  = false;
+        const auto t0       = std::chrono::steady_clock::now();
+        for (int ci = 0; ci < (int)clips.size() && !aborted; ++ci) {
+            {
+                std::lock_guard<std::mutex> lk(window_mu_);
+                if (fill_stop) { aborted = true; break; }
+            }
+            const ClipRt& c = clips[ci];
+            if (c.injected_still()) continue;   // Text Clip: no decodable source
+            const int64_t in_ns  = c.source_in.nanoseconds();
+            const int64_t out_ns = c.source_out.is_valid()
+                                       ? c.source_out.nanoseconds() : INT64_MAX;
+            const int64_t ts_ns  = c.timeline_start.nanoseconds();
+            const int64_t te_ns  = c.placed.timeline_end().nanoseconds();
+            // Open the decode source LAZILY: a clip whose grid is already fully
+            // resident (a rerun after an edit that didn't touch it) opens no codec.
+            std::unique_ptr<VideoTrackSource> src;
+            for (int64_t tl = ts_ns; tl < te_ns; tl += coarse_int) {
+                {
+                    std::lock_guard<std::mutex> lk(window_mu_);
+                    if (fill_stop) { aborted = true; break; }
+                }
+                const int64_t src_pts =
+                    c.placed.source_at_timeline(ClockTime{tl}).nanoseconds();
+                // Idempotent: skip grid points already covered by a resident proxy
+                // (compared in timeline space so a keyframe-snapped pts still maps
+                // to its slot) — the persisted 1s grid is never re-decoded, and an
+                // interrupted pass resumes here instead of restarting.
+                CachedFrame existing;
+                if (scrub->lookup_at_or_before(ci, src_pts, existing) &&
+                    existing.pts.is_valid()) {
+                    const int64_t etl =
+                        c.placed.timeline_of_source(existing.pts).nanoseconds();
+                    if (std::llabs(etl - tl) <= coarse_int / 2) continue;
+                }
+                if (!src) {
+                    src = open_fill_source(ci);
+                    if (!src) break;   // open failed: skip the clip
+                }
+                CachedFrame f;
+                auto rc = src->get_frame_at(ClockTime{src_pts}, f);
+                if (!rc || !f.texture_lease) continue;
+                const int64_t pts = f.pts.nanoseconds();
+                if (pts < in_ns || pts >= out_ns) continue;
+                scrub->enqueue_proxy_texture(ci, pts, f.texture_lease,
+                                             f.width, f.height,
+                                             kFillProxyMaxDim, /*protect=*/true);
+                ++enq;
+            }
+            if (src) {
+                scrub->flush();
+                src->close();
+                src.reset();
+            }
+        }
+        const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        AVF_INFO(TAG,
+                 "[%s] fill: coarse prepass %s in %lldms (enq=%zu, total=%zu "
+                 "proxies, %zu MB resident)",
+                 name.c_str(), aborted ? "ABORTED" : "done", (long long)dt, enq,
+                 scrub ? scrub->count() : 0,
+                 scrub ? scrub->resident_bytes() / (1024 * 1024) : 0);
+        return !aborted;
     }
 
     // ADR-0015: run one forward sweep starting at the clip the user is
@@ -700,17 +878,29 @@ struct VideoTrack::Impl {
             if (pts < in_ns) continue;
             const int64_t tl_pts =
                 c.placed.timeline_of_source(ClockTime{pts}).nanoseconds();
+            // Dense window fully covered → stop the sweep. The whole-timeline
+            // coarse (1s) grid is now filled by the dedicated coarse_fill_loop, so
+            // streaming past the dense high edge only wastes the decoder — and,
+            // combined with the far-cursor reseed, used to LIVELOCK: the cursor
+            // over-streamed to center+2·span, tripped a reseed back to the dense
+            // front, re-decoded the same span, and repeated forever (pinning a
+            // codec at ~100% after every scrub, starving the preview decode).
+            // Breaking here parks the sweep until the center actually moves.
+            if (tl_pts > scrub_dense_bounds(fw).hi_ns) break;
             if (tl_pts < next_sample_tl) continue;
             if (!f.texture_lease) continue;
 
+            const int64_t interval = pick_interval(c, pts, w);
+            const bool is_coarse = (interval != w.dense_int_ns);
             if (scrub) {
+                // Coarse-grid frames join the protected whole-timeline safety net
+                // (survive dense-window churn); dense frames stay unprotected.
                 scrub->enqueue_proxy_texture(fill_ci, pts, f.texture_lease,
                                              f.width, f.height,
-                                             kFillProxyMaxDim);
+                                             kFillProxyMaxDim, /*protect=*/is_coarse);
             }
-            const int64_t interval = pick_interval(c, pts, w);
-            if (interval == w.dense_int_ns) ++enq_dense;
-            else                             ++enq_coarse;
+            if (is_coarse) ++enq_coarse;
+            else           ++enq_dense;
             next_sample_tl =
                 scrub_next_sample_tl(tl_pts, interval, kDefaultDenseIntervalNs);
         }
@@ -741,8 +931,8 @@ struct VideoTrack::Impl {
     // starves it. Reuses the exact scrub decode → GPU-downscale path
     // (open_fill_source + get_frame_at + enqueue_proxy_texture). Coarse→fine so a
     // few anchors appear immediately, then refine. Yields only when the VIEW
-    // changes (film_seq_ — host pan/zoom/scrub re-report) or fill stops/pauses;
-    // scrub movement (window_seq_) no longer aborts it. Ladder reuse: samples
+    // changes (film_seq_ — host pan/zoom/scrub re-report) or film_fill_active_
+    // drops; scrub movement (window_seq_) no longer aborts it. Ladder reuse: samples
     // already resident within half a rung are skipped, so pan/zoom only fills the
     // newly exposed gaps.
     void run_filmstrip_sweep(uint64_t entered_film_seq) {
@@ -752,18 +942,18 @@ struct VideoTrack::Impl {
         {
             std::lock_guard<std::mutex> lk(window_mu_);
             valid  = film_view_valid_;
-            active = fill_active_;
+            active = film_fill_active_;
             lo     = film_view_lo_ns_;
             hi     = film_view_hi_ns_;
             rung   = film_rung_ns_;
         }
         if (!valid || !active || rung <= 0 || hi <= lo) return;
 
-        // Only a new view (film_seq_) or stop/pause aborts the pass. Scrub movement
-        // runs on a separate decoder now, so it must NOT preempt the strip.
+        // Only a new view (film_seq_), film_fill_active_ drop, or track close
+        // aborts the pass. Scrub movement runs on a separate decoder now.
         auto preempted = [&]() -> bool {
             std::lock_guard<std::mutex> lk(window_mu_);
-            return fill_stop || !fill_active_ ||
+            return fill_stop || !film_fill_active_ ||
                    film_seq_ != entered_film_seq;
         };
 
@@ -1377,6 +1567,13 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
         I.push_clip_layout_to_cache();
         I.scrub->flush();
     }
+    // The coarse safety grid mapped through the OLD layout — rebuild it (A). The
+    // dedicated coarse_fill_loop parks once done, so wake it explicitly here.
+    {
+        std::lock_guard<std::mutex> lk(I.window_mu_);
+        I.coarse_prepass_done_ = false;
+    }
+    I.window_cv_.notify_all();
     I.start_fill();
 
     AVF_INFO(TAG, "[%s] reconcile: %zu clip(s) re-parameterised in place "
@@ -1500,7 +1697,8 @@ void VideoTrack::close() {
 }
 
 Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out,
-                                      bool force_decode) {
+                                      bool force_decode,
+                                      const std::function<bool()>& should_abort) {
     auto& I = *impl_;
     const int ci = I.find_clip_at(timeline_time);
     if (ci < 0) {
@@ -1522,7 +1720,7 @@ Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out,
     }
     CachedFrame f;
     if (auto rc = I.active_src->get_frame_at(I.source_time_for(ci, timeline_time),
-                                             f, force_decode); !rc)
+                                             f, force_decode, should_abort); !rc)
         return rc;
     I.fill_from(out, f, ci);
     I.cursor_tl   = out.pts;
@@ -1794,6 +1992,11 @@ void VideoTrack::set_scrub_fill_active(bool active) {
         std::lock_guard<std::mutex> lk(impl_->window_mu_);
         if (impl_->fill_active_ == active) return;
         impl_->fill_active_ = active;
+        // Do NOT touch coarse_prepass_done_ here: the protected 1s grid is built
+        // once from import by the dedicated coarse_fill_loop (independent of
+        // play/pause) and the Scrub Cache persists across play/pause (play only
+        // closes the fill source, never clears proxies). Only a layout change
+        // (reconcile) invalidates it.
         impl_->window_seq_++;
         seq = impl_->window_seq_;
         center_ns = impl_->scrub_center_tl_ns_;
@@ -1802,6 +2005,19 @@ void VideoTrack::set_scrub_fill_active(bool active) {
     AVF_INFO(TAG, "[%s] set_scrub_fill_active: %d (seq=%llu center=%.3fs)",
              impl_->name.c_str(), active ? 1 : 0,
              (unsigned long long)seq, center_ns / 1e9);
+}
+
+void VideoTrack::set_filmstrip_fill_active(bool active) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        if (impl_->film_fill_active_ == active) return;
+        impl_->film_fill_active_ = active;
+        changed = true;
+    }
+    if (changed) impl_->window_cv_.notify_all();
+    AVF_INFO(TAG, "[%s] set_filmstrip_fill_active: %d",
+             impl_->name.c_str(), active ? 1 : 0);
 }
 
 void VideoTrack::set_filmstrip_view(ClockTime lo, ClockTime hi,

@@ -27,6 +27,7 @@
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -132,8 +133,15 @@ public:
     // exact frame at source_time — used to recover from a gappy cache where the
     // cached floor frame is not the true neighbour of source_time (the cache has
     // a hole spanning source_time), which would otherwise serve a stale frame.
+    // should_abort (optional): polled during the seek+decode loop on a MISS. When
+    // it returns true (e.g. the interactive-scrub caller has been superseded by a
+    // newer seek), the decode is abandoned early — the in-flight full-res decode
+    // of a position the finger already left is dropped so the decoder is free for
+    // the latest target ("过期即弃"). Never interrupts mid-codec-flush; it only
+    // stops draining between frames, so it is safe. Ignored on a cache hit.
     Result<void> get_frame_at(ClockTime source_time, CachedFrame& out,
-                              bool force_decode = false);
+                              bool force_decode = false,
+                              const std::function<bool()>& should_abort = {});
 
     // --- streaming forward playback (ADR-0004) -----------------------------
     // Return the NEXT frame in presentation order, decoding continuously
