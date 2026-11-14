@@ -306,6 +306,8 @@ struct VideoTrack::Impl {
     uint64_t   window_seq_              = 0;
     bool       fill_active_             = true;     // scrub fill; gated by Compositor pause/play (ADR-0015 B-strict)
     bool       film_fill_active_        = true;     // filmstrip fill; independent of play/pause
+    bool       coarse_fill_paused_      = false;    // coarse fill; paused by Compositor::prewarm()
+
     // ADR-0015 amendment (A): latched true once the whole-timeline coarse (1s)
     // safety grid is fully resident. Driven by the dedicated coarse_fill_loop,
     // which builds the grid ONCE from import to completion (independent of
@@ -544,7 +546,9 @@ struct VideoTrack::Impl {
         std::unique_lock<std::mutex> lk(window_mu_);
         while (!fill_stop) {
             window_cv_.wait(lk, [this] {
-                return fill_stop || (!coarse_prepass_done_ && !clips.empty());
+                return fill_stop ||
+                        (!coarse_fill_paused_ && !coarse_prepass_done_ &&
+                        !clips.empty());
             });
             if (fill_stop) break;
             lk.unlock();
@@ -581,7 +585,7 @@ struct VideoTrack::Impl {
         std::size_t budget;
         {
             std::lock_guard<std::mutex> lk(window_mu_);
-            if (fill_stop) return false;
+            if (fill_stop || coarse_fill_paused_) return false;
             budget = scrub_byte_budget_;
         }
         // Total decodable timeline span across all clips (injected stills decode
@@ -617,7 +621,7 @@ struct VideoTrack::Impl {
         for (int ci = 0; ci < (int)clips.size() && !aborted; ++ci) {
             {
                 std::lock_guard<std::mutex> lk(window_mu_);
-                if (fill_stop) { aborted = true; break; }
+                if (fill_stop || coarse_fill_paused_) { aborted = true; break; }
             }
             const ClipRt& c = clips[ci];
             if (c.injected_still()) continue;   // Text Clip: no decodable source
@@ -632,7 +636,7 @@ struct VideoTrack::Impl {
             for (int64_t tl = ts_ns; tl < te_ns; tl += coarse_int) {
                 {
                     std::lock_guard<std::mutex> lk(window_mu_);
-                    if (fill_stop) { aborted = true; break; }
+                    if (fill_stop || coarse_fill_paused_) { aborted = true; break; }
                 }
                 const int64_t src_pts =
                     c.placed.source_at_timeline(ClockTime{tl}).nanoseconds();
@@ -652,7 +656,12 @@ struct VideoTrack::Impl {
                     if (!src) break;   // open failed: skip the clip
                 }
                 CachedFrame f;
-                auto rc = src->get_frame_at(ClockTime{src_pts}, f);
+                auto coarse_abort = [this] {
+                    std::lock_guard<std::mutex> lk(window_mu_);
+                    return fill_stop || coarse_fill_paused_;
+                };
+                auto rc = src->get_frame_at(ClockTime{src_pts}, f,
+                                            /*force_decode=*/false, coarse_abort);
                 if (!rc || !f.texture_lease) continue;
                 const int64_t pts = f.pts.nanoseconds();
                 if (pts < in_ns || pts >= out_ns) continue;
@@ -819,8 +828,14 @@ struct VideoTrack::Impl {
                          w.center_tl_ns / 1e9, cur_tl / 1e9,
                          (2 * w.dense_span_ns) / 1e9);
                 CachedFrame jf;
-                if (auto rcs = src->get_frame_at(ClockTime{dense_front_src}, jf);
-                    rcs && jf.texture_lease) {
+                auto scrub_abort = [this] {
+                    std::lock_guard<std::mutex> lk(window_mu_);
+                    return fill_stop || !fill_active_;
+                };
+                if (auto rcs = src->get_frame_at(ClockTime{dense_front_src}, jf,
+                                                 /*force_decode=*/false,
+                                                 scrub_abort);
+                rcs && jf.texture_lease) {
                     const int64_t pts = jf.pts.nanoseconds();
                     if (pts >= in_ns && pts < out_ns) {
                         if (scrub) {
@@ -1097,7 +1112,8 @@ struct VideoTrack::Impl {
                 }
 
                 CachedFrame f;
-                if (auto rc = src->get_frame_at(ClockTime{src_pts_target}, f);
+                if (auto rc = src->get_frame_at(ClockTime{src_pts_target}, f,
+                        /*force_decode=*/false, preempted);
                     rc && f.texture_lease) {
                     const int64_t pts = f.pts.nanoseconds();
                     if (still) {
@@ -2018,6 +2034,19 @@ void VideoTrack::set_filmstrip_fill_active(bool active) {
     if (changed) impl_->window_cv_.notify_all();
     AVF_INFO(TAG, "[%s] set_filmstrip_fill_active: %d",
              impl_->name.c_str(), active ? 1 : 0);
+}
+
+void VideoTrack::set_coarse_fill_paused(bool paused) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->window_mu_);
+        if (impl_->coarse_fill_paused_ == paused) return;
+        impl_->coarse_fill_paused_ = paused;
+        changed = true;
+    }
+    if (changed) impl_->window_cv_.notify_all();
+    AVF_INFO(TAG, "[%s] set_coarse_fill_paused: %d",
+             impl_->name.c_str(), paused ? 1 : 0);
 }
 
 void VideoTrack::set_filmstrip_view(ClockTime lo, ClockTime hi,

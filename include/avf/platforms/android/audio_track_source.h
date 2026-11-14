@@ -43,6 +43,20 @@ constexpr int      kAudioRate     = 48000;
 constexpr int      kAudioChannels = 2;
 constexpr int64_t  kAudioBlockFrames = 1024;  // ~21 ms @ 48 kHz, summing unit
 
+// Forward-skip window for AudioTrackSource::get_block_at. When the target is at
+// or after the current decode position but within this many ns, the seek is
+// served by discarding the FIFO prefix (skip_to) instead of a full
+// flush + demux seek. This covers the prime pre-roll -> main-read step
+// (~stretch preroll = 120 ms) that otherwise triggers a second seek which can
+// race the demux's park-on-EOF.
+constexpr int64_t    kAudioForwardSkipNs = 500'000'000;  // 500 ms
+
+// Upper bound for demux->wait_seek_applied() during AudioTrackSource::get_block_at.
+// A normal demux seek lands in tens of ms; this only exists so a lost FLUSH_STOP
+// can never park the audio worker forever (the seek still applies via the demux's
+// own commit point, so the timeout is pure insurance).
+constexpr int        kAudioSeekTimeoutMs = 2000;
+
 // One block of canonical audio (the audio analog of CachedFrame). `samples` is
 // interleaved float32, kAudioChannels per frame, `frames` frames (== samples /
 // kAudioChannels). A silent gap carries frames>0 with samples all-zero (or

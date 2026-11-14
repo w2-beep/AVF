@@ -2644,8 +2644,26 @@ void Compositor::play() {
 }
 
 void Compositor::prewarm(ClockTime t) {
+    // Yield hardware codecs: pause all fill threads so prewarm gets near-exclusive
+    // decoder access. Fill threads break out at their next preemption check (one
+    // get_frame_at, ~50-100ms worst case) and close their codec sources.
+    for (auto& pt : impl_->tracks) {
+        if (pt.pump) {
+            pt.pump->set_scrub_fill_active(false);
+            pt.pump->set_filmstrip_fill_active(false);
+            pt.pump->set_coarse_fill_paused(true);
+        }
+    }
     for (auto& pt : impl_->tracks) {
         if (pt.pump) pt.pump->prewarm(t);
+    }
+    // Restore filmstrip and coarse (ADR-0015: filmstrip stays on during playback).
+    // Scrub fill stays off - play() confirms this.
+    for (auto& pt : impl_->tracks) {
+        if (pt.pump) {
+            pt.pump->set_filmstrip_fill_active(true);
+            pt.pump->set_coarse_fill_paused(false);
+        }
     }
 }
 

@@ -705,6 +705,10 @@ void FfmpegDemux::run_loop() {
         } else {
             AVF_INFO(TAG, "seeked to %lld us (seq=%u, anchor_stream=%d)",
                        static_cast<long long>(target_us), seqnum, seek_stream);
+            // Commit the seek BEFORE FLUSH_STOP so wait_seek_applied() can
+            // confirm it without depending on the flush event's pad traversal.
+            applied_seqnum_.store(seqnum, std::memory_order_release);
+            applied_cv_.notify_all();
             const int64_t last_pts = last_emitted_pts_ns_.load(
                 std::memory_order_acquire);
             const int64_t consumed =
@@ -771,7 +775,17 @@ void FfmpegDemux::run_loop() {
                 if (audio_pad_) audio_pad_->send_event(Event::make_eos());
             }
         }
-        if (task_) task_->pause();
+        // Park the read task on EOF ONLY if no seek is in flight. Serialise
+        // with handle_seek()'s resume (park_mu_): if a seek arrives as we hit
+        // EOF, we must NOT park - run_loop() returns while the task stays
+        // Started, and Task::run() re-invokes run_loop() to apply the seek and
+        // emit its FLUSH_STOP (see park_mu_ in the header).
+        {
+            std::lock_guard<std::mutex> lk(park_mu_);
+            if (task_ && !seek_pending_.load(std::memory_order_acquire)) {
+                task_->pause();
+            }
+        }
         return;
     }
 
@@ -984,13 +998,33 @@ bool FfmpegDemux::handle_seek(int64_t pos_ns, uint32_t seqnum) {
     // run_loop() so the matching FLUSH_STOP can never precede FLUSH_START.
     seek_pending_.store(true, std::memory_order_release);
 
-    if (task_) task_->resume();
+    // Serialise with run_loop()'s park-on-EOF (park_mu_): if the read task is
+    // about to park on EOF, resume() must not be a lost no-op - the park side
+    // re-checks seek_pending_ under the same lock and skips parking, so this
+    // seek is guaranteed to be applied.
+    {
+        std::lock_guard<std::mutex> lk(park_mu_);
+        if (task_) task_->resume();
+    }
     return true;
 }
 
 bool FfmpegDemux::seek(ClockTime position, uint32_t seqnum) {
     if (!position.is_valid()) return false;
     return handle_seek(position.nanoseconds(), seqnum);
+}
+
+bool FfmpegDemux::wait_seek_applied(uint32_t seqnum, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(applied_mu_);
+    if (timeout_ms <= 0) {
+        applied_cv_.wait(lk, [&] {
+            return applied_seqnum_.load(std::memory_order_acquire) >= seqnum;
+        });
+        return true;
+    }
+    return applied_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+        return applied_seqnum_.load(std::memory_order_acquire) >= seqnum;
+    });
 }
 
 ClockTime FfmpegDemux::duration() const noexcept {

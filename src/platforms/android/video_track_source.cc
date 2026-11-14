@@ -1254,11 +1254,16 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
     AVF_INFO(TAG, "get_frame_at: begin_flush done, issuing seek seq=%u", seqnum);
     // AVSEEK_FLAG_BACKWARD 跳转到 keyframe 在 target_ns 之下。
     impl_->demux->seek(ClockTime(target_ns), seqnum);
-    AVF_INFO(TAG, "get_frame_at: seek issued seq=%u, waiting flushed", seqnum);
-    if (!impl_->collector->wait_flushed(seqnum)) {
-        return fail(ErrorCode::Cancelled, "VideoTrackSource: flushed during seek");
+    // Confirm the seek against the demux's own commit point (bounded), not the
+    // FLUSH_STOP event - a lost FLUSH_STOP then times out instead of parking the
+    // scrub forever. FLUSH_STOP still arrives and clears downstream flushing;
+    // clearing it here too keeps the post-seek decode from waiting on a lagging
+    // flush event.
+    if (!impl_->demux->wait_seek_applied(seqnum, /*timeout_ms=*/2000)) {
+        return fail(ErrorCode::Timeout, "VideoTrackSource: seek timed out");
     }
-    AVF_INFO(TAG, "get_frame_at: wait_flushed returned seq=%u, draining", seqnum);
+    impl_->collector->end_flush();
+    AVF_INFO(TAG, "get_frame_at: seek applied seq=%u, draining", seqnum);
 
     // Anchor the GOP group now that the seek has flushed: AVSEEK_FLAG_BACKWARD
     // lands on a keyframe, so the first frame acquired in the loop below is the

@@ -85,7 +85,19 @@ public:
     }
     bool wait_flushed(uint32_t seqnum) {
         std::unique_lock<std::mutex> lk(mu_);
-        flush_cv_.wait(lk, [&] { return stop_ || flushed_seqnum_ == seqnum; });
+        // Diagnostic: the seek handshake has no timeout. If the matching
+        // FLUSH_STOP never reaches this collector, the audio worker parks here
+        // forever and the whole mix goes silent. Warn every 2s (without changing
+        // the wait) so a hang is visible in the device log.
+        while (!stop_ && flushed_seqnum_ != seqnum) {
+            if (flush_cv_.wait_for(lk, std::chrono::seconds(2)) ==
+                std::cv_status::timeout) {
+                AVF_WARN(TAG,
+                         "[%s] wait_flushed stalled seq=%u flushed=%u flushing=%d",
+                         name().c_str(), seqnum, flushed_seqnum_,
+                         flushing_ ? 1 : 0);
+            }
+        }
         return !stop_;
     }
     bool pop(Item& out, int timeout_ms) {
@@ -519,6 +531,26 @@ Result<void> AudioTrackSource::get_block_at(ClockTime source_time, AudioBlock& o
         return ok();
     }
 
+    // Forward-skip fast path: a small forward reposition that is still inside
+    // the already-decoded stream needs no demux flush + re-seek - just drop the
+    // FIFO prefix. This collapses the prime pre-roll -> main-read double-seek
+    // (same clip, ~120 ms apart) into one cheap operation and, crucially, keeps
+    // the second seek from ever reaching the demux, avoiding the park-on-EOF
+    // race entirely. On a skip failure (e.g. read task parked at EOF) fall
+    // through to the full seek path below.
+    if (I.pts_inited && !I.eos && target_ns >= I.next_pts_ns &&
+        (target_ns - I.next_pts_ns) <= kAudioForwardSkipNs) {
+        AVF_INFO(TAG, "[%s] forward-skip t=%lldms from=%lldms",
+                 I.name.c_str(), (long long)(target_ns / 1'000'000),
+                 (long long)(I.next_pts_ns / 1'000'000));
+        if (auto rc = I.skip_to(target_ns); rc) {
+            bool eos = false;
+            return advance_next_locked(out, eos);
+        }
+        AVF_INFO(TAG, "[%s] forward-skip failed, falling back to full seek",
+                 I.name.c_str());
+    }
+
     // Seek handshake (mirrors VideoTrackSource::get_frame_at): flush the collector,
     // seek the demux to T, wait for the flush to propagate, reset re-chunk state.
     if (I.pipeline->current_state() != State::Playing &&
@@ -530,9 +562,17 @@ Result<void> AudioTrackSource::get_block_at(ClockTime source_time, AudioBlock& o
     const uint32_t seq = ++I.seek_seqnum;
     I.collector->begin_flush();
     I.demux->seek(ClockTime(target_ns), seq);
-    if (!I.collector->wait_flushed(seq)) {
-        return fail(ErrorCode::Cancelled, "AudioTrackSource: flushed during seek");
+    // Confirm the seek against the demux's own commit point (bounded), not the
+    // FLUSH_STOP event - a lost FLUSH_STOP then times out instead of parking the
+    // audio worker forever. FLUSH_STOP still arrives and clears downstream
+    // flushing; we additionally clear it here so the decode below never waits on
+    // an event that may be lagging.
+    if (!I.demux->wait_seek_applied(seq, kAudioSeekTimeoutMs)) {
+        AVF_WARN(TAG, "[%s] seek apply timed out seq=%u", I.name.c_str(), seq);
+        return fail(ErrorCode::Timeout, "AudioTrackSource: seek timed out");
     }
+    I.collector->end_flush();
+    AVF_INFO(TAG, "[%s] seek applied seq=%u", I.name.c_str(), seq);
     I.fifo.clear();
     I.head        = 0;
     I.eos         = false;
@@ -545,7 +585,8 @@ Result<void> AudioTrackSource::get_block_at(ClockTime source_time, AudioBlock& o
     if (auto rc = I.skip_to(target_ns); !rc) return rc;
 
     bool eos = false;
-    return advance_next_locked(out, eos);  // get_mu already held
+    auto rc = advance_next_locked(out, eos);  // get_mu already held
+    return rc;
 }
 
 Result<void> AudioTrackSource::advance_next(AudioBlock& out, bool& reached_eos) {

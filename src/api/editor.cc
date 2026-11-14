@@ -208,6 +208,16 @@ struct Editor::Impl {
     bool                                  tl_keep_comp  = false;
     bool                                  tl_stop       = false;
     bool                                  tl_has_target = false;
+        // Seek request/apply bookkeeping (guarded by tl_mu). seek() bumps
+        // tl_seek_seq; the timeline worker publishes tl_seek_applied_seq only after
+        // the target has actually been PRESENTED. play() compares the two: while
+        // they differ a seek is still in flight, and reading tl_last_applied would
+        // anchor the clock/audio at the PREVIOUS frame while the pumps head to the
+        // new position (black preview, or an immediate EOS if the old position was
+        // the end). tl_has_target alone is not enough - the worker clears it before
+        // the (slow) seek+wait_pumps_ready+present sequence.
+        uint64_t                tl_seek_seq             = 0;
+        uint64_t                tl_seek_applied_seq     = 0;
     // ADR-0013: the latest target's present policy — true = proxy-immediate
     // (dragging), false = wait-for-exact (committed/discrete landing). Coalesced
     // with tl_target under tl_mu; the most recent seek's flag wins.
@@ -874,16 +884,17 @@ void Editor::Impl::timeline_loop() {
     // produces an advance-then-retreat jitter when the exact frame arrives a
     // moment later). Holding the previous exact frame until the target decodes
     // gives one clean transition.
-    auto present_at = [&](ClockTime t, bool allow_proxy = true) {
+    auto present_at = [&](ClockTime t, bool allow_proxy = true) -> bool {
         android::CachedFrame f;
         bool all_eos = false;
         if (auto rc = tl_comp->sample_composite(t, f, all_eos, allow_proxy);
             !rc) {
             AVF_WARN(TAG, "timeline: sample_composite failed: %s",
                      rc.error().message().c_str());
-            return;
+            return false;
         }
         present_frame(f);
+        return true;
     };
 
     // 将timeline-time量化到绝对合成网格（k·frame_dur）
@@ -910,6 +921,7 @@ void Editor::Impl::timeline_loop() {
         bool      repaint_only = false;  // R2: re-present at tick_pts_ns
         int       step_dir = 0;   // -1 / 0 / +1 — consume one step per loop
         ClockTime target;
+        uint64_t target_seek_seq = 0;   // seq of the dequeued seek target
         std::vector<PendingClipXf> apply_xf;  // ADR-0003: live transform writes
         std::vector<PendingClipTextStyle> apply_ts;  // live text-style writes
         std::vector<PendingTransitionDur> apply_txd;  // live transition-duration writes
@@ -935,6 +947,7 @@ void Editor::Impl::timeline_loop() {
             if (!tl_pending_fx_param.empty()) apply_fxp.swap(tl_pending_fx_param);
             if (tl_has_target) {
                 target            = tl_target;    // 合并最新的目标时间
+                target_seek_seq     = tl_seek_seq;   // remember which request this is
                 seek_interactive  = tl_target_interactive;
                 tl_has_target     = false;
                 do_seek           = true;
@@ -1027,8 +1040,15 @@ void Editor::Impl::timeline_loop() {
                 tl_comp->wait_pumps_ready(/*timeout_ms=*/16);
             }
             tick_pts_ns = g;
-            present_at(ClockTime(g));
+            const bool presented = present_at(ClockTime(g));
             std::lock_guard<std::mutex> lk(tl_mu);
+            // Publish the seek as APPLIED only once a frame has actually been
+            // presented. present_at can fail (sample_composite error); in that
+            // case keep the request "in flight" so play() still prefers the
+            // requested target over the stale last-applied frame.
+            if (presented && target_seek_seq > tl_seek_applied_seq) {
+                tl_seek_applied_seq = target_seek_seq;
+            }
             pace_wall_base_ns = -1;
             pace_pts_base_ns  = -1;
             gate_deadline_ns  = -1;  // a fresh seek re-arms the warmup hold
@@ -1328,8 +1348,17 @@ void Editor::Impl::audio_loop() {
             // plain-resume — unless a newer seek already superseded us.
             {
                 std::lock_guard<std::mutex> lk(audio_mu);
-                if (!audio_dirty && gen == audio_seek_gen)
+                if (!audio_dirty && gen == audio_seek_gen) {
                     audio_primed_gen = gen;
+                } else if (audio_dirty && !audio_running) {
+                    // Gen mismatch: an interactive seek bumped audio_seek_gen while
+                    // this prime was in-flight. Without a re-trigger the worker
+                    // parks at cv.wait and never re-primes, so the next play() keeps
+                    // audio_reseek=1. Self-post dirty+prime to re-seek with the
+                    // current gen.
+                    audio_dirty = true;
+                    audio_prime = true;
+                }
             }
             continue;  // re-wait; play() resumes streaming from the staged ring
         }
@@ -1770,6 +1799,10 @@ Result<void> Editor::Impl::start_workers(
         std::lock_guard<std::mutex> lk(tl_mu);
         tl_stop            = false;
         tl_has_target      = false;
+        // A worker restart drops any queued seek; keep the request/applied
+        // counters in sync so play() does not treat a stale target as pending.
+        tl_seek_seq         = 0;
+        tl_seek_applied_seq = 0;
         tl_repaint_request = false;
         tl_open_done       = false;
         tl_open_ok         = false;
@@ -1945,6 +1978,7 @@ Result<void> Editor::seek(ClockTime position, bool interactive) {
         impl_->tl_target             = position;   // latest target wins (coalesced)
         impl_->tl_target_interactive = interactive;
         impl_->tl_has_target         = true;
+        ++impl_->tl_seek_seq;           // a new request; not applied until presented
         impl_->tl_step_pending       = 0;    // Q3: 绝对 seek 作废排队的相对 step
         playing                = impl_->tl_playing;
     }
@@ -2000,7 +2034,28 @@ Result<void> Editor::play() {
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         if (impl_->tl_playing) return ok();  // idempotent
-        cursor                = impl_->tl_last_applied;
+        // seek() only queues tl_target; the timeline worker applies it later
+        // (and clears tl_has_target before the slow seek+wait_pumps_ready+
+        // present sequence). While the latest request has not been presented
+        // yet, start the clock/audio at that requested target instead of the
+        // previous frame - otherwise the pumps head to the new position while
+        // the master clock stays at the old one (black/frozen preview, or an
+        // immediate EOS when the old position was the end). Snap to the same
+        // composition grid the worker will present on.
+        const bool seek_in_flight =
+            impl_->tl_seek_applied_seq != impl_->tl_seek_seq;
+        if (seek_in_flight) {
+            // An invalid target is treated as 0 by the worker (seek() snaps a
+            // missing position to 0), so use the same fallback here.
+            const int64_t pending_ns = impl_->tl_target.is_valid()
+                ? impl_->tl_target.nanoseconds()
+                : 0;
+            cursor = ClockTime(snap_to_grid(
+                pending_ns,
+                impl_->project_frame_dur_ns.load(std::memory_order_relaxed)));
+        } else {
+            cursor = impl_->tl_last_applied;
+        }
         audio_dirty           = impl_->tl_audio_dirty;
         impl_->tl_audio_dirty = false;
     }

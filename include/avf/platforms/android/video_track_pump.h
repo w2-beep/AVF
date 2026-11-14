@@ -170,6 +170,7 @@ public:
     void set_scrub_byte_budget(std::size_t bytes);
     void set_scrub_fill_active(bool active);
     void set_filmstrip_fill_active(bool active);
+    void set_coarse_fill_paused(bool paused);
 
     // ADR-0044: forward the Filmstrip visible timeline range + Ladder rung to the
     // owned VideoTrack's Filmstrip Cache fill. No-op until start() opened it.

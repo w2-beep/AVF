@@ -148,6 +148,12 @@ public:
     // thumbnails keep filling during playback. Wakes the film fill thread.
     void set_filmstrip_fill_active(bool active);
 
+    // Temporarily pause the coarse fill (is safety grid) loop so it releases its
+    // hardware codec. The paused prepass resumes incrementally when unpaused
+    // (resident-skip avoids re-decoding). Used by Compositor::prewarm() to yield
+    // codec resources for the play-transition decode.
+    void set_coarse_fill_paused(bool paused);
+
     // --- Timeline Filmstrip (ADR-0044) -------------------------------------
     // The track owns a SECOND Texture Cache Core instance (the Filmstrip Cache)
     // that holds tiny thumbnail textures, filled by the SAME background sweep as

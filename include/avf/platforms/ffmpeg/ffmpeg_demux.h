@@ -89,6 +89,14 @@ public:
     // position; the next iteration of the read loop applies it and fans
     bool seek(ClockTime position, uint32_t seqnum = 0);
 
+    // Block until the read task has APPLIED the seek identified by `seqnum`
+    // (av_seek_frame ran and its post-seek state is committed), or timeout_ms
+    // elapses. Decoupled from FLUSH_STOP: FLUSH_STOP clears downstream flushing
+    // as it propagates, while this predicate reflects the demux's own commit
+    // point, so a caller can confirm (and bound) a seek without depending on the
+    // flush event ever reaching it. Returns false on timeout.
+    bool wait_seek_applied(uint32_t seqnum, int timeout_ms);
+
     // Kicks the initial-preroll pump: spins up the read task with both
     // wait_*_preroll_ flags armed so the demuxer forwards exactly one
     // keyframe per present stream then self-pauses. Used by Player to
@@ -160,6 +168,13 @@ private:
     std::atomic<int64_t>   seek_target_us_{0};
     std::atomic<uint32_t>  seek_seqnum_{0};
 
+    // Last seek the read task actually applied (av_seek_frame succeeded). Set
+    // before FLUSH_STOP is emitted, so wait_seek_applied() can confirm a seek
+    // independently of the flush event's propagation through the pads.
+    std::atomic<uint32_t>   applied_seqnum_{0};
+    std::mutex              applied_mu_;
+    std::condition_variable applied_cv_;
+
     int64_t                current_segment_start_ns_ = 0;
     int64_t                accumulated_base_ns_      = 0;
     std::atomic<int64_t>   last_emitted_pts_ns_{0};
@@ -185,6 +200,15 @@ private:
     // if PLAYING has already been requested.
     std::mutex             preroll_pause_mu_;
     bool                   preview_play_armed_ = false;
+
+    // Serialises the read task's park-on-EOF against handle_seek()'s resume().
+    // Without it a seek that lands as the read task hits EOF can be lost: the
+    // task self-parks AFTER resume() already fired as a no-op (it was still
+    // Started), so seek_pending_ stays true with nobody left to run_loop() it --
+    // FLUSH_START has already been emitted downstream but its matching
+    // FLUSH_STOP never comes, and the audio worker parks in wait_flushed()
+    // forever (silent preview).
+    std::mutex              park_mu_;
 
     std::string            url_;
 

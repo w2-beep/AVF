@@ -355,15 +355,18 @@ struct VideoTrackPump::Impl {
     // settle frame is never replaced by an empty ring mid-decode. The warmed
     // frame is the same floor frame the settle already showed, so the recompose
     // is visually a no-op. Runs on the worker thread while paused + idle.
-    void do_warm(ClockTime t) {
-        eos.store(false, std::memory_order_relaxed);
+    void do_warm(ClockTime t,
+        const std::function<bool()>& should_abort = {}) {
+    eos.store(false, std::memory_order_relaxed);
         last_adv_floor_ns = INT64_MIN;
         const int64_t ph = t.is_valid() ? t.nanoseconds() : 0;
         std::deque<CachedFrame> warmed;
 
         CachedFrame f;
-        if (auto rc = track->get_frame_at(t, f, /*force_decode=*/true); !rc) {
-            AVF_WARN(TAG, "[%s] warm get_frame_at %lldms failed: %s", name.c_str(),
+        if (auto rc = track->get_frame_at(t, f, /*force_decode=*/true,
+            should_abort); !rc) {
+            if (should_abort && should_abort()) return;
+        AVF_WARN(TAG, "[%s] warm get_frame_at %lldms failed: %s", name.c_str(),
                      (long long)(ph / 1'000'000),
                      rc.error().message().c_str());
             return;
@@ -383,6 +386,7 @@ struct VideoTrackPump::Impl {
         };
         while (ring_decode_wanted(warm_eos, ph, warmed.size(), warmed_max(),
                                   kRingPolicy)) {
+            if (should_abort && should_abort()) break;
             CachedFrame next;
             bool        src_eos = false;
             auto rc = track->advance_next(next, src_eos);
@@ -669,12 +673,21 @@ struct VideoTrackPump::Impl {
                 continue;
             }
             if (do_warm_cmd_now) {
-                // Synchronous prewarm (Editor::play before the clock starts):
-                // prime for forward play at the playhead, unless already primed.
-                const bool ready = forward_ready(warm_cmd_t);
+                // Synchronous prewarm (Editor::play before the clock starts).
+                // Prefer the command's own target: Editor::play now passes the
+                // latest requested position (including a seek that the timeline
+                // worker has not posted to this pump yet). The pump playhead can
+                // still be at the OLD position in that window, which would warm
+                // the wrong spot and waste a full keyframe decode.
+                ClockTime warm_at = warm_cmd_t;
+                if (!warm_at.is_valid()) {
+                    warm_at = ClockTime{
+                        playhead_ns.load(std::memory_order_relaxed)};
+                }
+                const bool ready = forward_ready(warm_at);
                 if (!ready) {
-                    do_warm(warm_cmd_t);
-                    warm_done_ns_ = warm_cmd_t.is_valid() ? warm_cmd_t.nanoseconds()
+                    do_warm(warm_at);
+                    warm_done_ns_ = warm_at.is_valid() ? warm_at.nanoseconds()
                                                           : 0;
                 }
                 {
@@ -688,7 +701,13 @@ struct VideoTrackPump::Impl {
                 // Skip the decode if the source is already primed at the playhead
                 // (a MISS landing, or a pause taken mid-playback) — forward_ready_at
                 // is a cheap worker-thread snapshot.
-                if (!forward_ready(warm_t)) do_warm(warm_t);
+                if (!forward_ready(warm_t)) {
+                    auto superseded = [this] {
+                        std::lock_guard<std::mutex> lk(cmd_mu);
+                        return stop_ || seek_pending_ || warm_cmd_pending_;
+                    };
+                    do_warm(warm_t, superseded);
+                }
                 continue;
             }
             if (do_decode_now) {
@@ -788,6 +807,9 @@ void VideoTrackPump::seek(ClockTime timeline_t) {
         impl_->seek_pending_ = true;
         impl_->seek_target_  = timeline_t;
         ++impl_->seek_seq_;
+        impl_->playhead_ns.store(
+            timeline_t.is_valid() ? timeline_t.nanoseconds() : 0,
+            std::memory_order_relaxed);
     }
     impl_->cmd_cv.notify_all();
 }
@@ -922,6 +944,10 @@ void VideoTrackPump::set_scrub_fill_active(bool active) {
 
 void VideoTrackPump::set_filmstrip_fill_active(bool active) {
     if (impl_->track) impl_->track->set_filmstrip_fill_active(active);
+}
+
+void VideoTrackPump::set_coarse_fill_paused(bool paused) {
+    if (impl_->track) impl_->track->set_coarse_fill_paused(paused);
 }
 
 void VideoTrackPump::set_filmstrip_view(ClockTime lo, ClockTime hi,
