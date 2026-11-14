@@ -33,11 +33,6 @@ struct DecoderSurfaceTexture {
     NativeWindowHandle decoder_window             = nullptr;  // ANativeWindow* the codec targets
 };
 
-// Creates `new SurfaceTexture(oes_tex)` → `new Surface(st)` →
-// ANativeWindow_fromSurface → ASurfaceTexture_fromSurfaceTexture, and (when
-// width>0 && height>0) sets the producer buffer geometry so the codec writes
-// at the right resolution. On failure returns false with `out` partially
-// filled; the caller should call release_decoder_surface_texture(env, out).
 bool create_decoder_surface_texture(JNIEnv* env, uint32_t oes_tex,
                                     int32_t width, int32_t height,
                                     DecoderSurfaceTexture& out);

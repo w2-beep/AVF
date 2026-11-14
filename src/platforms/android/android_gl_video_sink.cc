@@ -266,9 +266,10 @@ void AndroidGLVideoSink::apply_caps_(const CapsPtr& caps) {
     }
     AVF_INFO(TAG, "caps: %dx%d", caps_width_, caps_height_);
 
-    // 设置解码器窗口的缓冲区几何形状，以便编码器写入正确的分辨率（否则 SurfaceTexture 默认设置为 1x1，你将得到一个一像素的预览）
-    // NDK 不暴露 ASurfaceTexture_setDefaultBufferSize — 使用生产者侧的 ANativeWindow_setBuffersGeometry 代替。
-    // format=0 保留 MediaCodec 协商的格式不变。
+    // The initial size is set on SurfaceTexture itself before its Surface is
+    // handed to the producer. Keep this native-window update only for a
+    // decoder that renegotiates caps after the SurfaceTexture already exists.
+    // It is not the Camera2 preview-size mechanism.
     if (decoder_surface_window_ && caps_width_ > 0 && caps_height_ > 0) {
         ANativeWindow_setBuffersGeometry(
             static_cast<ANativeWindow*>(decoder_surface_window_),

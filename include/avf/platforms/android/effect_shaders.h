@@ -49,6 +49,110 @@ uniform sampler2D u_tex;
 void main() { frag = texture(u_tex, v_uv); }
 )";
 
+// Landmark overlay (Capture debug view): draws the Landmark Set as lines/points
+// straight in clip space. a_pos is already NDC (built on the CPU from the
+// top-left-origin Landmark Set), so no texture and no transform are involved.
+inline constexpr const char* kVertexLandmarkOverlay = R"(#version 300 es
+in vec2 a_pos;
+uniform float u_point_size;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    gl_PointSize = u_point_size;
+}
+)";
+
+inline constexpr const char* kFragLandmarkOverlay = R"(#version 300 es
+precision mediump float;
+uniform vec4 u_color;
+out vec4 frag;
+void main() { frag = u_color; }
+)";
+
+// Face Effects receive only the small named projection of the Landmark Set
+// that each shader needs. If no face is available, they are exact pass-throughs.
+// Slim-face warp. A radial pull toward the nose is wrong: it peaks in a ring
+// around the nose (dragging the eyes/cheekbones) and vanishes exactly at the
+// jaw contour where slimming should happen. Instead squeeze the cheek/jaw
+// contour HORIZONTALLY toward the face midline, gated to the lower face so the
+// eyes and forehead stay put. u_aspect (=texW/texH) makes the vertical gate
+// geometric on the portrait preview instead of stretched.
+inline constexpr const char* kFragFaceSlim = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_tex;
+uniform int   u_face_valid;
+uniform vec2  u_face_center;
+uniform float u_face_radius;
+uniform float u_aspect;
+uniform float u_strength;  // 0 = off, 1 = default; scales the inward pull.
+void main() {
+    if (u_face_valid == 0 || u_face_radius <= 0.0) {
+        frag = texture(u_tex, v_uv);
+        return;
+    }
+    float dx = v_uv.x - u_face_center.x;
+    // Aspect-correct vertical distance into the same units as the horizontal
+    // half-width (u_face_radius), so the mask is a real oval, not stretched.
+    float dyc = (v_uv.y - u_face_center.y) / max(u_aspect, 1e-3);
+    float nx = dx / u_face_radius;       // ~ +/-1 at the cheek contour
+    float ny = dyc / u_face_radius;      // >0 above the nose (eyes), <0 jaw
+
+    // Horizontal falloff: nothing near the midline, strongest at the contour,
+    // fading out beyond the face so the background is not dragged in.
+    float ax = abs(nx);
+    float horiz = smoothstep(0.20, 0.95, ax) * (1.0 - smoothstep(0.95, 1.5, ax));
+
+    // Vertical gate: keep the effect on the cheeks/jaw. Fade out above the
+    // cheekbones (toward the eyes) and below the chin.
+    float vgate = (1.0 - smoothstep(0.30, 0.75, ny)) * smoothstep(-1.7, -1.2, ny);
+
+    // max ~22% inward pull at the contour at strength 1.0. NOTE: the analytic
+    // overlay warp (core face_effect_warp.cc) MUST mirror this factor/gates so
+    // the debug mesh lands on the warped face; keep the two in sync.
+    float amount = 0.22 * u_strength * horiz * vgate;
+    // Sample farther out horizontally so the output contour moves inward.
+    vec2 sample_uv = vec2(u_face_center.x + dx * (1.0 + amount), v_uv.y);
+    frag = texture(u_tex, clamp(sample_uv, 0.0, 1.0));
+}
+)";
+
+inline constexpr const char* kFragFaceEyeEnlarge = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_tex;
+uniform int   u_face_valid;
+uniform vec2  u_left_eye_center;
+uniform vec2  u_right_eye_center;
+uniform float u_face_radius;
+uniform float u_aspect;
+uniform float u_strength;  // 0 = off, 1 = default; scales the magnification.
+
+// Aspect-correct the offset so the influence region is a real circle around the
+// eye on the portrait preview, not a vertically stretched ellipse. NOTE: the
+// analytic overlay warp (core face_effect_warp.cc) MUST mirror this
+// factor/weight so the debug mesh lands on the enlarged eye; keep in sync.
+vec2 enlarge_eye(vec2 uv, vec2 centre, float radius, float aspect, float strength) {
+    vec2 delta = uv - centre;
+    vec2 d = vec2(delta.x, delta.y / max(aspect, 1e-3));
+    float dist = length(d);
+    float weight = 1.0 - smoothstep(radius * 0.25, radius, dist);
+    return centre + delta * (1.0 - 0.28 * strength * weight);
+}
+
+void main() {
+    if (u_face_valid == 0 || u_face_radius <= 0.0) {
+        frag = texture(u_tex, v_uv);
+        return;
+    }
+    float eye_radius = u_face_radius * 0.34;
+    vec2 sample_uv = enlarge_eye(v_uv, u_left_eye_center, eye_radius, u_aspect, u_strength);
+    sample_uv = enlarge_eye(sample_uv, u_right_eye_center, eye_radius, u_aspect, u_strength);
+    frag = texture(u_tex, clamp(sample_uv, 0.0, 1.0));
+}
+)";
+
 // Adjustable-intensity grayscale (issue 0019, ADR-0012). u_intensity is the
 // definition's only parameter; its default is 1.0 so historical callers
 // passing just "grayscale" with no params get the original full-strength

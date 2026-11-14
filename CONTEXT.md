@@ -673,3 +673,78 @@ equal total length, matching energy envelope — but is NOT guaranteed
 sample-identical (even two runs of the same path differ below the audible floor).
 See ADR-0019.
 _Avoid_: render, transcode.
+
+**Capture (采集)**:
+Real-time rendering of a **live camera source** through effects to two
+destinations at once - the screen (preview) and an encoder (record and/or
+stream). The live-input sibling of Preview and Export: where Preview and Export
+render the **timeline** by *pulling* frames at each Composition Rate tick,
+Capture renders a **live camera** in *push* mode, drawing each camera frame as
+it arrives (the camera, not an audio-master clock, sets the cadence). It runs on
+the push-based Pipeline (Element/Pad), not the editing pull tree, and is driven
+by the `Publisher` facade - deliberately decoupled from `Editor` (a recording is
+an ordinary mp4 that `Editor` can later open, with no engine coupling).
+_Avoid_: recording / streaming (each names ONE of Capture's output destinations,
+not the act), camera preview (only Capture's screen branch), live edit (Capture
+does not touch the timeline).
+
+**Landmark Set (人脸关键点集)**:
+The engine-injected, **already-smoothed** set of face keypoints (468, or 478
+with the iris refinement) that a Face Effect consumes each frame. The geometry
+analogue of `u_time` (ADR-0046): the executor injects it into the pass every
+frame and it is NOT a user parameter - so a Face Effect deforms with the face
+without any keyframes. Distinct from the Landmark Detector's *raw* per-frame
+output: a Landmark Set is that output after temporal smoothing (and, later,
+prediction), which is the value the render path actually reads. Its point indices
+carry fixed semantics from the model's face-mesh topology (which index is a jaw
+point, an eye corner, ...).
+_Avoid_: face mesh (that is the fixed triangulated *topology*, not this
+per-frame value), raw landmarks (the un-smoothed detector output), keypoints
+alone.
+
+**Face Effect (人脸特效)**:
+An Effect Definition that declares it **consumes the Landmark Set** - the
+landmark-driven sibling of an ordinary full-frame Effect Definition. On top of
+its usual `ParamValue` knobs (e.g. slimming strength, eye-enlarge amount) it
+receives the injected face geometry, and uses it to warp / beautify / anchor
+overlays to the face. Full-frame effects (grayscale, blur, ...) simply don't
+declare the Landmark Set input and are unchanged. First built-ins are warp-class
+(瘦脸 slim, 大眼 eye-enlarge); mesh reshape and stickers are later Face Effects on
+the same mechanism.
+_Avoid_: 美颜 / beauty (one use, not the concept), sticker / filter (specific
+kinds), landmark overlay (a debug visualization, not an effect).
+
+**Landmark Detector (关键点检测级)**:
+The stage that turns a camera frame into a raw landmark set by running the
+TFLite face-landmark model on the GPU, on its **own thread via a merge-loop**
+(run immediately -> mark dirty on a newer frame -> rerun if dirty), so it never
+blocks the render path and the render always reads the latest available Landmark
+Set. Internally a face-detector model (first frame / on loss) plus the landmark
+model, kept on-face across frames by a Face ROI rather than re-scanning the whole
+frame. Feeds the smoother that produces the Landmark Set.
+_Avoid_: face detector alone (that is only its internal first-stage bbox model),
+tracker (the ROI tracking is one part of it).
+
+**Face ROI (人脸框)**:
+The tracked region of the frame the Landmark Detector crops and aligns as the
+model's input, derived from the **previous** Landmark Set - so once a face is
+found the detector follows it without a full-frame scan each frame (ROI
+tracking). A pure geometric derivation (host-testable), the crop that the GPU
+preprocessing pass samples into the model's normalized input.
+_Avoid_: bounding box (overloaded), crop (the implementation step; the ROI is
+the tracked region it derives).
+
+**GpuTfliteModel (GPU 推理运行器)**:
+The platform-edge deep module both the Landmark Detector's landmark model and its
+face-detector model sit on (ADR-0049 "bare tflite gpu", extracted in the ADR-0051
+deepening pass). It owns everything model-agnostic: the offscreen EGL context,
+the LiteRT env/model/compiled-model, GL-buffer vs host-memory tensor allocation,
+and the GLES compute preprocess pass (sample a Face ROI of a source texture into
+the model-input SSBO, applying a per-model `c*scale + bias` normalization). It
+runs inference and hands back the output tensors as read-only, RAII-locked spans;
+it never knows what those floats *mean*. The two detectors are thin **adapters**
+over it: each supplies its normalization range (landmark [0,1] -> scale 1/bias 0;
+BlazeFace [-1,1] -> scale 2/bias -1) and its own decode of the returned spans
+(`decode_face_landmarks` vs `decode_face_detections`).
+_Avoid_: "inference engine"/"backend" (that is LiteRT itself, which this wraps);
+calling either detector a "runner" (they are adapters - the runner is shared).

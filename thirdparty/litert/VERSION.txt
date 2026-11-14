@@ -1,0 +1,20 @@
+LiteRT (Google AI Edge) - prebuilt runtime for AVF face-landmark detection.
+
+Version:  2.1.6
+ABI:      arm64-v8a
+Backend:  OpenCL + OpenGL GPU accelerator
+
+Provenance:
+  - C API headers (include/litert/c, include/litert/build_common):
+    github.com/google-ai-edge/LiteRT releases/v2.1.6/litert_cc_sdk.zip
+    (build_config.h generated from build_config.h.in, GPU enabled)
+  - Shared libraries (android/arm64-v8a/lib):
+    libLiteRt.so, libLiteRtClGlAccelerator.so
+    from Maven com.google.ai.edge.litert:litert:2.1.6 (litert-2.1.6.aar,
+    jni/arm64-v8a/).
+
+License: Apache-2.0 (The LiteRT / TensorFlow authors).
+
+We use only the LiteRT C API (litert/c/*.h) against libLiteRt.so, so the C++
+SDK's absl/FlatBuffers build (litert_cc_api) is deliberately not vendored.
+See docs/adr/0049-face-landmarks-bare-tflite-gpu.md.

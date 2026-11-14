@@ -1,4 +1,5 @@
 #include "avf/platforms/android/gl_surface_texture.h"
+#include <jni.h>
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
@@ -39,6 +40,31 @@ bool create_decoder_surface_texture(JNIEnv* env, uint32_t oes_tex,
         AVF_ERROR(TAG, "NewObject(SurfaceTexture) failed");
         return false;
     }
+
+    // SurfaceTexture starts with a 1x1 default buffer. Camera2 obtains the
+    // stream dimensions from this object when it configures the Surface; an
+    // ANativeWindow geometry request does not reliably update that value.
+    // Set it on the Java SurfaceTexture before exposing its Surface to any
+    // producer, which is the normal Android camera-preview contract.
+    if (width > 0 && height > 0) {
+        jmethodID set_default_size = env->GetMethodID(
+            cls_st, "setDefaultBufferSize", "(II)V");
+        if (!set_default_size) {
+            AVF_ERROR(TAG, "SurfaceTexture.setDefaultBufferSize missing");
+            env->DeleteLocalRef(local_st);
+            return false;
+        }
+        env->CallVoidMethod(local_st, set_default_size,
+                            static_cast<jint>(width), static_cast<jint>(height));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            AVF_ERROR(TAG, "SurfaceTexture.setDefaultBufferSize(%d, %d) failed",
+                      width, height);
+            env->DeleteLocalRef(local_st);
+            return false;
+        }
+    }
+
     out.jni_surface_texture_global = env->NewGlobalRef(local_st);
     env->DeleteLocalRef(local_st);
     if (!out.jni_surface_texture_global) {
@@ -89,11 +115,6 @@ bool create_decoder_surface_texture(JNIEnv* env, uint32_t oes_tex,
         return false;
     }
 
-    if (width > 0 && height > 0) {
-        ANativeWindow_setBuffersGeometry(
-            static_cast<ANativeWindow*>(out.decoder_window),
-            width, height, /*format=*/0);
-    }
     return true;
 }
 

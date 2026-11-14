@@ -62,6 +62,9 @@ add_subdirectory(${avf_SOURCE_DIR}/thirdparty/ffmpeg
 add_subdirectory(${avf_SOURCE_DIR}/src/platforms/ffmpeg
                  ${avf_BINARY_DIR}/src/platforms/ffmpeg)
 
+add_subdirectory(${avf_SOURCE_DIR}/thirdparty/litert
+                 ${avf_BINARY_DIR}/thirdparty/litert)
+
 # -------- Android-specific NDK libs --------
 find_library(LOG_LIB           log)
 find_library(ANDROID_LIB       android)        # for ANativeWindow
@@ -103,9 +106,14 @@ set(AVF_ANDROID_SOURCES
     android_video_encoder.cc
     android_audio_encoder.cc
     android_camera_src.cc
+    capture_render_stage.cc
+    gl_effect_chain.cc
     encode_sink.cc
     export_session.cc
     reverse_materialize.cc
+    gpu_tflite_model.cc
+    face_landmark_detector.cc
+    face_detector.cc
     plugin.cc)
 
 list(TRANSFORM AVF_ANDROID_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
@@ -137,6 +145,7 @@ target_include_directories(avf-core SYSTEM PRIVATE
 target_link_libraries(avf-core PUBLIC
     ${_avf_oboe_target}
     ffmpeg::all
+    litert::all
     ${LOG_LIB}
     ${ANDROID_LIB}
     ${MEDIANDK_LIB}
