@@ -35,11 +35,13 @@ public:
     // placed at `timeline_start`. An invalid source_out yields a zero-length
     // placement (see header).
     PlacedClipMap(ClockTime source_in, ClockTime source_out, double speed,
-                  ClockTime timeline_start);
+                  ClockTime timeline_start,
+                  ClockTime timeline_duration = kClockTimeNone);
 
     // General Speed Curve (M2): see ClipTimeMap's curve constructor.
     PlacedClipMap(ClockTime source_in, ClockTime source_out,
-                  std::vector<SpeedPoint> curve, ClockTime timeline_start);
+                  std::vector<SpeedPoint> curve, ClockTime timeline_start,
+                  ClockTime timeline_duration = kClockTimeNone);
 
     // Freeze form (ADR-0032): a Freeze holding `source_at` still for
     // an explicit `freeze_duration`, placed at `timeline_start`. The duration is
@@ -55,7 +57,7 @@ public:
     [[nodiscard]] ClockTime timeline_end() const noexcept;
 
     // The clip's timeline duration (integral of 1/Speed over the trimmed source).
-    [[nodiscard]] ClockTime duration() const noexcept { return map_.timeline_duration(); }
+    [[nodiscard]] ClockTime duration() const noexcept;
 
     // True iff `t` (absolute timeline-time) falls in [timeline_start, timeline_end).
     [[nodiscard]] bool contains(ClockTime t) const noexcept;
@@ -79,6 +81,7 @@ public:
 private:
     ClipTimeMap map_;
     ClockTime   tl_start_{0};
+    ClockTime   tl_duration_{kClockTimeNone};
 };
 
 }  // namespace avf

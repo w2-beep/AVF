@@ -23,7 +23,6 @@
 #include "avf/core/timeline_validate.h"                   // normalize_track_id
 #include "avf/core/preview_sample_policy.h"               // exact/proxy/hold-last 选帧策略
 #include "avf/core/project_resolution.h"                  // ADR-0016 Project Resolution
-#include "avf/core/playback_clock.h"                       // snap_to_grid (composition grid floor)
 #include "avf/core/render_plan_synth.h"                   // ADR-0016 plan synthesis policy
 #include "avf/platforms/android/android_gl_video_sink.h"  // GLEffect, builtin_effects
 #include "avf/platforms/android/filmstrip_renderer.h"      // ADR-0044 Filmstrip Surface
@@ -832,20 +831,8 @@ struct Compositor::Impl {
     // and before synthesis, so the rendered text flows through the ordinary
     // Layout/opacity/composite path exactly like a decoded frame. Requires the
     // FBO (canvas size + shared GL context); a no-op if no font is registered.
-    // Frame-aligned clip activation, mirroring core active_clip_index: a clip is
-    // active at grid_t if grid_t ∈ [floor(start to grid), end). Keeps the Text
-    // Pass injection in lock-step with the render plan's gate so a Text Clip
-    // placed at a raw sub-frame playhead lights up on the floor-snapped landing.
-    bool clip_active_on_grid(const PlacedClipMap& p, ClockTime grid_t) const {
-        const int64_t tn   = grid_t.nanoseconds();
-        const int64_t orig = p.timeline_start().nanoseconds();
-        const int64_t end  = p.timeline_end().nanoseconds();
-        if (end <= orig) return false;  // unresolved / zero-length: never active
-        // Same composition-grid floor as core::active_clip_index (ADR-0016) — one
-        // primitive so the Text/Image Pass injection gate can't drift from the
-        // Render Plan gate.
-        const int64_t start = snap_to_grid(orig, frame_dur_ns_);
-        return tn >= start && tn < end;
+    bool clip_active_at(const PlacedClipMap& p, ClockTime grid_t) const {
+        return p.contains(grid_t);
     }
 
     // Pre-warm the Text Pass at cold open (ADR-0036): build the FontFace + GL
@@ -869,7 +856,7 @@ struct Compositor::Impl {
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 if (pt.clips[j].text.content.empty()) continue;
                 if (j >= pt.placed.size() ||
-                    !clip_active_on_grid(pt.placed[j], grid_t)) {
+                    !clip_active_at(pt.placed[j], grid_t)) {
                     continue;
                 }
                 any = true;
@@ -886,7 +873,7 @@ struct Compositor::Impl {
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 if (pt.clips[j].text.content.empty()) continue;
                 if (j >= pt.placed.size() ||
-                    !clip_active_on_grid(pt.placed[j], grid_t)) {
+                    !clip_active_at(pt.placed[j], grid_t)) {
                     continue;
                 }
                 // Per-glyph animation (issue 0038): pass `text_anim` plus the
@@ -946,7 +933,7 @@ struct Compositor::Impl {
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 if (pt.clips[j].image.uri.empty()) continue;
                 if (j >= pt.placed.size() ||
-                    !clip_active_on_grid(pt.placed[j], grid_t)) {
+                    !clip_active_at(pt.placed[j], grid_t)) {
                     continue;
                 }
                 any = true;
@@ -961,7 +948,7 @@ struct Compositor::Impl {
             for (size_t j = 0; j < pt.clips.size(); ++j) {
                 if (pt.clips[j].image.uri.empty()) continue;
                 if (j >= pt.placed.size() ||
-                    !clip_active_on_grid(pt.placed[j], grid_t)) {
+                    !clip_active_at(pt.placed[j], grid_t)) {
                     continue;
                 }
                 CachedFrame imf = image_pass_->render(pt.clips[j].image);
@@ -1013,6 +1000,8 @@ struct Compositor::Impl {
     // Filmstrip fill stays active during playback so timeline thumbnails keep
     // updating while the playhead scrolls (independent of scrub_fill_active).
     bool     film_fill_active         = true;
+    bool scrub_fills_yielded = false;
+    bool is_playing          = false;
 
     // Filmstrip view state (ADR-0044). Like the Scrub Window state, the
     // Compositor owns it and fans it out to each VideoTrack. The host pushes the
@@ -1338,11 +1327,14 @@ struct Compositor::Impl {
         pt.placed.reserve(pt.clips.size());
         for (const auto& c : pt.clips) {
             if (c.still_duration.is_valid() && c.still_duration.nanoseconds() > 0) {
+                const ClockTime still = c.timeline_duration.is_valid()
+                                        ? c.timeline_duration
+                                        : c.still_duration;
                 pt.placed.emplace_back(PlacedClipMap::freeze(
-                    c.source_in, c.still_duration, c.timeline_start));
+                    c.source_in, still, c.timeline_start));
             } else {
                 pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
-                                       c.timeline_start);
+                                       c.timeline_start, c.timeline_duration);
             }
         }
         pt.track = std::make_unique<VideoTrack>(
@@ -1678,7 +1670,7 @@ struct Compositor::Impl {
             if (tp.track_fx_span >= 0) {
                 const auto& es = effect_spans[tp.track_fx_span];
                 tr.track_fx.push_back(
-                    SpanEffect{es.effect, snapped_span_start(es.start)});
+                    SpanEffect{es.effect, es.start});
             }
             plan.tracks.push_back(std::move(tr));
         }
@@ -1688,7 +1680,7 @@ struct Compositor::Impl {
         for (int idx : pick.global_fx_spans) {
             const auto& es = effect_spans[static_cast<std::size_t>(idx)];
             plan.global_fx.push_back(
-                SpanEffect{es.effect, snapped_span_start(es.start)});
+                SpanEffect{es.effect, es.start});
         }
         return plan;
     }
@@ -1732,16 +1724,6 @@ struct Compositor::Impl {
             applied   = true;
         }
         return applied;
-    }
-
-    // Floor an Effect Segment's start onto the composition grid — the SAME floor
-    // core::active_span_index uses to ACTIVATE the span (ADR-0016/0046). u_time is
-    // measured from this snapped start, not the raw sub-frame start, so a span
-    // placed mid-frame animates from exactly 0 on its first visible grid frame
-    // (a raw start would leave u_time up to almost one frame off, out of phase
-    // with preview==export). frame_dur_ns_ <= 0 leaves the start untouched.
-    ClockTime snapped_span_start(ClockTime start) const noexcept {
-        return ClockTime(snap_to_grid(start.nanoseconds(), frame_dur_ns_));
     }
 
     // Span-relative time (seconds, >= 0) an Effect Segment's time-driven pass
@@ -2564,11 +2546,14 @@ Result<void> Compositor::reconcile(std::vector<TrackClip> clips,
         pt.placed.reserve(pt.clips.size());
         for (const auto& c : pt.clips) {
             if (c.still_duration.is_valid() && c.still_duration.nanoseconds() > 0) {
+                const ClockTime still = c.timeline_duration.is_valid()
+                                        ? c.timeline_duration
+                                        : c.still_duration;
                 pt.placed.emplace_back(PlacedClipMap::freeze(
-                    c.source_in, c.still_duration, c.timeline_start));
+                    c.source_in, still, c.timeline_start));
             } else {
                 pt.placed.emplace_back(c.source_in, c.source_out, c.speed,
-                                       c.timeline_start);
+                                       c.timeline_start, c.timeline_duration);
             }
         }
         pt.has_last = false;   // hold-last frame was stamped through the old trim
@@ -2636,9 +2621,15 @@ void Compositor::play() {
     // uses zero scrub codecs. Filmstrip fill is independent and keeps running.
     // Done before pump->play() so the scrub fill thread has a chance to flush
     // before the preview decoders compete for the codec budget.
-    impl_->scrub_fill_active = false;
+    impl_->is_playing         = true;
+    impl_->scrub_fill_active  = false;
+    impl_->scrub_fills_yielded = false;
     for (auto& t : impl_->tracks) {
-        if (t.pump) t.pump->set_scrub_fill_active(false);
+        if (t.pump) {
+            t.pump->set_scrub_fill_active(false);
+            t.pump->set_filmstrip_fill_active(impl_->film_fill_active);
+            t.pump->set_coarse_fill_paused(false);
+        }
     }
     for (auto& t : impl_->tracks) if (t.pump) t.pump->play();
 }
@@ -2671,6 +2662,8 @@ void Compositor::pause() {
     AVF_INFO(TAG,
              "pause(): snap scrub_center=%.3fs (playhead) -> scrub_fill_active=true",
              impl_->playhead_tl_ns / 1e9);
+    impl_->is_playing         = false;
+    impl_->scrub_fills_yielded = false;
     for (auto& t : impl_->tracks) if (t.pump) t.pump->pause();
     // Snap the Scrub Window center onto the live playhead BEFORE flipping
     // fill_active true. Without this, "play 0s → 60s → pause" would densify
@@ -2685,13 +2678,31 @@ void Compositor::pause() {
     }
     impl_->scrub_fill_active = true;
     for (auto& t : impl_->tracks) {
-        if (t.pump) t.pump->set_scrub_fill_active(true);
+        if (t.pump) {
+            t.pump->set_scrub_fill_active(true);
+            t.pump->set_filmstrip_fill_active(impl_->film_fill_active);
+            t.pump->set_coarse_fill_paused(false);
+        }
+    }
+}
+
+void Compositor::restore_fills_after_scrub() noexcept {
+    if (!impl_->scrub_fills_yielded) return;
+    impl_->scrub_fills_yielded = false;
+    const ClockTime center{impl_->playhead_tl_ns};
+    impl_->scrub_center_tl_ns = impl_->playhead_tl_ns;
+    for (auto& pt : impl_->tracks) {
+        if (!pt.pump) continue;
+        pt.pump->set_scrub_center(center);
+        pt.pump->set_scrub_fill_active(impl_->scrub_fill_active);
+        pt.pump->set_filmstrip_fill_active(impl_->film_fill_active);
+        pt.pump->set_coarse_fill_paused(false);
     }
 }
 
 void Compositor::seek(ClockTime t, bool interactive) {
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
-    AVF_INFO(TAG, "seek(): %.3fs (scrub_center follows)", tn / 1e9);
+    AVF_INFO(TAG, "seek(): %.3fs (interactive=%d)", tn / 1e9, interactive ? 1 : 0);
     if (impl_->scrub_last_seek_ns != INT64_MIN && tn != impl_->scrub_last_seek_ns) {
         impl_->scrub_prefer_after = tn < impl_->scrub_last_seek_ns;
     }
@@ -2703,11 +2714,29 @@ void Compositor::seek(ClockTime t, bool interactive) {
     // the Filmstrip render window (centred on the live playhead) follows the
     // finger during an interactive scrub, not just during playback.
     impl_->playhead_tl_ns = tn;
+    if (interactive) {
+        if (!impl_->scrub_fills_yielded) {
+            impl_->scrub_fills_yielded = true;
+            for (auto& pt : impl_->tracks) {
+                if (!pt.pump) continue;
+                pt.pump->set_scrub_fill_active(false);
+                pt.pump->set_filmstrip_fill_active(false);
+                pt.pump->set_coarse_fill_paused(true);
+            }
+        }
+    } else {
+        impl_->scrub_fills_yielded = false;
+    }
     for (auto& pt : impl_->tracks) {
         if (!pt.pump) continue;
         pt.pump->set_playhead(t);
-        pt.pump->seek(t);
-        pt.pump->set_scrub_center(t);
+        pt.pump->seek(t, interactive);
+        if (!interactive) {
+            pt.pump->set_scrub_center(t);
+            pt.pump->set_scrub_fill_active(impl_->scrub_fill_active);
+            pt.pump->set_filmstrip_fill_active(impl_->film_fill_active);
+            pt.pump->set_coarse_fill_paused(false);
+        }
         // Committed seek: invalidate hold-last so a stale frame from before the
         // seek can't show (the worker waits for the exact frame before
         // presenting, so this never flashes black). Interactive scrub: KEEP
@@ -2931,7 +2960,11 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
     // span >200ms of timeline, so without the reached_eos() escape the tail of
     // the final frame would fall to a low-res proxy even though the full-res
     // frame is sitting in the ring. EOS is not an underrun → treat it as exact.
-    constexpr int64_t kExactToleranceNs = 200'000'000LL;
+    constexpr int64_t kPlayingExactToleranceNs = 200'000'000LL;
+    const int64_t scrub_tol_ns =
+        impl_->frame_dur_ns_ > 0 ? impl_->frame_dur_ns_ : 33'333'333LL;
+    const int64_t exact_tol_ns =
+        impl_->is_playing ? kPlayingExactToleranceNs : scrub_tol_ns;
     const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
     for (size_t i = 0; i < impl_->tracks.size(); ++i) {
         auto& pt = impl_->tracks[i];
@@ -2943,9 +2976,10 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
         // exact-vs-underrun decision (bracketed / EOS / tolerance) lives in
         // core/preview_sample_policy (host-tested, ADR-0017).
         const int64_t diff = preview_pts_distance(tn, fn);
-        const bool exact_close = preview_is_exact(got, bracketed,
+        const bool use_bracketed = impl_->is_playing && bracketed;
+        const bool exact_close = preview_is_exact(got, use_bracketed,
                                                   pt.pump->reached_eos(), diff,
-                                                  kExactToleranceNs);
+                                                  exact_tol_ns);
 
         // Diagnostic for issue 2 (preview flicker): log path on transition
         // only. Pattern to look for is e.g. exact→hold→exact within a few
@@ -2965,7 +2999,22 @@ Result<void> Compositor::sample_composite(ClockTime t, CachedFrame& out,
             const bool have_proxy =
                 allow_proxy &&
                 pt.pump->scrub_sample(t, impl_->scrub_prefer_after, proxy);
-            switch (preview_fallback(have_proxy, pt.has_last, got)) {
+            const int64_t proxy_pts_ns =
+                (have_proxy && proxy.pts.is_valid()) ? proxy.pts.nanoseconds()
+                                                    : INT64_MIN;
+            const int64_t last_pts_ns =
+                (pt.has_last && pt.last_frame.pts.is_valid())
+                    ? pt.last_frame.pts.nanoseconds()
+                    : INT64_MIN;
+            const int64_t proxy_dist = preview_pts_distance(tn, proxy_pts_ns);
+            const int64_t last_dist  = preview_pts_distance(tn, last_pts_ns);
+            const PreviewFallback fb =
+                impl_->is_playing
+                    ? preview_fallback(have_proxy, pt.has_last, got)
+                    : preview_fallback_closer(have_proxy, proxy_dist,
+                                              pt.has_last, last_dist,
+                                              got, diff);
+            switch (fb) {
                 case PreviewFallback::kProxy:
                     // Don't promote the proxy to has_last — has_last tracks the
                     // latest EXACT frame, so a later tick can replace the on-

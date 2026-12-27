@@ -43,6 +43,7 @@ struct TrackClip {
     ClockTime   source_in{0};
     ClockTime   source_out{kClockTimeNone};
     ClockTime   timeline_start{0};
+    ClockTime   timeline_duration{kClockTimeNone};
     float       gain    = 1.0f;
     float       opacity = 1.0f;
 

@@ -1,4 +1,6 @@
 #include "avf/platforms/android/video_track_source.h"
+#include "avf/core/clock_time.h"
+#include <functional>
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
@@ -892,6 +894,7 @@ struct VideoTrackSource::Impl {
     // PTS of the last frame handed out (by get_frame_at or advance_next). The
     // streaming cursor: advance_next returns the next frame strictly after it.
     int64_t  last_returned_pts = INT64_MIN;
+    int64_t  last_requested_target_ns = INT64_MIN;
     // True iff the decoder is parked to continue immediately after
     // last_returned_pts, so a forward advance continues without walking cache
     // holes: set by the force/MISS get_frame_at path (it decodes keyframe..T
@@ -1059,66 +1062,46 @@ void VideoTrackSource::close() {
     impl_->streaming         = false;
     impl_->forward_primed    = false;
     impl_->last_returned_pts = INT64_MIN;
+    impl_->last_requested_target_ns = INT64_MIN;
     impl_->frames_streamed   = 0;
     AVF_INFO(TAG, "[%s] close", impl_->name.c_str());
 }
 
 Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& out,
-                                            bool force_decode,
-                                            const std::function<bool()>& should_abort) {
+                                            SeekDecodeMode mode,
+                                            const std::function<bool()>& should_abort,
+                                            const std::function<ClockTime()>& latest_target) {
     std::lock_guard<std::mutex> guard(impl_->get_mu);
 
     if (!impl_->opened || !impl_->gl || !impl_->collector || !impl_->demux) {
         return fail(ErrorCode::InvalidState, "VideoTrackSource: not open");
     }
-    impl_->gl->make_current();  // bind our context (may have been displaced)
+    impl_->gl->make_current(); // 绑定我们的上下文（可能已被替换）
 
-    // Clamp the requested time into [0, duration).
+    // 将请求时间钳制到 [0, duration] 区间内
     const int64_t dur_ns =
         (impl_->duration.is_valid() && impl_->duration.nanoseconds() > 0)
             ? impl_->duration.nanoseconds()
             : 0;
     const int64_t target_ns = clamp_source_time_ns(
         source_time.is_valid() ? source_time.nanoseconds() : 0, dur_ns);
+    const int64_t frame_dur = impl_->demux->video_frame_duration_ns();
+    const bool force_decode = (mode == SeekDecodeMode::kForceWarm);
+    const int64_t prev_req_ns = impl_->last_requested_target_ns;
+    if (mode != SeekDecodeMode::kForceWarm) {
+        impl_->last_requested_target_ns = target_ns;
+    }
 
-    // 快速路径：缓存命中，直接返回，无需解码。两道闸：（1）contiguous bracket —— floor
-    // 帧（lookup 命中的 <=target 最近帧）的下一缓存帧必须与其相邻（同一连续解码段）且
-    // > target，确保 floor 真正夹住 target；（2）cache_floor_is_exact 再确认 floor 紧邻
-    // target。ADR-0045：多 GOP 常驻后，pool 含多段不连续缓存区，全局 has_after 会被远处
-    // GOP 的帧满足——单 GOP 时 T 落在段尾之后本应 MISS 去解码精确帧，多 GOP 却会返回
-    // 至多 100ms 陈旧的 floor（帧精度回归）。改用 lookup_after(floor)+contiguity 把“天花板
-    // 必须与 floor 同段相邻”这一原有语义补回。floor 落空洞/段尾 → 退回下方 seek+解码。
-    // 例外（无需天花板即可 HIT）：floor 距 target 不足一帧（cache_floor_covers_target）时，
-    // floor 数学上就是覆盖 target 的那一帧，中间不可能有未解码帧 —— 此时天花板即使被 LRU
-    // 淘汰也照样命中，避免转场附近来回 seek 反复重解同一帧、闪代理帧。at_source_end 是同一
-    // 规则在 clip 末尾的特例。force_decode 同样跳过此路径，强制精确解码。
-    constexpr int64_t kFloorExactToleranceNs = 100'000'000LL;  // 100ms (~3 帧@30fps)
+    // 快速路径：缓存命中，直接返回，无需解码。
+    constexpr int64_t kFloorExactToleranceNs = 100'000'000LL; // 100ms (~3帧@30fps)
     if (!force_decode) {
         int64_t hit_pts = 0;
         int64_t ceil_pts = 0;
-        const int64_t fdur    = impl_->demux->video_frame_duration_ns();
-        const int64_t max_gap = contiguity_gap_ns(fdur);
+        const int64_t max_gap = contiguity_gap_ns(frame_dur);
         uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
-        // Clip-end exception: the floor frame legitimately has NO cached successor
-        // when it is the source's LAST frame — lookup_after fails not because of a
-        // hole (a later GOP not yet decoded) but because no later frame exists at
-        // all. Re-decoding there is futile: the seek+decode below just lands on the
-        // same last frame. Without this, a back-and-forth scrub whose turn-around
-        // sits on the final frame (e.g. a transition tail at the clip's end) MISSes
-        // and pays a full flush+seek+decode (~230ms) on EVERY revisit, showing a
-        // proxy each time — the transition jitter. cache_floor_is_exact below still
-        // requires target≈floor, so a genuine mid-clip hole (floor far from target)
-        // is unaffected and still MISSes to decode the exact frame.
-        const int64_t dur_ns =
-            impl_->duration.is_valid() ? impl_->duration.nanoseconds() : 0;
         const bool at_source_end = dur_ns > 0 && (hit_pts + max_gap >= dur_ns);
-        // Floor-covers-target: floor is within one frame of target, so it is THE
-        // covering frame — no undecoded frame can sit between them and the ceiling
-        // is unnecessary. Fixes the mid-clip back-and-forth scrub that MISSed on
-        // every revisit because the pump's warm re-prime kept LRU-evicting the
-        // ceiling frame, re-decoding the same exact frame and flashing a proxy.
         const bool floor_covers =
-            cache_floor_covers_target(hit_pts, target_ns, fdur);
+            cache_floor_covers_target(hit_pts, target_ns, frame_dur);
         const bool bracketed =
             tex &&
             ((impl_->gl->lookup_after(hit_pts, ceil_pts) && ceil_pts > target_ns &&
@@ -1129,274 +1112,250 @@ Result<void> VideoTrackSource::get_frame_at(ClockTime source_time, CachedFrame& 
             cache_floor_is_exact(hit_pts, target_ns, kFloorExactToleranceNs)) {
             AVF_INFO(TAG, "get_frame_at %lldus: cache HIT tex=%u pts=%lldus",
                      (long long)(target_ns / 1000), tex, (long long)(hit_pts / 1000));
-            impl_->gl->touch_pts(hit_pts);  // keep this GOP resident under LRU
+            impl_->gl->touch_pts(hit_pts); // 在 LRU 下保持此 GOP 常驻
             out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
                                         ClockTime(hit_pts));
-            // Establish the streaming cursor at the jumped-to frame. The cache
-            // around it is sparse (scrub landing points), so NOT primed for a
-            // contiguous forward advance — the pump must pre-warm before play.
+            if (impl_->last_returned_pts != hit_pts) {
+                impl_->forward_primed = false;
+            }
             impl_->last_returned_pts = hit_pts;
-            impl_->streaming         = false;
-            impl_->forward_primed    = false;
+            impl_->streaming       = false;
             return ok();
         }
     }
 
-    // ADR-0045 / issue 0043: forward-decode-vs-seek. Before paying for a flush +
-    // keyframe seek, check whether the target is a short forward hop from the
-    // streaming cursor. If so, decode forward (no flush/seek): always correct,
-    // and cheaper when the cursor already sits past/near the target's keyframe
-    // (seek_prefer_forward_decode weighs frames(cursor->T) against the flush
-    // overhead + frames(keyframe->T)). Degrades to the seek path below when the
-    // container has no index, the hop is too long, or the move is backward.
-    if (!force_decode && impl_->forward_primed &&
-        impl_->last_returned_pts != INT64_MIN) {
-        const int64_t frame_dur = impl_->demux->video_frame_duration_ns();
-        const ClockTime kf      = impl_->demux->floor_keyframe(ClockTime(target_ns));
-        const int64_t kf_ns     = kf.is_valid() ? kf.nanoseconds() : INT64_MIN;
-        const int64_t flush_equiv_frames =
-            (frame_dur > 0) ? (kFlushEquivNs / frame_dur) : 0;
-        if (seek_prefer_forward_decode(impl_->last_returned_pts, target_ns, kf_ns,
-                                       frame_dur, kMaxForwardFrames,
-                                       flush_equiv_frames)) {
-            AVF_INFO(TAG,
-                     "get_frame_at %lldus: forward-decode from cursor=%lldus "
-                     "(kf=%lldus dur=%lldus)",
-                     (long long)(target_ns / 1000),
-                     (long long)(impl_->last_returned_pts / 1000),
-                     (long long)(kf_ns == INT64_MIN ? -1 : kf_ns / 1000),
-                     (long long)(frame_dur / 1000));
-            // Snapshot positioning state: advance_next_locked mutates the cursor
-            // and streaming flag as it decodes. If the forward attempt does not
-            // land cleanly we restore these before falling through to the seek
-            // path, so a subsequent seek-path error return leaves the source
-            // exactly as it was on entry (no moved cursor / stale streaming).
-            const int64_t saved_cursor    = impl_->last_returned_pts;
-            const bool    saved_streaming = impl_->streaming;
-            const bool    saved_primed    = impl_->forward_primed;
-            CachedFrame  fwd;
-            bool         eos = false;
-            Result<void> rc  = ok();
-            int          guard_steps = static_cast<int>(kMaxForwardFrames) + 4;
-            while (impl_->last_returned_pts < target_ns && guard_steps-- > 0) {
-                rc = advance_next_locked(fwd, eos);
-                if (!rc || eos) break;
-            }
-            if (rc && impl_->last_returned_pts >= target_ns) {
-                int64_t hit_pts = 0;
-                if (uint32_t tex = impl_->gl->lookup(target_ns, hit_pts);
-                    tex && cache_floor_is_exact(hit_pts, target_ns,
-                                                kFloorExactToleranceNs)) {
-                    // Park the source like every other get_frame_at landing: the
-                    // caller is a positioning/scrub call, so stop the demux (the
-                    // collector stays open — in-flight forward frames are valid).
-                    // forward_primed=true so a following advance_next resumes from
-                    // this frontier without a re-seek (same as the seek+decode
-                    // landing below), rather than the demux churning while idle.
-                    impl_->demux->change_state(State::Paused);
-                    impl_->gl->touch_pts(hit_pts);   // keep this GOP resident
-                    out = impl_->gl->make_frame(tex, impl_->width, impl_->height,
-                                                ClockTime(hit_pts));
-                    impl_->last_returned_pts = hit_pts;
-                    impl_->streaming         = false;
-                    impl_->forward_primed    = true;
-                    AVF_INFO(TAG,
-                             "get_frame_at %lldus: forward-decode HIT tex=%u pts=%lldus",
-                             (long long)(target_ns / 1000), tex,
-                             (long long)(hit_pts / 1000));
-                    return ok();
-                }
-            }
-            AVF_WARN(TAG,
-                     "get_frame_at %lldus: forward-decode did not land "
-                     "(cursor=%lldus) -> falling back to seek",
-                     (long long)(target_ns / 1000),
-                     (long long)(impl_->last_returned_pts / 1000));
-            // Roll back the attempt's side effects; the seek path re-establishes
-            // demux/collector state (begin_flush + seek) and sets the final
-            // cursor itself on success, or leaves this restored state on error.
-            impl_->last_returned_pts = saved_cursor;
-            impl_->streaming         = saved_streaming;
-            impl_->forward_primed    = saved_primed;
-        }
+    // 计算关键帧信息
+    const ClockTime kf_cur = impl_->demux->floor_keyframe(ClockTime(target_ns));
+    const int64_t kf_ns = kf_cur.is_valid() ? kf_cur.nanoseconds() : INT64_MIN;
+    int64_t prev_kf = INT64_MIN;
+    if (prev_req_ns != INT64_MIN) {
+        const ClockTime pkf = impl_->demux->floor_keyframe(ClockTime(prev_req_ns));
+        if (pkf.is_valid()) prev_kf = pkf.nanoseconds();
     }
 
-    AVF_INFO(TAG, "get_frame_at %lldus: cache MISS -> seek+decode",
-             (long long)(target_ns / 1000));
-
-    // ADR-0045: DO NOT discard the pool on a miss. Retain previously decoded
-    // GOPs so back-and-forth A/B scrub re-hits above; the byte budget + GOP-aware
-    // LRU (acquire_slot_) bound memory. The GOP group is anchored just before the
-    // decode loop (below), NOT here: arming it before the seek's early-return
-    // points (pipeline-start failure, cancelled wait_flushed) would leave the
-    // anchor flag armed on an unrelated later acquire and split a GOP.
-    impl_->gl->drain_pre_seek_pending_images();
-
-    // 未命中：seek 到 keyframe 并解码到 T。
-    if (impl_->pipeline->current_state() != State::Playing) {
-        if (impl_->pipeline->change_state(State::Playing) ==
-            StateChangeReturn::Failure) {
-            return fail(ErrorCode::Internal, "VideoTrackSource: cannot start decode graph");
-        }
-    }
-
-    AVF_INFO(TAG, "get_frame_at: demux state before resume=%d",
-             static_cast<int>(impl_->demux->current_state()));
-    if (impl_->demux->current_state() != State::Playing) {
-        impl_->demux->change_state(State::Playing);
-    }
-    AVF_INFO(TAG, "get_frame_at: demux state after resume=%d",
-             static_cast<int>(impl_->demux->current_state()));
-
-    const uint32_t seqnum = ++impl_->seek_seqnum;
-    impl_->collector->begin_flush();   // 解除阻塞 chain + 丢弃 pre-seek 帧
-    impl_->gl->reset_latch();          // 下一个 keyframe PTS 可能小于最后一个 latch
-    AVF_INFO(TAG, "get_frame_at: begin_flush done, issuing seek seq=%u", seqnum);
-    // AVSEEK_FLAG_BACKWARD 跳转到 keyframe 在 target_ns 之下。
-    impl_->demux->seek(ClockTime(target_ns), seqnum);
-    // Confirm the seek against the demux's own commit point (bounded), not the
-    // FLUSH_STOP event - a lost FLUSH_STOP then times out instead of parking the
-    // scrub forever. FLUSH_STOP still arrives and clears downstream flushing;
-    // clearing it here too keeps the post-seek decode from waiting on a lagging
-    // flush event.
-    if (!impl_->demux->wait_seek_applied(seqnum, /*timeout_ms=*/2000)) {
-        return fail(ErrorCode::Timeout, "VideoTrackSource: seek timed out");
-    }
-    impl_->collector->end_flush();
-    AVF_INFO(TAG, "get_frame_at: seek applied seq=%u, draining", seqnum);
-
-    // Anchor the GOP group now that the seek has flushed: AVSEEK_FLAG_BACKWARD
-    // lands on a keyframe, so the first frame acquired in the loop below is the
-    // GOP boundary. (If that keyframe is served from the retained cache instead
-    // of blitted, adopt_group_from_cached resolves the anchor to its group.)
-    impl_->gl->begin_new_group();
-
-    // 收集器，收集 post-seek 帧，并将其缓存（keyframe..T）。
-    // 停止一旦一个帧超过 T（前一个缓存的帧覆盖 T）或 at EOS。
-    // 每个 popped 缓存的 codec 槽被返回 exactly once。
     SeekLanding landing;
     uint32_t target_tex = 0, first_tex = 0;
     std::shared_ptr<TextureLease> target_lease;
     std::shared_ptr<TextureLease> first_lease;
-    int      budget = 1200;   // 防止无限循环
-    // SurfaceTexture can still hold a pre-seek image even after the codec /
-    // collector flush has completed. After release_slot(render=true), the
-    // frame we latch should be the same frame the CollectorSink just popped;
-    // if its timestamp is far away, it is a stale queued image. Ignore it and
-    // keep draining until a post-seek frame reaches the SurfaceTexture.
-    constexpr int64_t kSurfacePtsToleranceNs = 100'000'000LL;  // 100ms
+
+    const bool is_backward_req =
+        (prev_req_ns != INT64_MIN && target_ns < prev_req_ns);
+
+    // 尝试零刷新中继（can_relay）：无需清空解码图，直接向前继续解码
+    bool can_relay = false;
+    if (!force_decode && !is_backward_req && impl_->forward_primed &&
+        impl_->last_returned_pts != INT64_MIN) {
+        const int64_t flush_equiv_frames =
+            (frame_dur > 0) ? (kFlushEquivNs / frame_dur) : 0;
+        const int64_t fwd_cap =
+            (kf_ns != INT64_MIN && kf_ns <= impl_->last_returned_pts)
+                ? INT64_MAX
+                : kMaxForwardFrames;
+        if (seek_prefer_forward_decode(impl_->last_returned_pts, target_ns, kf_ns,
+                                       frame_dur, fwd_cap, flush_equiv_frames)) {
+            if (auto cur_lease =
+                    impl_->gl->lookup_exact_lease(impl_->last_returned_pts)) {
+                (void)seek_landing_observe(landing, impl_->last_returned_pts,
+                                           target_ns);
+                first_tex = cur_lease->tex;
+                first_lease = cur_lease;
+                target_tex = cur_lease->tex;
+                target_lease = cur_lease;
+                can_relay = true;
+            }
+        }
+    }
+
+    const ScrubDecodePlan plan = compute_scrub_decode_plan(
+        mode, target_ns, prev_req_ns, frame_dur, kf_ns, prev_kf, can_relay);
+
+    if (can_relay) {
+        AVF_INFO(TAG,
+                 "get_frame_at %lldus: zero-flush relay from cursor=%lldus "
+                 "(max_frames=%d win=%lldms)",
+                 (long long)(target_ns / 1000),
+                 (long long)(impl_->last_returned_pts / 1000),
+                 plan.max_decode_frames,
+                 (long long)(plan.render_window_ns / 1'000'000));
+        if (impl_->pipeline->current_state() != State::Playing &&
+            impl_->pipeline->change_state(State::Playing) ==
+                StateChangeReturn::Failure) {
+            return fail(ErrorCode::Internal,
+                        "VideoTrackSource: cannot start decode graph");
+        }
+        impl_->collector->end_flush();
+        if (impl_->demux->current_state() != State::Playing) {
+            impl_->demux->change_state(State::Playing);
+        }
+    } else {
+        AVF_INFO(TAG,
+                 "get_frame_at %lldus: cache MISS -> seek+decode "
+                 "(max_frames=%d win=%lldms bwd=%d)",
+                 (long long)(target_ns / 1000), plan.max_decode_frames,
+                 (long long)(plan.render_window_ns / 1'000'000),
+                 plan.backward_move ? 1 : 0);
+        impl_->gl->drain_pre_seek_pending_images();
+
+        if (impl_->pipeline->current_state() != State::Playing &&
+            impl_->pipeline->change_state(State::Playing) ==
+                StateChangeReturn::Failure) {
+            return fail(ErrorCode::Internal,
+                        "VideoTrackSource: cannot start decode graph");
+        }
+        if (impl_->demux->current_state() != State::Playing) {
+            impl_->demux->change_state(State::Playing);
+        }
+
+        const uint32_t seqnum = ++impl_->seek_seqnum;
+        impl_->collector->begin_flush();
+        impl_->gl->reset_latch();
+        impl_->demux->seek(ClockTime(target_ns), seqnum);
+        if (!impl_->demux->wait_seek_applied(seqnum, /*timeout_ms=*/2000)) {
+            return fail(ErrorCode::Timeout, "VideoTrackSource: seek timed out");
+        }
+        impl_->collector->end_flush();
+        impl_->gl->begin_new_group();
+    }
+
+    // 统一排空循环（同时服务于零刷新中继和 seek 后解码）
+    int budget        = 1200;
+    int decoded_frames = 0;
+    int64_t effective_target_ns = target_ns;
+    constexpr int64_t kSurfacePtsToleranceNs = 100'000'000LL; // 100ms
     CollectorSink::Item item;
 
     while (budget-- > 0) {
-        // 过期即弃: an interactive scrub that has been superseded by a newer seek
-        // abandons here between frames (never mid-flush). We drop whatever partial
-        // landing we have; the caller (do_seek) discards a stale result anyway
-        // (latest-wins), so freeing the decoder for the newest target is the win.
-        if (should_abort && should_abort()) {
-            AVF_INFO(TAG, "get_frame_at %lldus: aborted (superseded) budget=%d",
-                     (long long)(target_ns / 1000), budget);
-            break;
-        }
-        if (!impl_->collector->pop(item, /*timeout_ms=*/500)) break;  // stall/stop
+        if (!impl_->collector->pop(item, /*timeout_ms=*/500)) break;
         if (item.eos) break;
 
         const int64_t pts = item.pts_ns;
-        if (auto cached_lease = impl_->gl->lookup_exact_lease(pts)) {
-            // The post-seek keyframe/prefix can be served straight from the
-            // retained pool. Anchor the pending group to this cached frame's
-            // group so freshly blitted frames of the same GOP don't start a new,
-            // split group (see adopt_group_from_cached).
-            impl_->gl->adopt_group_from_cached(pts);
-            release_slot(item.buffer, false);            // already have it
-            impl_->gl->touch_pts(pts);                   // re-served: keep resident
-            const SeekLandingStep st = seek_landing_observe(landing, pts, target_ns);
-            if (st.is_first)  { first_tex  = cached_lease->tex; first_lease  = cached_lease; }
-            if (st.is_target) { target_tex = cached_lease->tex; target_lease = cached_lease; }
-            if (st.stop) break;
+        if (can_relay && pts <= impl_->last_returned_pts) {
+            release_slot(item.buffer, false);
+            continue;
+        }
+        if (!can_relay &&
+            seek_landing_first_frame_is_stray(landing, pts, effective_target_ns,
+                                              kSurfacePtsToleranceNs)) {
+            AVF_INFO(TAG,
+                     "get_frame_at %lldus: drain pre-seek stray frame pts=%lldus",
+                     (long long)(effective_target_ns / 1000),
+                     (long long)(pts / 1000));
+            release_slot(item.buffer, false);
             continue;
         }
 
-        release_slot(item.buffer, true);                // present into SurfaceTexture
+        ++decoded_frames;
+        bool preempted =
+            landing.has_first && should_abort && should_abort();
+
+        // 如果被抢占且是向后移动、无渲染窗口，则动态更新最新目标时间
+        if (preempted && plan.backward_move && plan.render_window_ns == 0 &&
+            latest_target && kf_ns != INT64_MIN) {
+            const ClockTime lt = latest_target();
+            if (lt.is_valid()) {
+                const int64_t new_t = clamp_source_time_ns(lt.nanoseconds(), dur_ns);
+                if (new_t >= kf_ns && new_t < effective_target_ns) {
+                    effective_target_ns = new_t;
+                    impl_->last_requested_target_ns = new_t;
+                    if (pts <= effective_target_ns) {
+                        preempted = false;
+                    }
+                }
+            }
+        }
+
+        const bool stop_here =
+            (decoded_frames >= plan.max_decode_frames) || preempted;
+
+        if (auto cached_lease = impl_->gl->lookup_exact_lease(pts)) {
+            impl_->gl->adopt_group_from_cached(pts);
+            release_slot(item.buffer, false);
+            impl_->gl->touch_pts(pts);
+            const SeekLandingStep st =
+                seek_landing_observe(landing, pts, effective_target_ns);
+            if (st.is_first) { first_tex = cached_lease->tex; first_lease = cached_lease; }
+            if (st.is_target) { target_tex = cached_lease->tex; target_lease = cached_lease; }
+            if (st.stop || stop_here) break;
+            continue;
+        }
+
+        if (!stop_here &&
+            !seek_should_capture_frame(landing.has_first, pts,
+                                       effective_target_ns,
+                                       plan.render_window_ns)) {
+            release_slot(item.buffer, /*render=*/false);
+            continue;
+        }
+
+        release_slot(item.buffer, true);
         int64_t latched = 0;
         auto lease = impl_->gl->capture_current_lease(latched);
-        if (!lease || !lease->tex) continue;              // missed the latch; skip
+        if (!lease || !lease->tex) continue;
         if (seek_frame_is_stale(pts, latched, kSurfacePtsToleranceNs)) {
             AVF_WARN(TAG,
                      "get_frame_at %lldus: skip stale SurfaceTexture frame "
-                     "item_pts=%lldus latched=%lldus delta=%lldus",
-                     (long long)(target_ns / 1000),
+                     "item_pts=%lldus latched=%lldus",
+                     (long long)(effective_target_ns / 1000),
                      (long long)(pts / 1000),
-                     (long long)(latched / 1000),
-                     (long long)((latched >= pts ? latched - pts : pts - latched) / 1000));
+                     (long long)(latched / 1000));
             continue;
         }
-        const SeekLandingStep st = seek_landing_observe(landing, latched, target_ns);
-        if (st.is_first)  { first_tex  = lease->tex; first_lease  = lease; }
+        const SeekLandingStep st =
+            seek_landing_observe(landing, latched, effective_target_ns);
+        if (st.is_first) { first_tex = lease->tex; first_lease = lease; }
         if (st.is_target) { target_tex = lease->tex; target_lease = lease; }
-        if (st.stop) break;                              // overshot
+        if (st.stop || stop_here) break;
     }
 
-    // Stop reading once the target is bracketed, but leave the collector open:
-    // decoder output already in flight is valid forward data. Putting the
-    // collector back into flushing here would drop the first post-overshoot
-    // frame if advance_next serves the overshoot from cache before starting
-    // streaming.
     impl_->demux->change_state(State::Paused);
 
     uint32_t chosen = 0;
-    int64_t  chosen_pts = INT64_MIN;
-    switch (seek_landing_choose(landing, target_ns, kSurfacePtsToleranceNs)) {
+    int64_t chosen_pts = INT64_MIN;
+    switch (seek_landing_choose(landing, effective_target_ns,
+                                kSurfacePtsToleranceNs)) {
     case SeekLandingPick::Target:
         chosen     = target_tex;
         chosen_pts = landing.target_pts;
         if (!target_lease) target_lease = impl_->gl->lease_for(target_tex);
         break;
     case SeekLandingPick::NearFutureFirst:
-        // The target falls before the first decoded frame but that first frame
-        // is nearby (e.g. after a sparse/keyframe seek): use it as a pragmatic
-        // preview frame. A frame far in the future is rejected (None) — that was
-        // the root cause of paused backward-seek showing the wrong full-screen
-        // track (e.g. target 2.6s returning 9.0s).
-        chosen       = first_tex;
-        chosen_pts   = landing.first_pts;
+        chosen     = first_tex;
+        chosen_pts = landing.first_pts;
         target_lease = first_lease ? first_lease : impl_->gl->lease_for(first_tex);
         AVF_WARN(TAG,
                  "get_frame_at %lldus: using near-future first frame pts=%lldus",
-                 (long long)(target_ns / 1000),
+                 (long long)(effective_target_ns / 1000),
                  (long long)(chosen_pts / 1000));
         break;
     case SeekLandingPick::None:
         if (first_tex) {
             AVF_WARN(TAG,
                      "get_frame_at %lldus: reject distant first frame pts=%lldus",
-                     (long long)(target_ns / 1000),
+                     (long long)(effective_target_ns / 1000),
                      (long long)(landing.first_pts / 1000));
         }
         break;
     }
     if (!chosen) {
         AVF_WARN(TAG, "get_frame_at %lldus: no frame decoded (budget=%d)",
-                 (long long)(target_ns / 1000), budget);
-        // Nothing was acquired (e.g. only stale-skipped frames): disarm the group
-        // anchor so it does not leak onto a later, unrelated acquire.
+                 (long long)(effective_target_ns / 1000), budget);
         impl_->gl->cancel_pending_group();
         return fail(ErrorCode::NotFound, "VideoTrackSource: no frame decoded for time");
     }
-    impl_->gl->finish();   // 在 sink 采样之前进行跨上下文同步
-    AVF_INFO(TAG, "get_frame_at %lldus: decoded chosen tex=%u pts=%lldus",
-             (long long)(target_ns / 1000), chosen, (long long)(chosen_pts / 1000));
+    impl_->gl->finish();
     out = impl_->gl->make_frame(target_lease ? target_lease
                                              : impl_->gl->lease_for(chosen),
                                 impl_->width, impl_->height, ClockTime(chosen_pts));
-    // demux 被暂停在上面的；建立流式 cursor，以便一个 following
-    // advance_next() 从这里开始继续解码（无需重新 seek）。
     impl_->last_returned_pts = chosen_pts;
-    impl_->streaming         = false;
-    // A force/MISS decode leaves the demux parked at the seek frontier; the
-    // next advance_next resumes streaming without a re-seek. Primed for play.
-    impl_->forward_primed    = true;
-    AVF_INFO(TAG, "get_frame_at %lldus: returning ok (tex=%u)",
-             (long long)(target_ns / 1000), chosen);
+    impl_->streaming        = false;
+    impl_->forward_primed   = true;
+    AVF_INFO(TAG,
+             "get_frame_at %lldus (eff=%lldus): returning ok "
+             "(tex=%u pts=%lldus relay=%d frames=%d)",
+             (long long)(target_ns / 1000),
+             (long long)(effective_target_ns / 1000),
+             chosen, (long long)(chosen_pts / 1000),
+             can_relay ? 1 : 0, decoded_frames);
     return ok();
 }
 

@@ -94,6 +94,22 @@ void ClipTimeMap::build(std::vector<SpeedPoint> curve) {
         return;
     }
 
+    bool uniform = true;
+    const double s0 = curve.empty() ? 1.0 : curve.front().speed;
+    for (const auto& pt : curve) {
+        if (std::abs(pt.speed - s0) > 1e-9) {
+            uniform = false;
+            break;
+        }
+    }
+    if (uniform) {
+        const int64_t dur = std::max<int64_t>(
+            1, static_cast<int64_t>(std::llround(static_cast<double>(span) / s0)));
+        src_ns_ = {src_in_ns_, src_out_ns_};
+        tl_ns_  = {0, dur};
+        return;
+    }
+
     const int64_t cells = std::max<int64_t>(1, (span + kGridStepNs - 1) / kGridStepNs);
     const int64_t nodes = cells + 1;
 

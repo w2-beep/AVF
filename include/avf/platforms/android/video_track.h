@@ -69,8 +69,17 @@ public:
     // interactive scrub superseded by a newer seek abandons an in-flight full-res
     // decode ("过期即弃"). See VideoTrackSource for the exact semantics.
     Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out,
-                              bool force_decode = false,
-                              const std::function<bool()>& should_abort = {});
+                                SeekDecodeMode mode = SeekDecodeMode::kExact,
+                                const std::function<bool()>& should_abort = {},
+                                const std::function<ClockTime()>& latest_target = {});
+    Result<void> get_frame_at(ClockTime timeline_time, CachedFrame& out,
+                            bool force_decode,
+                            const std::function<bool()>& should_abort = {}) {
+            return get_frame_at(timeline_time, out,
+                                force_decode ? SeekDecodeMode::kForceWarm
+                                             : SeekDecodeMode::kExact,
+                                should_abort);
+            }
     Result<void> advance_next(CachedFrame& out, bool& reached_eos);
     Result<void> step_forward(CachedFrame& out, bool& reached_eos);
     Result<void> step_backward(CachedFrame& out);

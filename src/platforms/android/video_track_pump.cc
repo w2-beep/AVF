@@ -73,6 +73,9 @@ struct VideoTrackPump::Impl {
     bool      stop_         = false;
     bool      playing_      = false;
     bool      seek_pending_ = false;
+    bool    seek_interactive_    = false;  // 新增
+    bool    last_seek_backward_  = false;  // 新增
+    int64_t last_seek_target_ns_ = INT64_MIN; // 新增
     ClockTime seek_target_{0};
     uint64_t  seek_seq_     = 0;   // bumped on each seek()
     uint64_t  ready_seq_    = 0;   // last seek whose preview frame is in the ring
@@ -278,70 +281,56 @@ struct VideoTrackPump::Impl {
         push_frame(f);
     }
 
-    void do_seek(ClockTime t, uint64_t seq) {
-        // Decode-first, swap-when-ready (same discipline as do_warm): do NOT clear
-        // the ring up front. An empty ring makes sample() return got=0 for the
-        // tick(s) between this seek and get_frame_at landing on the worker thread;
-        // the Compositor then falls back to a low-res Scrub-Cache proxy. That is
-        // the visible "scrub goes soft then snaps sharp on stop", and at a
-        // transition boundary the one-side-proxy vs full-res frozen snapshot
-        // mismatch reads as an occasional flash. Keeping the previously committed
-        // full-res frame resident lets sample() return the nearest sharp frame in
-        // that window instead; set_playhead()'s eviction already retires frames
-        // that fell behind the moved playhead (so the ring never accumulates), and
-        // push_frame() below swaps the exact frame in once it lands. A genuinely
-        // stale held frame (fast drag outrunning decode, >tolerance from t) still
-        // fails preview_is_exact() and routes to the proxy, so fast scrub stays
-        // finger-tracked rather than showing old content (ADR-0013).
-        //
-        // A seek repositions the cursor: the next forward advance starts fresh,
-        // so forget the previous step's floor (else it could false-trigger the
-        // freeze guard on the first advance after a backward step / scrub).
+    void do_seek(ClockTime t, uint64_t seq, bool interactive) {
         last_adv_floor_ns = INT64_MIN;
         eos.store(false, std::memory_order_relaxed);
-
-        // Run the (blocking) decode to completion before checking liveness:
-        // this is the "non-preemptive" half of latest-wins. Interrupting the
-        // codec mid-flush stalls subsequent decodes far worse than just
-        // running this one out and discarding the result.
+    
+        // 记录本次 seek 相对于上一次 seek 的方向（用于判断是否向后拖动）
+        const int64_t tn = t.is_valid() ? t.nanoseconds() : 0;
+        if (last_seek_target_ns_ != INT64_MIN && tn != last_seek_target_ns_) {
+            last_seek_backward_ = (tn < last_seek_target_ns_);
+        }
+        last_seek_target_ns_ = tn;
+    
         CachedFrame f;
         bool got = false;
-        // 过期即弃: abandon this decode as soon as a newer seek is queued. The
-        // result would be discarded by the latest-wins publish check below anyway,
-        // so stopping early frees the decoder to serve the freshest finger
-        // position — this is what keeps a fast scrub on cheap proxies instead of
-        // grinding through a backlog of stale full-res decodes.
+        // 判定当前 seek 是否已被更新的 seek 抢占/作废
         auto superseded = [this, seq] {
             std::lock_guard<std::mutex> lk(cmd_mu);
             return stop_ || seek_seq_ != seq;
         };
-        if (auto rc = track->get_frame_at(t, f, /*force_decode=*/false, superseded);
+    
+        // 获取最新的目标 seek 时间（供底层解码器动态调整策略）
+        auto latest_target = [this] {
+            std::lock_guard<std::mutex> lk(cmd_mu);
+            return seek_target_;
+        };
+    
+        // 交互式拖动使用 Interactive 模式，否则使用 Exact 精确模式
+        const SeekDecodeMode mode =
+            interactive ? SeekDecodeMode::kInteractive : SeekDecodeMode::kExact;
+    
+        if (auto rc = track->get_frame_at(t, f, mode, superseded, latest_target);
             rc) {
             got = true;
         } else if (!superseded()) {
-            // A genuine failure — an intentional 过期即弃 abort returns an error too,
-            // but that is expected (a newer seek is already queued), so don't warn.
+            // 非预期失败（如果已被抢占则属于正常的过期即弃，不打印警告）
             AVF_WARN(TAG, "[%s] seek get_frame_at %lldms failed: %s", name.c_str(),
                      (long long)(t.is_valid() ? t.nanoseconds() / 1'000'000 : -1),
                      rc.error().message().c_str());
         }
-
-        // Latest-wins: drop the frame if a newer seek superseded us during
-        // the decode — pushing it would briefly flash an out-of-order picture
-        // before the newer seek's frame lands. Older waiters in wait_ready()
-        // are released implicitly when the newer seek's do_seek() bumps
-        // ready_seq_ past their target seq.
-        bool publish = false;
+    
+        bool is_latest = false;
         {
             std::lock_guard<std::mutex> lk(cmd_mu);
             if (seq == seek_seq_) {
-                publish    = got;
-                ready_seq_ = seq;  // mark THIS seq complete (stale or not)
+                is_latest = true;
+                ready_seq_ = seq; // 标记此 seq 完成
             }
         }
-        if (publish) {
-            push_frame(f);   // fires frame_ready_cb on success
-            drop_discontiguous_ahead(t);
+        if (got) {
+            push_frame(f); // 成功时触发 frame_ready_cb
+            drop_discontiguous_ahead(f.pts.is_valid() ? f.pts : t);
         }
         ready_cv.notify_all();
     }
@@ -360,10 +349,20 @@ struct VideoTrackPump::Impl {
     eos.store(false, std::memory_order_relaxed);
         last_adv_floor_ns = INT64_MIN;
         const int64_t ph = t.is_valid() ? t.nanoseconds() : 0;
+
+        // 向后拖动时，额外解码前一个 300ms 的相邻帧用于预热
+        constexpr int64_t kBackwardNeighborLookbackNs = 300'000'000LL;
+        if (last_seek_backward_ && ph > kBackwardNeighborLookbackNs &&
+            (!should_abort || !should_abort())) {
+            CachedFrame prev_f;
+            (void)track->get_frame_at(ClockTime{ph - kBackwardNeighborLookbackNs},
+                                        prev_f, SeekDecodeMode::kExact, should_abort);
+        }
+
         std::deque<CachedFrame> warmed;
 
         CachedFrame f;
-        if (auto rc = track->get_frame_at(t, f, /*force_decode=*/true,
+        if (auto rc = track->get_frame_at(t, f, SeekDecodeMode::kForceWarm,
             should_abort); !rc) {
             if (should_abort && should_abort()) return;
         AVF_WARN(TAG, "[%s] warm get_frame_at %lldms failed: %s", name.c_str(),
@@ -589,6 +588,7 @@ struct VideoTrackPump::Impl {
 
         for (;;) {
             bool      do_seek_now    = false;
+            bool      seek_inter     = false;
             bool      do_adv_now     = false;
             bool      do_decode_now  = false;
             bool      do_warm_now    = false;
@@ -638,6 +638,7 @@ struct VideoTrackPump::Impl {
                 // Seek (random reposition) takes precedence over a queued
                 // forward advance, which takes precedence over an idle warm.
                     do_seek_now   = true;
+                    seek_inter    = seek_interactive_;
                     seek_t        = seek_target_;
                     seek_s        = seek_seq_;
                     seek_pending_ = false;
@@ -665,7 +666,7 @@ struct VideoTrackPump::Impl {
                 continue;
             }
             if (do_seek_now) {
-                do_seek(seek_t, seek_s);
+                do_seek(seek_t, seek_s, seek_inter);
                 continue;
             }
             if (do_adv_now) {
@@ -801,10 +802,11 @@ void VideoTrackPump::pause() {
     AVF_INFO(TAG, "[%s] pump pause()", impl_->name.c_str());
 }
 
-void VideoTrackPump::seek(ClockTime timeline_t) {
+void VideoTrackPump::seek(ClockTime timeline_t, bool interactive) {
     {
         std::lock_guard<std::mutex> lk(impl_->cmd_mu);
         impl_->seek_pending_ = true;
+        impl_->seek_interactive_ = interactive;
         impl_->seek_target_  = timeline_t;
         ++impl_->seek_seq_;
         impl_->playhead_ns.store(

@@ -1,4 +1,5 @@
 #include "avf/platforms/android/video_track.h"
+#include "avf/core/clock_time.h"
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
 
@@ -33,6 +34,8 @@ const ClockTime    kOneTick{1};  // 1 ns, to land "just inside" a clip's end
 // (proxies are interaction-only so we don't need full res); the sampling
 // intervals are defaults — the Compositor overrides per-track via
 // set_scrub_geometry when the editor's UI zoom changes.
+constexpr bool kEnableScrubProxyCache = false;
+
 constexpr int32_t kFillProxyMaxDim       = 720;
 constexpr int64_t kDefaultDenseSpanNs    = 10'000'000'000LL;   // ±10s near center
 constexpr int64_t kDefaultDenseIntervalNs = 100'000'000LL;     // 100 ms
@@ -87,6 +90,7 @@ struct VideoTrack::Impl {
         ClockTime   source_in{0};
         ClockTime   source_out{kClockTimeNone};
         ClockTime   timeline_start{0};
+        ClockTime   timeline_duration{kClockTimeNone};
         double      speed = 1.0;      // per-clip Speed (ADR-0017)
         // Still clip stored duration (ADR-0032 Freeze / ADR-0036 Text Clip). When
         // valid (> 0) this clip shows a fixed picture for this stored timeline
@@ -338,13 +342,13 @@ struct VideoTrack::Impl {
     std::size_t film_byte_budget_  = kDefaultFilmstripBudget;
 
     void start_fill() {
-        if (!scrub || clips.empty()) return;
+        if (clips.empty()) return;
         fill_stop = false;
-        if (!fill_thread.joinable())                       // scrub proxy sweep
+        if (kEnableScrubProxyCache && scrub && !fill_thread.joinable())                       // scrub proxy sweep
             fill_thread = std::thread([this] { fill_loop(); });
         if (filmstrip && !film_fill_thread.joinable())     // filmstrip sweep
             film_fill_thread = std::thread([this] { film_fill_loop(); });
-        if (!coarse_fill_thread.joinable())                // 1s safety-grid prepass
+        if (kEnableScrubProxyCache && scrub && !coarse_fill_thread.joinable())                // 1s safety-grid prepass
             coarse_fill_thread = std::thread([this] { coarse_fill_loop(); });
     }
 
@@ -661,7 +665,8 @@ struct VideoTrack::Impl {
                     return fill_stop || coarse_fill_paused_;
                 };
                 auto rc = src->get_frame_at(ClockTime{src_pts}, f,
-                                            /*force_decode=*/false, coarse_abort);
+                                            /*force_decode=*/false, coarse_abort,
+                                            true);
                 if (!rc || !f.texture_lease) continue;
                 const int64_t pts = f.pts.nanoseconds();
                 if (pts < in_ns || pts >= out_ns) continue;
@@ -1112,8 +1117,10 @@ struct VideoTrack::Impl {
                 }
 
                 CachedFrame f;
+                const bool coarse_pass = (step > rung) && !still;
                 if (auto rc = src->get_frame_at(ClockTime{src_pts_target}, f,
-                        /*force_decode=*/false, preempted);
+                        /*force_decode=*/false, preempted,
+                    coarse_pass);
                     rc && f.texture_lease) {
                     const int64_t pts = f.pts.nanoseconds();
                     if (still) {
@@ -1434,6 +1441,7 @@ void VideoTrack::set_clips(std::vector<TrackClip> clips) {
         rt.source_in       = c.source_in;
         rt.source_out      = c.source_out;
         rt.timeline_start  = c.timeline_start;
+        rt.timeline_duration = c.timeline_duration;
         rt.speed           = c.speed;
         rt.still_duration = c.still_duration;   // Freeze frame (ADR-0032)
         rt.is_text        = !c.text.content.empty();  // Text Clip (ADR-0036)
@@ -1495,6 +1503,7 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
         rt.source_in      = c.source_in;
         rt.source_out     = c.source_out;
         rt.timeline_start = c.timeline_start;
+        rt.timeline_duration = c.timeline_duration;
         rt.speed          = c.speed;
         rt.still_duration = c.still_duration;
         rt.is_text        = !c.text.content.empty();
@@ -1551,7 +1560,10 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
     }
     for (auto& c : next) {
         if (c.is_still()) {
-            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
+            const ClockTime still = c.timeline_duration.is_valid()
+                                            ? c.timeline_duration
+                                            : c.still_duration;
+            c.placed = PlacedClipMap::freeze(c.source_in, still,
                                              c.timeline_start);
             continue;
         }
@@ -1561,7 +1573,7 @@ Result<void> VideoTrack::reconcile(std::vector<TrackClip> clips) {
                         "VideoTrack::reconcile: clip missing source_out");
         }
         c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed,
-                                 c.timeline_start);
+                                 c.timeline_start, c.timeline_duration);
     }
 
     // Commit the new clip set, keeping the live active source bound to its new
@@ -1633,7 +1645,10 @@ Result<void> VideoTrack::open() {
     // clip got it resolved above.
     for (auto& c : impl_->clips) {
         if (c.is_still()) {
-            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
+            const ClockTime still = c.timeline_duration.is_valid()
+                                            ? c.timeline_duration
+                                            : c.still_duration;
+            c.placed = PlacedClipMap::freeze(c.source_in, still,
                                              c.timeline_start);
             continue;
         }
@@ -1641,7 +1656,8 @@ Result<void> VideoTrack::open() {
             return fail(ErrorCode::InvalidArgument,
                         "VideoTrack: clip missing source_out (required for multi-clip)");
         }
-        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start);
+        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed,
+             c.timeline_start, c.timeline_duration);
     }
     impl_->cursor_tl   = impl_->clips[0].timeline_start;
     impl_->active_ci   = 0;
@@ -1651,36 +1667,29 @@ Result<void> VideoTrack::open() {
     // if its context fails (or no EGL handles), preview still works without
     // proxies, so log and continue.
     if (impl_->egl_display && impl_->egl_share) {
-        impl_->scrub = std::make_unique<ScrubCache>();
-        if (!impl_->scrub->start(impl_->egl_display, impl_->egl_share,
-                                 impl_->egl_config)) {
-            AVF_WARN(TAG, "[%s] scrub cache unavailable (context init failed)",
-                     impl_->name.c_str());
-            impl_->scrub.reset();
-        } else {
-            // Bring up the Filmstrip Cache alongside scrub (ADR-0044): a second
-            // Texture Cache Core instance in the same shared-EGL group, filled by
-            // the same sweep. Optional like scrub — on failure the strip degrades
-            // to the host CPU-bitmap fallback, so log and continue with scrub only.
+        if (kEnableScrubProxyCache) {
+            impl_->scrub = std::make_unique<ScrubCache>();
+            if (!impl_->scrub->start(impl_->egl_display, impl_->egl_share,
+                                     impl_->egl_config)) {
+                AVF_WARN(TAG, "[%s] scrub cache unavailable (context init failed)",
+                         impl_->name.c_str());
+                impl_->scrub.reset();
+            } else {
+                impl_->push_clip_layout_to_cache();
+                impl_->scrub->set_byte_budget(impl_->scrub_byte_budget_);
+                impl_->scrub->set_eviction_center(impl_->scrub_center_tl_ns_);
+            }
             impl_->filmstrip = std::make_unique<FilmstripCache>();
             if (!impl_->filmstrip->start(impl_->egl_display, impl_->egl_share,
                                          impl_->egl_config)) {
                 AVF_WARN(TAG, "[%s] filmstrip cache unavailable (context init failed)",
                          impl_->name.c_str());
                 impl_->filmstrip.reset();
-            }
-            // Push the layout + initial window state to the cache(s) so eviction
-            // (ADR-0015) is correctly distance-from-center from frame one.
-            impl_->push_clip_layout_to_cache();
-            impl_->scrub->set_byte_budget(impl_->scrub_byte_budget_);
-            impl_->scrub->set_eviction_center(impl_->scrub_center_tl_ns_);
-            if (impl_->filmstrip) {
+            } else {
+                impl_->filmstrip->set_clip_layout(nullptr, nullptr, nullptr, 0);
                 impl_->filmstrip->set_byte_budget(impl_->film_byte_budget_);
                 impl_->filmstrip->set_eviction_center(impl_->scrub_center_tl_ns_);
             }
-            // Kick off the background GPU fill sweep (ADR-0014/0015). It fills
-            // both caches: scrub at its window density, filmstrip at the Ladder
-            // rung over the host's visible range (ADR-0044, added in 2b).
             impl_->start_fill();
         }
     }
@@ -1713,8 +1722,9 @@ void VideoTrack::close() {
 }
 
 Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out,
-                                      bool force_decode,
-                                      const std::function<bool()>& should_abort) {
+                                        SeekDecodeMode mode,
+                                        const std::function<bool()>& should_abort,
+                                        const std::function<ClockTime()>& latest_target) {
     auto& I = *impl_;
     const int ci = I.find_clip_at(timeline_time);
     if (ci < 0) {
@@ -1734,9 +1744,20 @@ Result<void> VideoTrack::get_frame_at(ClockTime timeline_time, CachedFrame& out,
         I.gap_next_ci = -1;
         return ok();
     }
+
+    std::function<ClockTime()> src_latest;
+    if (latest_target) {
+        src_latest = [&I, ci, &latest_target]() -> ClockTime {
+            const ClockTime tl = latest_target();
+            if (!tl.is_valid()) return kClockTimeNone;
+            if (I.find_clip_at(tl) != ci) return kClockTimeNone;
+            return I.source_time_for(ci, tl);
+        };
+    }
+
     CachedFrame f;
     if (auto rc = I.active_src->get_frame_at(I.source_time_for(ci, timeline_time),
-                                             f, force_decode, should_abort); !rc)
+                                             f, mode, should_abort, src_latest); !rc)
         return rc;
     I.fill_from(out, f, ci);
     I.cursor_tl   = out.pts;

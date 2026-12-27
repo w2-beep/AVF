@@ -28,6 +28,7 @@ struct TimelineClipSpec {
     ClockTime   source_out;      // may be invalid: open-ended "to end of source"
     double      speed = 1.0;
     ClockTime   timeline_start;
+    ClockTime   timeline_duration{kClockTimeNone};
     // Still clip stored duration (ADR-0032 Freeze / ADR-0036 Text Clip): when
     // valid (> 0) this clip's timeline duration is exactly this (stored, not
     // derived); source_out/speed are ignored and an absent source_out is allowed
@@ -53,6 +54,9 @@ struct TimelineValidation {
 // Returns the first violation found.
 [[nodiscard]] TimelineValidation validate_timeline_clips(
     std::vector<TimelineClipSpec> clips);
+
+[[nodiscard]] TimelineValidation validate_timeline_grid(
+    const std::vector<TimelineClipSpec>& clips, int64_t frame_dur_ns);
 
 // Validate the still-clip invariant: every clip with NO decodable source (a Text
 // or Image Clip — `injected_still`) MUST carry a positive still_duration. Such a

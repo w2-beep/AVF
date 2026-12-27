@@ -34,6 +34,7 @@ struct AudioTrack::Impl {
         ClockTime   source_in{0};
         ClockTime   source_out{kClockTimeNone};
         ClockTime   timeline_start{0};
+        ClockTime   timeline_duration{kClockTimeNone};
         float       gain  = 1.0f;
         double      speed = 1.0;      // per-clip Speed (ADR-0017)
         bool        pitch_follow = false;  // 声音变调 (ADR-0017 / M1-03)
@@ -341,6 +342,7 @@ void AudioTrack::set_clips(std::vector<TrackClip> clips) {
         rt.source_in       = c.source_in;
         rt.source_out      = c.source_out;
         rt.timeline_start  = c.timeline_start;
+        rt.timeline_duration = c.timeline_duration;
         rt.gain            = c.gain;
         rt.gain_curve      = std::move(c.gain_curve);  // animated Gain (ADR-0033)
         rt.speed           = c.speed;
@@ -388,6 +390,7 @@ Result<void> AudioTrack::reconcile(std::vector<TrackClip> clips) {
         rt.source_in      = c.source_in;
         rt.source_out     = c.source_out;
         rt.timeline_start = c.timeline_start;
+        rt.timeline_duration = c.timeline_duration;
         rt.gain           = c.gain;
         rt.gain_curve     = c.gain_curve;
         rt.speed          = c.speed;
@@ -429,8 +432,11 @@ Result<void> AudioTrack::reconcile(std::vector<TrackClip> clips) {
     }
     for (auto& c : next) {
         if (c.is_still()) {
-            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
-                                             c.timeline_start);
+            const ClockTime still = c.timeline_duration.is_valid()
+                                                    ? c.timeline_duration
+                                                    : c.still_duration;
+            c.placed = PlacedClipMap::freeze(c.source_in, still,
+                                c.timeline_start);
             continue;
         }
         if (!c.source_out.is_valid()) {
@@ -438,7 +444,7 @@ Result<void> AudioTrack::reconcile(std::vector<TrackClip> clips) {
                         "AudioTrack::reconcile: clip missing source_out");
         }
         c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed,
-                                 c.timeline_start);
+                                 c.timeline_start, c.timeline_duration);
     }
 
     // Commit the new clip set, keeping the live active source bound to its new
@@ -472,15 +478,19 @@ Result<void> AudioTrack::open() {
         if (c.is_still()) {
             // Silent span: the constant freeze map gives the right timeline_end
             // (still_duration) for gap sizing; no source is decoded.
-            c.placed = PlacedClipMap::freeze(c.source_in, c.still_duration,
-                                             c.timeline_start);
+            const ClockTime still = c.timeline_duration.is_valid()
+                        ? c.timeline_duration
+                        : c.still_duration;
+            c.placed = PlacedClipMap::freeze(c.source_in, still,
+                                c.timeline_start);
             continue;
         }
         if (!c.source_out.is_valid()) {
             return fail(ErrorCode::InvalidArgument,
                         "AudioTrack: clip missing source_out (required for multi-clip)");
         }
-        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start);
+        c.placed = PlacedClipMap(c.source_in, c.source_out, c.speed,
+            c.timeline_start, c.timeline_duration);
     }
     // Clip layout (one line per clip, at open() only): authored Speed vs the
     // effective source-span/timeline-span ratio — a cross-check that the Speed
@@ -543,6 +553,7 @@ Result<void> AudioTrack::get_block_at(ClockTime timeline_time, AudioBlock& out) 
         int64_t frames = std::min<int64_t>(kAudioBlockFrames,
                                            ns_to_frames(gap_end - I.cursor_ns));
         if (frames <= 0) frames = kAudioBlockFrames;
+        I.active_ci = -1;
         I.emit_silence(out, frames);
         return ok();
     }
@@ -591,14 +602,28 @@ Result<void> AudioTrack::advance_next(AudioBlock& out, bool& reached_eos) {
             const int64_t end_ns = I.clips[fc].placed.timeline_end().nanoseconds();
             AudioBlock tail;
             I.stretch.flush(tail);
-            bool emitted = false;
             if (tail.frames > 0) {
                 I.stamp_active(fc, tail, out, /*src_eos=*/true);
-                emitted = out.frames > 0;
+            } else {
+                out = AudioBlock{};
             }
-            I.cursor_ns = end_ns;   // pad to the exact frame budget
+            const int64_t pad_frames = ns_to_frames(end_ns - I.cursor_ns);
+            if (pad_frames > 0) {
+                if (out.frames == 0 || out.silent || out.samples.empty()) {
+                    out.samples.clear();
+                    out.silent = true;
+                    if (out.frames == 0) out.pts = ClockTime(I.cursor_ns);
+                    out.frames += pad_frames;
+                } else {
+                    out.samples.resize(
+                        static_cast<size_t>(out.frames + pad_frames) * kAudioChannels,
+                        0.0f);
+                    out.frames += pad_frames;
+                }
+            }
+            I.cursor_ns = end_ns;  // pad to the exact frame budget
             I.active_ci = -1;
-            if (emitted) return ok();
+            if (out.frames > 0) return ok();
             continue;
         }
         // 活跃的音频块，继续读取下一帧

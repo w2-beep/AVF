@@ -155,6 +155,8 @@ struct Mixer::Impl {
     std::vector<std::unique_ptr<MixTrackPuller>> pullers;
     int64_t                                      cursor_ns = 0;  // Mixer's own
     AudioDecodeMode                              decode_mode = AudioDecodeMode::Software;  // ADR-0047
+    int diag_last_eos_count = -1;
+    int diag_last_non_silent = -1;
 };
 
 Mixer::Mixer(std::string name) : impl_(std::make_unique<Impl>(std::move(name))) {}
@@ -329,6 +331,29 @@ Result<void> Mixer::advance_next(AudioBlock& out, bool& reached_eos) {
             p->pull_aligned(wanted, out.samples, /*sum_offset_frames=*/0, any_non_silent);
         if (got > produced_max) produced_max = got;
         if (p->eos && p->pending_frames == 0) ++eos_count;
+    }
+
+    {
+        const int ns_now = any_non_silent ? 1 : 0;
+        if (eos_count != impl_->diag_last_eos_count ||
+            ns_now != impl_->diag_last_non_silent) {
+            std::string eos_flags;
+            for (size_t i = 0; i < impl_->pullers.size(); ++i) {
+                if (i) eos_flags += ',';
+                const auto& p = impl_->pullers[i];
+                eos_flags += std::to_string(i) + ":" + (p->eos ? "E" : "_") +
+                             std::to_string(p->pending_frames);
+            }
+            AVF_INFO(TAG,
+                     "[%s] mix state cursor=%lldms produced=%lld eos=%d/%zu "
+                     "nonSilent=%d pullers=[%s]",
+                     impl_->name.c_str(),
+                     (long long)(impl_->cursor_ns / 1'000'000),
+                     (long long)produced_max, eos_count, impl_->pullers.size(),
+                     ns_now, eos_flags.c_str());
+            impl_->diag_last_eos_count = eos_count;
+            impl_->diag_last_non_silent = ns_now;
+        }
     }
 
     if (produced_max == 0) {

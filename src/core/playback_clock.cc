@@ -1,10 +1,31 @@
 #include "avf/core/playback_clock.h"
 
+#include <algorithm>
+
+#include "avf/core/timeline_grid.h"
+
 namespace avf {
 
 int64_t snap_to_grid(int64_t ns, int64_t frame_dur_ns) noexcept {
     if (ns <= 0) return 0;
-    return frame_dur_ns > 0 ? (ns / frame_dur_ns) * frame_dur_ns : ns;
+    if (frame_dur_ns <= 0) return ns;
+    const int64_t tol = std::min<int64_t>(TimelineGrid::kToleranceNs, frame_dur_ns - 1);
+    return ((ns + tol) / frame_dur_ns) * frame_dur_ns;
+}
+
+int64_t clamp_to_timeline_grid(int64_t ns, int64_t dur_ns,
+                                int64_t frame_dur_ns) noexcept {
+    if (ns <= 0) return 0;
+    if (dur_ns > 0 && ns >= dur_ns) {
+        ns = dur_ns - 1;
+    }
+    if (frame_dur_ns <= 0) return ns;
+    const int64_t snapped = snap_to_grid(ns, frame_dur_ns);
+    if (dur_ns > 0 && snapped >= dur_ns) {
+        const int64_t last_frame = ((dur_ns - 1) / frame_dur_ns) * frame_dur_ns;
+        return std::max<int64_t>(0, last_frame);
+    }
+    return snapped;
 }
 
 TickAdvance advance_tick(int64_t cur_tick_ns, int64_t frame_dur_ns,

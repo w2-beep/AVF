@@ -23,9 +23,13 @@ bool is_still(const TimelineClipSpec& c) {
 // clip (Freeze or Text), else the ordinary Speed-derived placement (ADR-0017).
 PlacedClipMap placed_of(const TimelineClipSpec& c) {
     if (is_still(c)) {
-        return PlacedClipMap::freeze(c.source_in, c.still_duration, c.timeline_start);
+        const ClockTime still = c.timeline_duration.is_valid()
+                                ? c.timeline_duration
+                                : c.still_duration;
+        return PlacedClipMap::freeze(c.source_in, still, c.timeline_start);
     }
-    return PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start);
+    return PlacedClipMap(c.source_in, c.source_out, c.speed, c.timeline_start,
+                         c.timeline_duration);
 }
 
 }  // namespace
@@ -80,6 +84,24 @@ TimelineValidation validate_timeline_clips(std::vector<TimelineClipSpec> clips) 
         }
     }
 
+    return {true, {}};
+}
+
+TimelineValidation validate_timeline_grid(
+    const std::vector<TimelineClipSpec>& clips, int64_t frame_dur_ns) {
+    if (frame_dur_ns <= 0) return {true, {}};
+    for (const auto& c : clips) {
+        const int64_t start = c.timeline_start.nanoseconds();
+        if (start < 0 || start % frame_dur_ns != 0) {
+            return {false, "clip timeline_start is not on the composition grid"};
+        }
+        if (c.timeline_duration.is_valid() &&
+            (c.timeline_duration.nanoseconds() <= 0 ||
+             c.timeline_duration.nanoseconds() % frame_dur_ns != 0)) {
+            return {false,
+                "clip timeline_duration is not a whole number of frames"};
+        }
+    }
     return {true, {}};
 }
 

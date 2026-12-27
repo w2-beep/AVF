@@ -894,8 +894,9 @@ FlowReturn FfmpegDemux::forward_packet(AVPacket* pkt, int stream_index) {
     }
 
     uint32_t flags = 0;
-    if (pkt->flags & AV_PKT_FLAG_KEY)     flags |= static_cast<uint32_t>(BufferFlag::KeyUnit);
-    if (pkt->flags & AV_PKT_FLAG_CORRUPT) flags |= static_cast<uint32_t>(BufferFlag::Corrupted);
+    if (pkt->flags & AV_PKT_FLAG_KEY)        flags |= static_cast<uint32_t>(BufferFlag::KeyUnit);
+    if (pkt->flags & AV_PKT_FLAG_CORRUPT)    flags |= static_cast<uint32_t>(BufferFlag::Corrupted);
+    if (pkt->flags & AV_PKT_FLAG_DISPOSABLE) flags |= static_cast<uint32_t>(BufferFlag::DroppedHint);
     if ((pkt->flags & AV_PKT_FLAG_KEY) == 0) flags |= static_cast<uint32_t>(BufferFlag::Delta);
     buffer->flags = flags;
 

@@ -26,6 +26,7 @@
 #include "avf/core/ring_write_session.h"
 #include "avf/core/text_layout.h"
 #include "avf/core/text_shape.h"
+#include "avf/core/timeline_grid.h"
 #include "avf/core/timeline_validate.h"
 #include "avf/core/logger.h"
 #include "avf/core/message.h"
@@ -135,6 +136,17 @@ struct Editor::Impl {
 
     void notify_loop();
     void post_to_notify(std::function<void()> fn);
+
+    std::atomic<int64_t>                 project_frame_dur_ns{33'333'333};
+
+    [[nodiscard]] TimelineGrid timeline_grid() const noexcept {
+      return TimelineGrid(project_frame_dur_ns.load(std::memory_order_relaxed));
+    }
+    [[nodiscard]] ClockTime quantize_timeline_duration(ClockTime d) const noexcept {
+      if (!d.is_valid() || d.nanoseconds() <= 0) return d;
+      const TimelineGrid grid = timeline_grid();
+      return grid.valid() ? grid.quantize_duration(d) : d;
+    }
 
 #if defined(__ANDROID__) || defined(AVF_ANDROID)
     // Root of the by-time video pull tree (ADR-0003). Single-track pass-through
@@ -328,11 +340,6 @@ struct Editor::Impl {
     // Count of frames decoded but skipped (not presented) because they fell too
     // far behind the audio master clock — the catch-up release valve.
     std::atomic<uint64_t>                 tl_frames_dropped{0};
-
-    // Composition rate (project fps) as a frame duration in ns (ADR-0011). The
-    // timeline worker produces exactly one composite per tick at this spacing,
-    // sampling each track's decode-ahead pump by timeline-time. Default 30 fps.
-    std::atomic<int64_t>                  project_frame_dur_ns{33'333'333};
 
     // Project Resolution (ADR-0016): the composition canvas size. 0 = unset, so
     // the fixed default (720x1280) applies. Pushed to the Compositor at prepare
@@ -909,16 +916,20 @@ void Editor::Impl::timeline_loop() {
      * 等待,然后只读采样各 pump 的 ready-ring 合成呈现——本线程不解码。
      */
     constexpr int64_t kMasterClockWarmupCapNs = 200'000'000LL;
-    int64_t gate_deadline_ns = -1;  // -1 = re-arm on next stall
-    int64_t tick_pts_ns      = -1;  // current composition tick (timeline ns)
-    bool    pumps_playing    = false;
-    int64_t dur_ns           = -1;  // timeline length (lazy)
+    constexpr int64_t kScrubFillRestoreQuietNs = 300'000'000LL; // 300ms quiet window
+    int64_t gate_deadline_ns        = -1; // -1 = re-arm on next stall
+    int64_t tick_pts_ns             = -1; // current composition tick (timeline ns)
+    int64_t last_dispatched_seek_ns = INT64_MIN; // same-grid dedup for interactive scrub
+    int64_t scrub_restore_at_ns     = -1; // >0 while background fills are yielded
+    bool    pumps_playing           = false;
+    int64_t dur_ns                  = -1; // timeline length (lazy)
 
     for (;;) {
         bool      do_seek = false;
         bool      seek_interactive = true;  // false = committed: wait for exact
         bool      playing = false;
         bool      repaint_only = false;  // R2: re-present at tick_pts_ns
+        bool     restore_fills_only = false;
         int       step_dir = 0;   // -1 / 0 / +1 — consume one step per loop
         ClockTime target;
         uint64_t target_seek_seq = 0;   // seq of the dequeued seek target
@@ -928,15 +939,29 @@ void Editor::Impl::timeline_loop() {
         std::vector<PendingEffectParam> apply_fxp;  // ADR-0046: live effect-param writes
         {
             std::unique_lock<std::mutex> lk(tl_mu);
-            tl_cv.wait(lk, [this] {
+            auto wake_pred = [this] {
                 return tl_stop || tl_has_target || tl_playing
                     || tl_step_pending != 0 || tl_repaint_request
                     || tl_pause_pending || !tl_pending_xf.empty()
                     || !tl_pending_text_style.empty()
                     || !tl_pending_tx_dur.empty()
                     || !tl_pending_fx_param.empty();
-            });
+            };
+            if (!wake_pred() && scrub_restore_at_ns > 0) {
+                const int64_t now_ns  = monotonic_now_ns();
+                const int64_t wait_ns = scrub_restore_at_ns - now_ns;
+                if (wait_ns > 0) {
+                    tl_cv.wait_for(lk, std::chrono::nanoseconds(wait_ns), wake_pred);
+                }
+            } else {
+                tl_cv.wait(lk, wake_pred);
+            }
             if (tl_stop) break;
+            if (!wake_pred() && scrub_restore_at_ns > 0 &&
+                monotonic_now_ns() >= scrub_restore_at_ns) {
+                restore_fills_only = true;
+                scrub_restore_at_ns = -1;
+            }
             // Drain pending live transform writes (ADR-0003): applied below on
             // THIS worker thread, so there is no race with sample_composite
             // reading the same clip set.
@@ -945,26 +970,28 @@ void Editor::Impl::timeline_loop() {
                 apply_ts.swap(tl_pending_text_style);
             if (!tl_pending_tx_dur.empty()) apply_txd.swap(tl_pending_tx_dur);
             if (!tl_pending_fx_param.empty()) apply_fxp.swap(tl_pending_fx_param);
-            if (tl_has_target) {
-                target            = tl_target;    // 合并最新的目标时间
-                target_seek_seq     = tl_seek_seq;   // remember which request this is
-                seek_interactive  = tl_target_interactive;
-                tl_has_target     = false;
-                do_seek           = true;
-                tl_step_pending   = 0;            // 绝对 seek 作废排队的相对 step
-                tl_repaint_request = false;       // 新 seek 取代待处理 repaint
-            } else if (tl_step_pending != 0) {
-                step_dir         = (tl_step_pending > 0) ? +1 : -1;
-                tl_step_pending -= step_dir;
-                tl_repaint_request = false;       // step 自身就会 present
-            } else if (tl_repaint_request && !tl_playing) {
-                // 请求重新呈现，但不是播放中，所以是交互式seek。
-                tl_repaint_request = false;
-                repaint_only       = true;
-            } else {
-                tl_repaint_request = false;       // 播放中,清掉无关的 repaint
-                playing            = tl_playing;  // false here is the pause edge
-                tl_pause_pending   = false;       // consumed: worker commits below
+            if (!restore_fills_only) {
+                if (tl_has_target) {
+                    target           = tl_target; // 合并最新的目标时间
+                    target_seek_seq  = tl_seek_seq; // remember which request this is
+                    seek_interactive = tl_target_interactive;
+                    tl_has_target    = false;
+                    do_seek          = true;
+                    tl_step_pending  = 0; // 绝对 seek 作废排队的相对 step
+                    tl_repaint_request = false; // 新 seek 取代待处理 repaint
+                } else if (tl_step_pending != 0) {
+                    step_dir       = (tl_step_pending > 0) ? +1 : -1;
+                    tl_step_pending -= step_dir;
+                    tl_repaint_request = false; // step 自身就会 present
+                } else if (tl_repaint_request && !tl_playing) {
+                    // 请求重新呈现，但不是播放中，所以是交互式seek。
+                    tl_repaint_request = false;
+                    repaint_only       = true;
+                } else {
+                    tl_repaint_request = false; // 播放中，清掉无关的 repaint
+                    playing            = tl_playing; // false here is the pause edge
+                    tl_pause_pending   = false; // consumed: worker commits below
+                }
             }
         }
 
@@ -1006,12 +1033,37 @@ void Editor::Impl::timeline_loop() {
             }
         }
 
+        if (restore_fills_only) {
+            if (tl_comp) tl_comp->restore_fills_after_scrub();
+            continue;
+        }
+
         const int64_t frame_dur_ns =
             project_frame_dur_ns.load(std::memory_order_relaxed);
 
+        if (dur_ns <= 0 && tl_comp) {
+            const ClockTime d = tl_comp->duration();
+            if (d.is_valid() && d.nanoseconds() > 0) dur_ns = d.nanoseconds();
+        }
+
         if (do_seek) {
             // 将目标时间量化到绝对合成网格。
-            const int64_t g = snap_grid(target.is_valid() ? target.nanoseconds() : 0);
+            const int64_t g = clamp_to_timeline_grid(
+                target.is_valid() ? target.nanoseconds() : 0, dur_ns,
+                frame_dur_ns);
+            if (seek_interactive) {
+                scrub_restore_at_ns = monotonic_now_ns() + kScrubFillRestoreQuietNs;
+                if (g == last_dispatched_seek_ns) {
+                    std::lock_guard<std::mutex> lk(tl_mu);
+                    if (target_seek_seq > tl_seek_applied_seq) {
+                        tl_seek_applied_seq = target_seek_seq;
+                    }
+                    continue;
+                }
+            } else {
+                scrub_restore_at_ns = -1;
+            }
+            last_dispatched_seek_ns = g;
             // Filmstrip anchors are driven DIRECTLY by the host (Editor::
             // set_filmstrip_anchor per double-buffer target) so the strip pixel-locks
             // to the ruler with zero latency. Driving it from HERE would hop
@@ -1025,19 +1077,7 @@ void Editor::Impl::timeline_loop() {
                 // wait_pumps_ready 返回早于目标帧准备好，所以向前/缓存的landing保持快速。
                 tl_comp->wait_pumps_ready(/*timeout_ms=*/600);
             } else {
-                // Interactive scrub: a SHORT bounded wait (≈ one 60Hz frame). On a
-                // back-and-forth drag the target usually revisits an already-decoded
-                // position, so get_frame_at is a GlFrameCache HIT that lands in ~2ms
-                // — wait_pumps_ready returns immediately and present_at draws the
-                // exact full-res frame directly. Without it, present_at runs the same
-                // tick the seek was queued, before the ~2ms landing, so it draws a
-                // low-res Scrub-Cache proxy for one tick and R2 (frame-ready) re-
-                // presents the exact a moment later; that one proxy tick straddling a
-                // vsync is the occasional transition flash (live proxy 405×720 vs
-                // full-res frozen snapshot). A genuine cache MISS (fast drag into
-                // undecoded territory) times out fast and still presents the proxy,
-                // then converges — so fast scrub stays finger-tracked (ADR-0013).
-                tl_comp->wait_pumps_ready(/*timeout_ms=*/16);
+                tl_comp->wait_pumps_ready(/*timeout_ms=*/3);
             }
             tick_pts_ns = g;
             const bool presented = present_at(ClockTime(g));
@@ -1061,6 +1101,7 @@ void Editor::Impl::timeline_loop() {
         }
 
         if (step_dir != 0) {
+            last_dispatched_seek_ns = INT64_MIN;
             // 步进踩工程合成网格（ADR-0016，预览==导出）：网格挪一个 frame_dur，
             // 每条轨各自用廉价原语推进到覆盖 grid_t——前进 = pump 顺序解码
             // (advance_to，不重 seek，连续前进保持流式)，后退 = pump seek
@@ -1069,8 +1110,8 @@ void Editor::Impl::timeline_loop() {
             const int64_t base = snap_grid((tick_pts_ns >= 0)
                 ? tick_pts_ns
                 : (tl_last_applied.is_valid() ? tl_last_applied.nanoseconds() : 0));
-            int64_t gt = base + step_dir * frame_dur_ns;
-            if (gt < 0) gt = 0;
+            int64_t gt = clamp_to_timeline_grid(
+                base + step_dir * frame_dur_ns, dur_ns, frame_dur_ns);
             android::CachedFrame f;
             bool all_eos = false;
             if (auto rc = tl_comp->step_grid(ClockTime(gt), step_dir, f, all_eos);
@@ -1086,11 +1127,14 @@ void Editor::Impl::timeline_loop() {
 
         if (!playing) {
             if (pumps_playing) { tl_comp->pause(); pumps_playing = false; }
+            scrub_restore_at_ns = -1;
             gate_deadline_ns = -1;
             continue;
         }
 
         if (!pumps_playing) {
+            scrub_restore_at_ns = -1;
+            last_dispatched_seek_ns = INT64_MIN;
             tl_comp->play();
             pumps_playing = true;
             if (tick_pts_ns < 0) {
@@ -1159,6 +1203,10 @@ void Editor::Impl::timeline_loop() {
             }
             auto cb = eos_cb;
             if (cb) post_to_notify([cb]() { cb(); });
+            continue;
+        }
+
+        if (dur_ns > 0 && tick_pts_ns >= dur_ns && f.black) {
             continue;
         }
 
@@ -1350,12 +1398,7 @@ void Editor::Impl::audio_loop() {
                 std::lock_guard<std::mutex> lk(audio_mu);
                 if (!audio_dirty && gen == audio_seek_gen) {
                     audio_primed_gen = gen;
-                } else if (audio_dirty && !audio_running) {
-                    // Gen mismatch: an interactive seek bumped audio_seek_gen while
-                    // this prime was in-flight. Without a re-trigger the worker
-                    // parks at cv.wait and never re-primes, so the next play() keeps
-                    // audio_reseek=1. Self-post dirty+prime to re-seek with the
-                    // current gen.
+                } else if (!audio_dirty && !audio_running) {
                     audio_dirty = true;
                     audio_prime = true;
                 }
@@ -1516,13 +1559,20 @@ void Editor::Impl::teardown_timeline() {
 }
 
 std::vector<android::EffectSpan> Editor::Impl::build_effect_spans() const {
+    const TimelineGrid grid = timeline_grid();
     std::vector<android::EffectSpan> spans;
     spans.reserve(effect_spans.size());
     for (const auto& s : effect_spans) {
         android::EffectSpan span;
         span.effect          = s.effect;
-        span.start           = s.start;
-        span.end             = s.end;
+        if (grid.valid()) {
+            const TimelineSpan norm = grid.normalize_span(s.start, s.end);
+            span.start = grid.time(norm.begin);
+            span.end   = grid.time(norm.end);
+        } else {
+            span.start = s.start;
+            span.end   = s.end;
+        }
         span.target_track_id = s.target_track_id;
         span.id              = s.id;
         spans.push_back(std::move(span));
@@ -1538,7 +1588,7 @@ std::vector<android::Transition> Editor::Impl::build_transitions() const {
         tr.track_id         = t.track_id;
         tr.after_clip_index = t.after_clip_index;
         tr.transition       = t.transition;
-        tr.duration         = t.duration;
+        tr.duration         = quantize_timeline_duration(t.duration);
         out.push_back(std::move(tr));
     }
     return out;
@@ -1652,6 +1702,50 @@ Result<void> Editor::Impl::build_timeline_inputs(
                   if (a.track_id != b.track_id) return a.track_id < b.track_id;
                   return a.timeline_start < b.timeline_start;
               });
+
+    {
+        const TimelineGrid grid = timeline_grid();
+        if (grid.valid()) {
+            std::vector<int64_t> natural_ns(out_clips.size(), 0);
+            for (size_t i = 0; i < out_clips.size(); ++i) {
+                const auto& c = out_clips[i];
+                if (c.still_duration.is_valid() &&
+                    c.still_duration.nanoseconds() > 0) {
+                    natural_ns[i] = c.still_duration.nanoseconds();
+                } else if (c.source_out.is_valid()) {
+                    natural_ns[i] =
+                        PlacedClipMap(c.source_in, c.source_out, c.speed,
+                                        c.timeline_start)
+                            .duration()
+                            .nanoseconds();
+                }
+            }
+
+            for (size_t begin = 0; begin < out_clips.size();) {
+                size_t end = begin + 1;
+                while (end < out_clips.size() &&
+                        out_clips[end].track_id == out_clips[begin].track_id) {
+                    ++end;
+                }
+                std::vector<TimelineLayoutInput> req;
+                req.reserve(end - begin);
+                for (size_t i = begin; i < end; ++i) {
+                    req.push_back(TimelineLayoutInput{
+                        out_clips[i].timeline_start.nanoseconds(), natural_ns[i]});
+                }
+                const std::vector<TimelineLayout> laid =
+                    normalize_track_layout(req, grid);
+                for (size_t i = begin; i < end; ++i) {
+                    const TimelineLayout& l = laid[i - begin];
+                    out_clips[i].timeline_start = ClockTime(l.start_ns);
+                    out_clips[i].timeline_duration =
+                        l.duration_ns > 0 ? ClockTime(l.duration_ns)
+                                            : kClockTimeNone;
+                }
+                begin = end;
+            }
+        }
+    }
     // Timeline-integrity rules (multi-clip source_out + Speed-aware overlap) are
     // pure; run them in core so they are host-testable (ADR-0003).
     {
@@ -1660,7 +1754,7 @@ Result<void> Editor::Impl::build_timeline_inputs(
         for (const auto& tc : out_clips) {
             TimelineClipSpec s{tc.track_id,      tc.source_in, tc.source_out,
                                tc.speed,         tc.timeline_start,
-                               tc.still_duration};
+                               tc.timeline_duration, tc.still_duration};
             // No decodable source: Text (ADR-0036) or Image (ADR-0040). A Freeze
             // re-decodes a real source, so it is NOT injected.
             s.injected_still =
@@ -1669,6 +1763,11 @@ Result<void> Editor::Impl::build_timeline_inputs(
         }
         if (auto v = validate_timeline_clips(specs); !v.ok) {
             return fail(ErrorCode::InvalidArgument, v.error.c_str());
+        }
+        if (auto v = validate_timeline_grid(
+            specs, project_frame_dur_ns.load(std::memory_order_relaxed));
+            !v.ok) {
+            return fail(ErrorCode::Internal, v.error.c_str());
         }
         // Text/Image clips (no source) must carry a positive still_duration, or
         // the VideoTrack would deref a decoder it never opened (ADR-0036/0040).
@@ -1682,7 +1781,8 @@ Result<void> Editor::Impl::build_timeline_inputs(
             tspecs.reserve(transitions.size());
             for (const auto& t : transitions) {
                 tspecs.push_back({Impl::norm_track_id(t.track_id),
-                                  t.after_clip_index, t.duration});
+                                  t.after_clip_index,
+                                  quantize_timeline_duration(t.duration)});
             }
             if (auto v = validate_timeline_transitions(std::move(specs),
                                                        std::move(tspecs));
@@ -1929,6 +2029,14 @@ Result<void> Editor::prepare() {
         if (c.timeline_start < first->timeline_start) first = &c;
     }
 
+    ClockTime timeline_in = kClockTimeNone;
+    for (const auto& tc : track_clips) {
+        if (!timeline_in.is_valid() || tc.timeline_start < timeline_in) {
+            timeline_in = tc.timeline_start;
+        }
+    }
+    if (!timeline_in.is_valid()) timeline_in = ClockTime(0);
+
     if (auto rc = impl_->build_preview_graph(); !rc) {
         impl_->teardown_timeline();
         return rc;
@@ -1954,12 +2062,7 @@ Result<void> Editor::prepare() {
     AVF_INFO(TAG, "prepared timeline over %s (%zu clip(s))", impl_->tl_uri.c_str(),
              impl_->clips.size());
 
-    // Present the first frame: seek to the first clip's timeline start.
-    // Committed (interactive=false) so it primes the audio ring at the start —
-    // the first play() then fades in instantly, same as a settled seek+play.
-    const ClockTime in =
-        first->timeline_start.is_valid() ? first->timeline_start : ClockTime(0);
-    (void)seek(in, /*interactive=*/false);
+    (void)seek(timeline_in, /*interactive=*/false);
     return ok();
 }
 
@@ -1970,12 +2073,19 @@ Result<void> Editor::seek(ClockTime position, bool interactive) {
 
     // 等待音频主时钟重新锚定的时间
     constexpr int64_t kSeekReanchorGraceNs = 150'000'000LL;
-    const int64_t     target_ns = position.is_valid() ? position.nanoseconds() : 0;
+    const int64_t     raw_ns = position.is_valid() ? position.nanoseconds() : 0;
+    const ClockTime   tl_dur = impl_->tl_comp ? impl_->tl_comp->duration()
+                                              : ClockTime{kClockTimeNone};
+    const int64_t     dur_ns = tl_dur.is_valid() ? tl_dur.nanoseconds() : 0;
+    const int64_t     target_ns = clamp_to_timeline_grid(
+        raw_ns, dur_ns,
+        impl_->project_frame_dur_ns.load(std::memory_order_relaxed));
+    const ClockTime   grid_pos{target_ns};
 
     bool playing = false;
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
-        impl_->tl_target             = position;   // latest target wins (coalesced)
+        impl_->tl_target             = grid_pos;   // latest target wins (coalesced)
         impl_->tl_target_interactive = interactive;
         impl_->tl_has_target         = true;
         ++impl_->tl_seek_seq;           // a new request; not applied until presented
@@ -1992,7 +2102,7 @@ Result<void> Editor::seek(ClockTime position, bool interactive) {
         impl_->invalidate_clock_anchor(target_ns, kSeekReanchorGraceNs);
         {
             std::lock_guard<std::mutex> lk(impl_->audio_mu);
-            impl_->audio_start = position;
+            impl_->audio_start = grid_pos;
             impl_->audio_dirty = true;
             impl_->audio_cv.notify_all();
         }
@@ -2012,7 +2122,7 @@ Result<void> Editor::seek(ClockTime position, bool interactive) {
             std::lock_guard<std::mutex> lk(impl_->audio_mu);
             ++impl_->audio_seek_gen;          // invalidate any prior prime
             if (!interactive) {
-                impl_->audio_start = position;
+                impl_->audio_start = grid_pos;
                 impl_->audio_dirty = true;     // prime pass reseeks the mixer
                 impl_->audio_prime = true;
                 impl_->audio_cv.notify_all();
@@ -2034,14 +2144,6 @@ Result<void> Editor::play() {
     {
         std::lock_guard<std::mutex> lk(impl_->tl_mu);
         if (impl_->tl_playing) return ok();  // idempotent
-        // seek() only queues tl_target; the timeline worker applies it later
-        // (and clears tl_has_target before the slow seek+wait_pumps_ready+
-        // present sequence). While the latest request has not been presented
-        // yet, start the clock/audio at that requested target instead of the
-        // previous frame - otherwise the pumps head to the new position while
-        // the master clock stays at the old one (black/frozen preview, or an
-        // immediate EOS when the old position was the end). Snap to the same
-        // composition grid the worker will present on.
         const bool seek_in_flight =
             impl_->tl_seek_applied_seq != impl_->tl_seek_seq;
         if (seek_in_flight) {
@@ -2125,9 +2227,12 @@ Result<void> Editor::play() {
     }
     impl_->tl_cv.notify_one();
 
-    AVF_INFO(TAG, "play: clock-paced advance started (audio_reseek=%d reanchor_grace_ms=%lld)",
-             static_cast<int>(audio_dirty),
-             (long long)(reanchor_grace_ns / 1'000'000));
+    AVF_INFO(TAG,
+        "play: clock-paced advance started (audio_reseek=%d start=%lldms "
+        "reanchor_grace_ms=%lld)",
+        static_cast<int>(audio_dirty),
+        (long long)(cursor_ns / 1'000'000),
+        (long long)(reanchor_grace_ns / 1'000'000));
     return ok();
 }
 
@@ -2229,8 +2334,14 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
     // it over the engine's stale tl_last_applied (landing on the latter jumps
     // the preview backwards onto whatever clip last decoded). Fall back to the
     // last-applied position only when the host did not supply one.
-    const ClockTime playhead =
+    const ClockTime raw_playhead =
         host_playhead.is_valid() ? host_playhead : impl_->tl_last_applied;
+    const ClockTime playhead =
+        raw_playhead.is_valid()
+            ? ClockTime(snap_to_grid(
+                raw_playhead.nanoseconds(),
+                impl_->project_frame_dur_ns.load(std::memory_order_relaxed)))
+            : raw_playhead;
 
     // ---- Decoder-reuse fast path (ADR-0002 Option B) -----------------------
     // When the desired timeline is a pure re-parameterisation of the live set
@@ -2347,11 +2458,12 @@ Result<void> Editor::reconcile(ClockTime host_playhead) {
 
     // Land paused on the clamped prior playhead (F1). Committed seek so it primes
     // the audio ring at the playhead, matching prepare()'s first-frame landing.
-    int64_t p = playhead.is_valid() ? playhead.nanoseconds() : 0;
     const ClockTime dur = impl_->tl_comp ? impl_->tl_comp->duration()
                                          : ClockTime{kClockTimeNone};
-    if (dur.is_valid() && p > dur.nanoseconds()) p = dur.nanoseconds();
-    if (p < 0) p = 0;
+    const int64_t p = clamp_to_timeline_grid(
+    playhead.is_valid() ? playhead.nanoseconds() : 0,
+    dur.is_valid() ? dur.nanoseconds() : 0,
+    impl_->project_frame_dur_ns.load(std::memory_order_relaxed));
     (void)seek(ClockTime(p), /*interactive=*/false);
 
     AVF_INFO(TAG, "reconcile: %s %zu clip(s), landed paused at %lldms",
@@ -2373,6 +2485,23 @@ Result<void> Editor::set_clip_transform(const std::string& id, float scale,
     // Keep the live set (used by the rebuild/reconcile path) in sync so a later
     // structural edit doesn't snap the transform back to its pre-drag value.
     bool known = false;
+    for (auto& d : impl_->clips) {
+        if (d.id != id) continue;
+        d.scale       = scale;
+        d.translate_x = translate_x;
+        d.translate_y = translate_y;
+        d.rotation_deg = rotation_deg;
+        auto& aps = d.animated_properties;
+        aps.erase(std::remove_if(aps.begin(), aps.end(),
+            [](const AnimatedProperty& ap) {
+                return ap.channel == AnimChannel::Scale ||
+                       ap.channel == AnimChannel::TranslateX ||
+                       ap.channel == AnimChannel::TranslateY ||
+                       ap.channel == AnimChannel::Rotation;
+            }),
+            aps.end());
+        known = true;
+    }
     {
         std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
         for (auto& c : impl_->live_clips_) {
@@ -2381,7 +2510,6 @@ Result<void> Editor::set_clip_transform(const std::string& id, float scale,
             c.translate_y = translate_y; c.rotation_deg = rotation_deg;
             c.scale_curve = PropertyCurve{}; c.translate_x_curve = PropertyCurve{};
             c.translate_y_curve = PropertyCurve{}; c.rotation_curve = PropertyCurve{};
-            known = true;
         }
     }
     if (!known) {
@@ -2408,6 +2536,7 @@ Result<void> Editor::set_transition_duration(const std::string& track_id,
         return fail(ErrorCode::InvalidArgument,
                     "set_transition_duration: duration must be positive");
     }
+    duration = impl_->quantize_timeline_duration(duration);
     // Keep the authored descriptor + the live snapshot in sync so a later
     // reconcile re-adds this transition at the new width AND keeps the in-place
     // fast path eligible (transitions_unchanged sees live == desired — no
@@ -2502,6 +2631,14 @@ Result<void> Editor::set_clip_text_style(const std::string& id,
     // structural edit doesn't snap the style/dst back to its pre-drag value. Copy
     // STYLE only; keep content / size / font.
     bool known = false;
+    for (auto& d : impl_->clips) {
+        if (d.id != id) continue;
+        if (d.text.content.empty()) continue;  // only Text Clips carry style
+        apply_text_style_fields(d.text, style);  // STYLE only; keep content/size/font
+        d.dst_rect.x = dst_x; d.dst_rect.y = dst_y;
+        d.dst_rect.w = dst_w; d.dst_rect.h = dst_h;
+        known = true;
+    }
     {
         std::lock_guard<std::mutex> lk(impl_->live_clips_mu_);
         for (auto& c : impl_->live_clips_) {
@@ -2509,7 +2646,6 @@ Result<void> Editor::set_clip_text_style(const std::string& id,
             if (c.text.content.empty()) continue;  // only Text Clips carry style
             apply_text_style_fields(c.text, style);  // STYLE only; keep content/size/font
             c.dst_x = dst_x; c.dst_y = dst_y; c.dst_w = dst_w; c.dst_h = dst_h;
-            known = true;
         }
     }
     if (!known) {

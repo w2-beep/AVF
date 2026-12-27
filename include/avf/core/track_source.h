@@ -72,6 +72,11 @@ enum class SeekLandingPick {
 [[nodiscard]] bool seek_frame_is_stale(int64_t frame_pts, int64_t latched_ns,
                                        int64_t tolerance_ns) noexcept;
 
+[[nodiscard]] bool seek_landing_first_frame_is_stray(const SeekLanding& s,
+                                                    int64_t frame_pts,
+                                                    int64_t target_ns,
+                                                    int64_t tolerance_ns) noexcept;
+
 // True iff a cached floor frame (the greatest cached pts <= target) sits close
 // enough to the target to serve as its exact frame without re-decoding. The
 // random-access cache brackets a target with a floor (<= T) and a ceiling (> T);
@@ -157,4 +162,30 @@ enum class SeekLandingPick {
                                               int64_t max_forward_frames,
                                               int64_t flush_equiv_frames) noexcept;
 
+[[nodiscard]] bool seek_should_capture_frame(bool has_first,
+                                            int64_t frame_pts,
+                                            int64_t target_ns,
+                                            int64_t render_window_ns) noexcept;
+
+enum class SeekDecodeMode : uint8_t {
+    kExact       = 0,
+    kInteractive = 1,
+    kKeyframe    = 2,
+    kForceWarm   = 3,
+};
+    
+struct ScrubDecodePlan {
+    int64_t render_window_ns = 0;
+    int     max_decode_frames = 1200;
+    bool    backward_move     = false;
+};
+
+[[nodiscard]] ScrubDecodePlan compute_scrub_decode_plan(
+    SeekDecodeMode mode,
+    int64_t target_ns,
+    int64_t last_requested_target_ns,
+    int64_t frame_dur_ns,
+    int64_t target_kf_ns = INT64_MIN,
+    int64_t prev_kf_ns   = INT64_MIN,
+    bool    can_relay    = false) noexcept;
 }  // namespace avf

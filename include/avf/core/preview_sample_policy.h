@@ -46,4 +46,9 @@ enum class PreviewFallback { kProxy, kHoldLast, kColdAccept, kBlack };
 [[nodiscard]] PreviewFallback preview_fallback(bool proxy_available,
                                                bool has_last, bool got) noexcept;
 
+[[nodiscard]] PreviewFallback preview_fallback_closer(
+bool proxy_available, int64_t proxy_distance_ns,
+bool has_last, int64_t last_distance_ns,
+bool got, int64_t pump_distance_ns) noexcept;
+
 }  // namespace avf

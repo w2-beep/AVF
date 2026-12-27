@@ -67,7 +67,7 @@ public:
     // Flush the ring and reposition decoding so the next frames cover `t`. The
     // pump decodes a preview frame at `t` immediately (so a paused seek shows
     // the target frame) and, if playing, resumes forward decode from there.
-    void seek(ClockTime timeline_t);
+    void seek(ClockTime timeline_t, bool interactive = false);
 
     // Block until the most recently requested seek's preview frame has landed in
     // the ring (or the timeout elapses / the pump stops). Call right after

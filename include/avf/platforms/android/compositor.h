@@ -341,6 +341,7 @@ public:
     // Toggle the per-track Filmstrip fill loop independently of scrub fill.
     // Defaults true; Compositor::play() leaves this on.
     void set_filmstrip_fill_active(bool active) noexcept;
+    void restore_fills_after_scrub() noexcept;
 
     // ADR-0044: report the currently VISIBLE timeline range + zoom (px/sec) so
     // each track fills its Filmstrip Cache at the matching Thumbnail Ladder rung

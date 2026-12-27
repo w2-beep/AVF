@@ -17,15 +17,19 @@ ClipTimeMap build_map(ClockTime source_in, ClockTime source_out,
 }  // namespace
 
 PlacedClipMap::PlacedClipMap(ClockTime source_in, ClockTime source_out,
-                             double speed, ClockTime timeline_start)
+                             double speed, ClockTime timeline_start,
+                             ClockTime timeline_duration)
     : map_(build_map(source_in, source_out,
                      std::vector<SpeedPoint>{{0.0, speed}, {1.0, speed}})),
-      tl_start_(timeline_start) {}
+      tl_start_(timeline_start),
+      tl_duration_(timeline_duration) {}
 
 PlacedClipMap::PlacedClipMap(ClockTime source_in, ClockTime source_out,
-                             std::vector<SpeedPoint> curve, ClockTime timeline_start)
+                             std::vector<SpeedPoint> curve, ClockTime timeline_start,
+                             ClockTime timeline_duration)
     : map_(build_map(source_in, source_out, std::move(curve))),
-      tl_start_(timeline_start) {}
+      tl_start_(timeline_start),
+      tl_duration_(timeline_duration) {}
 
 PlacedClipMap PlacedClipMap::freeze(ClockTime source_at, ClockTime freeze_duration,
                                     ClockTime timeline_start) {
@@ -35,8 +39,15 @@ PlacedClipMap PlacedClipMap::freeze(ClockTime source_at, ClockTime freeze_durati
     return p;
 }
 
+ClockTime PlacedClipMap::duration() const noexcept {
+    if (tl_duration_.is_valid() && tl_duration_.nanoseconds() > 0) {
+        return tl_duration_;
+    }
+    return map_.timeline_duration();
+}
+
 ClockTime PlacedClipMap::timeline_end() const noexcept {
-    return tl_start_ + map_.timeline_duration();
+    return tl_start_ + duration();
 }
 
 bool PlacedClipMap::contains(ClockTime t) const noexcept {

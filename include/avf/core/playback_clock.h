@@ -22,6 +22,9 @@ namespace avf {
 // non-positive time snaps to 0; a non-positive frame_dur (unknown) is a no-op.
 [[nodiscard]] int64_t snap_to_grid(int64_t ns, int64_t frame_dur_ns) noexcept;
 
+[[nodiscard]] int64_t clamp_to_timeline_grid(int64_t ns, int64_t dur_ns,
+                                            int64_t frame_dur_ns) noexcept;
+
 struct TickAdvance {
     int64_t tick_ns = 0;     // the next composition tick
     bool    dropped = false; // true iff we jumped forward to catch up to master

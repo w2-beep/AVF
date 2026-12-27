@@ -33,6 +33,7 @@
 
 #include "avf/core/clock_time.h"
 #include "avf/core/result.h"
+#include "avf/core/track_source.h"
 
 namespace avf {
 namespace android {
@@ -140,8 +141,19 @@ public:
     // the latest target ("过期即弃"). Never interrupts mid-codec-flush; it only
     // stops draining between frames, so it is safe. Ignored on a cache hit.
     Result<void> get_frame_at(ClockTime source_time, CachedFrame& out,
-                              bool force_decode = false,
-                              const std::function<bool()>& should_abort = {});
+                              SeekDecodeMode mode = SeekDecodeMode::kExact,
+                              const std::function<bool()>& should_abort = {},
+                              const std::function<ClockTime()>& latest_target = {});
+    Result<void> get_frame_at(ClockTime source_time, CachedFrame& out,
+                            bool force_decode,
+                            const std::function<bool()>& should_abort = {},
+                            bool keyframe_only = false) {
+        const SeekDecodeMode mode =
+            force_decode ? SeekDecodeMode::kForceWarm
+            : keyframe_only ? SeekDecodeMode::kKeyframe
+                            : SeekDecodeMode::kExact;
+        return get_frame_at(source_time, out, mode, should_abort);
+    }
 
     // --- streaming forward playback (ADR-0004) -----------------------------
     // Return the NEXT frame in presentation order, decoding continuously
